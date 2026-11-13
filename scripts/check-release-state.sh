@@ -11,7 +11,7 @@ fi
 VERSION="$1"
 CRATE_ARCHIVE="$2"
 NPM_ARCHIVE="$3"
-USER_AGENT="honse-sim-release-workflow/0.1 (https://github.com/jalbarrang/torena-sim)"
+USER_AGENT="honse-sim-release-workflow/0.1 (https://github.com/jalbarrang/honse-sim)"
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT
 

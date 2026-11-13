@@ -63,7 +63,7 @@ manifest = {
     "license": "GPL-3.0-only",
     "repository": {
         "type": "git",
-        "url": "https://github.com/jalbarrang/torena-sim",
+        "url": "https://github.com/jalbarrang/honse-sim",
     },
     "files": [
         "uma_sim_wasm_bg.wasm",

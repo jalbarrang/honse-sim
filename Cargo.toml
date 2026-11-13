@@ -7,7 +7,7 @@ resolver = "2"
 version = "0.30.0"
 edition = "2021"
 license = "GPL-3.0-only"
-repository = "https://github.com/jalbarrang/torena-sim"
+repository = "https://github.com/jalbarrang/honse-sim"
 # Packages opt in to publication explicitly. The workspace default disables it.
 publish = false
 
