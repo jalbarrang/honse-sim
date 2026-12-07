@@ -55,7 +55,11 @@ import frida
 
 TARGET_PROCESS_NAMES = ["UmamusumePrettyDerby.exe", "UmamusumePrettyDerby"]
 PROCESS_KEYWORDS = ["uma", "musume", "derby", "cygames"]
+# Processes that contain a keyword but never host the client. Attaching to one
+# reports "GameAssembly not found" because it has no IL2CPP module at all.
+NON_GAME_PROCESS_NAMES = ["umamoe-companion"]
 MAX_WAIT_SECONDS = 3600
+GAME_ASSEMBLY_WAIT_SECONDS = 120
 WINE_SERVER_WAIT_SECONDS = 60
 FRIDA_SERVER_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "career-export")
 
@@ -100,6 +104,39 @@ def log(msg=""):
 
 
 # --- Injected script -------------------------------------------------------
+
+# Cheap check loaded before FRIDA_SCRIPT: the client is a Unity/IL2CPP build, so
+# its .exe exists for a while before Unity maps GameAssembly.dll. Attaching in
+# that window is fine; loading the real script then is not, unless the module is
+# there. This reports `present` once, then only when the module finally shows up.
+GA_PROBE_SCRIPT = r"""
+(function() {
+    "use strict";
+
+    const GA_NAMES = [
+        "GameAssembly.dll", "GameAssembly",
+        "libil2cpp.so", "UnityFramework", "GameAssembly.dylib",
+    ];
+
+    function findGameAssembly() {
+        for (const name of GA_NAMES) {
+            try { const mod = Process.getModuleByName(name); if (mod) return mod; } catch(e) {}
+        }
+        return null;
+    }
+
+    const found = findGameAssembly();
+    send({ type: "probe", present: !!found });
+    if (found) return;
+
+    const timer = setInterval(() => {
+        const mod = findGameAssembly();
+        if (!mod) return;
+        clearInterval(timer);
+        send({ type: "probe", present: true });
+    }, 250);
+})();
+"""
 
 FRIDA_SCRIPT = r"""
 (function() {
@@ -880,21 +917,72 @@ def find_process(device):
 
     Enumeration goes through the device rather than a module-level helper;
     `frida.enumerate_processes()` does not exist in frida 17.
+
+    Exact exe names are matched across the whole process list before any
+    keyword fallback runs, so a process that merely contains a keyword cannot
+    win the race. `umamoe-companion.exe` contains "uma": matching it attaches
+    to a process with no GameAssembly.dll, which reports "GameAssembly not
+    found" while the client sits open next door.
     """
     deadline = time.time() + MAX_WAIT_SECONDS
     announced = False
     while time.time() < deadline:
-        for proc in device.enumerate_processes():
+        procs = device.enumerate_processes()
+        for proc in procs:
             if proc.name in TARGET_PROCESS_NAMES:
+                log(f"Found client {proc.name} (pid {proc.pid}).")
                 return proc.pid
+        for proc in procs:
             lowered = proc.name.lower()
+            if any(skip in lowered for skip in NON_GAME_PROCESS_NAMES):
+                continue
             if any(k in lowered for k in PROCESS_KEYWORDS):
+                log(f"Found client by name keyword: {proc.name} (pid {proc.pid}).")
                 return proc.pid
         if not announced:
             log("Waiting for Umamusume to start...")
             announced = True
         time.sleep(2)
     raise SystemExit("Game process not found.")
+
+
+def wait_for_game_assembly(session, pid, timeout=GAME_ASSEMBLY_WAIT_SECONDS):
+    """Block until `pid` has mapped its IL2CPP module.
+
+    The client is Unity/IL2CPP: the .exe is running for a while before Unity
+    maps GameAssembly.dll, so a tool started alongside the game attaches before
+    the module exists. Loading the main script in that window fails with
+    "GameAssembly not found" even though the right process was attached. Wait
+    for the module instead of reporting it missing.
+    """
+    state = {"present": False}
+    probe = session.create_script(GA_PROBE_SCRIPT)
+
+    def on_message(message, _data):
+        payload = message.get("payload") or {}
+        if message["type"] == "send" and payload.get("present"):
+            state["present"] = True
+
+    probe.on("message", on_message)
+    probe.load()
+    deadline = time.time() + timeout
+    announced = False
+    try:
+        while not state["present"]:
+            if time.time() > deadline:
+                raise SystemExit(
+                    f"pid {pid} never mapped GameAssembly.dll; that is not the "
+                    "Umamusume client."
+                )
+            if not announced:
+                log("Waiting for GameAssembly.dll to load...")
+                announced = True
+            time.sleep(0.25)
+    finally:
+        try:
+            probe.unload()
+        except Exception:
+            pass
 
 
 def resolve_target():
@@ -1034,6 +1122,13 @@ def main():
     device, pid, server = resolve_target()
     log(f"Attaching to pid {pid}...")
     session = device.attach(pid)
+    try:
+        wait_for_game_assembly(session, pid)
+    except BaseException:
+        session.detach()
+        if server is not None:
+            server.terminate()
+        raise
     script = session.create_script(FRIDA_SCRIPT)
 
     done = {"written": False}

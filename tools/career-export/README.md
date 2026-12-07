@@ -117,6 +117,15 @@ If it says the career object is not latched yet, leave the skill screen and open
 it again. `WorkSingleModeData` goes quiet while a screen sits idle, so the
 pointer it needs only appears once a career screen redraws.
 
+If it says `GameAssembly not found`, nothing is wrong with the client. The
+script attached before Unity mapped `GameAssembly.dll` (it is a Unity/IL2CPP
+build, so the `.exe` is running for a while before that module appears), or it
+attached to another process entirely. It now waits up to two minutes for the
+module and prefers the real client exe over processes that merely contain a
+keyword in their name, so the remaining case is a run aimed at the wrong
+process: the startup line names the pid it chose, and a pid whose process turns
+out never to map `GameAssembly.dll` is rejected as not the client.
+
 The script refuses to write a file when the core career read is incomplete. A
 JSON with zeroed stats looks valid to whatever reads it and would silently
 produce a wrong result, which is worse than no file at all.
