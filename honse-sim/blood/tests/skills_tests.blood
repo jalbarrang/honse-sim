@@ -185,14 +185,51 @@ test "a precondition has to happen before the skill can" {
     assert race.runners[0].used_skills == [MEASURED.clone()]
 }
 
-test "golds that activate golds stop" {
-    let first = simple_skill(MEASURED, "phase>=1", 37, 10000.0, .SelfOnly)
-    let second = simple_skill(ADDED, "phase>=1", 37, 10000.0, .SelfOnly)
-    first.rarity = .Gold
-    second.rarity = .Gold
-    let race = contested_with([first, second])
-    run_round(mut race, 5)
-    assert race.runners[0].used_skills.len() == 2
+priv fn gold_caster(id: str, condition: str) -> Skill {
+    let skill = simple_skill(id, condition, 37, 20000.0, .SelfOnly)
+    skill.rarity = .Gold
+    skill
+}
+
+test "golds that activate golds each fire once" {
+    for seed in 0..8u64 {
+        let skills = [gold_caster("200011", "phase>=1"), gold_caster("200021", "order>=9"), gold_caster("200031", "order>=9")]
+        let race = contested_with(skills)
+        run_round(mut race, seed)
+        let used = race.runners[0].used_skills.clone()
+        used.sort()
+        assert used == ["200011", "200021", "200031"]
+    }
+}
+
+priv fn until_finish(id: str, condition: str, effect_type: i32, modifier: f64) -> Skill {
+    let skill = simple_skill(id, condition, effect_type, modifier, .SelfOnly)
+    skill.alternatives[0].base_duration = -1.0
+    skill
+}
+
+test "a duration of -1 runs from the start of the effect to the finish" {
+    let me = plain_runner("Subject", .FrontRunner)
+    me.skills = [until_finish("100951", "phase>=2", 22, 1500.0), until_finish("1300011", "phase>=1", 31, 1000.0)]
+    let setup = setup_of(full_course(), [me, plain_runner("Other", .LateSurger)])
+    setup.settings.wit_checks = false
+    let result = run_race_sim(move setup, Sampling { nsamples: 2, master_seed: 3 }, [0])?
+    for round in result.collected {
+        for id in ["100951", "1300011"] {
+            let entries = round.focus[0].skill_activations.lookup(id) ?? []
+            assert entries.len() == 1
+            assert entries[0].start < 1700.0 && entries[0].end == 2400.0
+        }
+    }
+}
+
+test "race-long vision holds to the end and starts over each round" {
+    let race = contested_with([until_finish("201551", "phase>=0", 8, 100000.0)])
+    for seed in 0..2u64 {
+        run_round(mut race, seed)
+        assert race.runners[0].used_skills == ["201551"]
+        assert near(race.runners[0].visible_distance(), VISIBLE_DISTANCE + 10.0, 1e-9)
+    }
 }
 
 test "a state counts its seconds from the tick it starts" {

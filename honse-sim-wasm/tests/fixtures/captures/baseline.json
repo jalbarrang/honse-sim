@@ -1281,19 +1281,19 @@
   },
   "Special Week-74.2200s-20260823.json": {
     "free": {
-      "finishTimeMae": 0.4076217651367181,
-      "finishTimeBias": 0.08670268588595793,
+      "finishTimeMae": 0.4082784440782316,
+      "finishTimeBias": 0.08661571078830359,
       "winnerHitRate": 0.225,
-      "orderSpearman": 0.22374999999999998,
+      "orderSpearman": 0.21999999999999997,
       "spurtStartMae": 0.4163937038845486,
-      "skillActivationError": 0.3001497005988024,
-      "trajectoryMae": 5.531428402617891,
-      "speedMae": 0.2597020993834026,
-      "speedBias": 0.011660886238482363,
-      "hpMae": 42.92349189428584,
-      "hpBias": 28.308756008047325,
+      "skillActivationError": 0.30014970059880236,
+      "trajectoryMae": 5.533725002375065,
+      "speedMae": 0.2607711787102267,
+      "speedBias": 0.012065673622269504,
+      "hpMae": 42.91050788599129,
+      "hpBias": 28.30378062387562,
       "rushedAgreement": 0.9951867816091973,
-      "laneMae": 0.9399438569475347
+      "laneMae": 0.9386550627047041
     },
     "pinned": {
       "finishTimeMae": 0.17472443050808473,
@@ -1921,19 +1921,19 @@
   },
   "Vodka-74.5581s-20260831.json": {
     "free": {
-      "finishTimeMae": 0.321835751003688,
-      "finishTimeBias": 0.053066423204209436,
+      "finishTimeMae": 0.32111136118570804,
+      "finishTimeBias": 0.053790813022189354,
       "winnerHitRate": 0.025,
-      "orderSpearman": 0.38875000000000004,
-      "spurtStartMae": 3.628203667534712,
-      "skillActivationError": 0.23828671328671325,
-      "trajectoryMae": 5.552656371006544,
-      "speedMae": 0.227429944335402,
-      "speedBias": 0.029578734300711444,
-      "hpMae": 48.79847571262023,
-      "hpBias": 0.8823732630074832,
+      "orderSpearman": 0.38750000000000007,
+      "spurtStartMae": 3.8119676378037943,
+      "skillActivationError": 0.23846153846153842,
+      "trajectoryMae": 5.553533352311059,
+      "speedMae": 0.22778057291862633,
+      "speedBias": 0.029773020701045018,
+      "hpMae": 48.73818025722153,
+      "hpBias": 1.0783616399988045,
       "rushedAgreement": 0.9900196656833835,
-      "laneMae": 0.9818956754737725
+      "laneMae": 0.9818937119781973
     },
     "pinned": {
       "finishTimeMae": 0.15909129248724854,
@@ -1945,8 +1945,8 @@
       "trajectoryMae": 4.07847191740579,
       "speedMae": 0.17955038315845648,
       "speedBias": 0.06604790299972671,
-      "hpMae": 15.535123690158416,
-      "hpBias": -5.927832023491753,
+      "hpMae": 15.234453954202218,
+      "hpBias": -5.6532039542022225,
       "rushedAgreement": 0.9980654761904761,
       "laneMae": 0.7667105745114523
     }

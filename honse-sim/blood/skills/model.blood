@@ -119,6 +119,8 @@ pub fn ResolvedEffect.is_emitted(e: ResolvedEffect) -> bool {
     e.effect_type == .RushedDuration || (e.target == .AllAllies && e.modifier > 0.0)
 }
 
+pub fn ResolvedEffect.lasts_until_finish(e: ResolvedEffect) -> bool { e.base_duration < 0.0 }
+
 pub fn ResolvedEffect.harms(e: ResolvedEffect) -> bool { e.modifier < 0.0 || e.effect_type == .RushedDuration }
 
 pub fn Skill.is_injectable_debuff(s: Skill) -> bool {

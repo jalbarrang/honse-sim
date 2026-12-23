@@ -103,6 +103,7 @@ priv fn clear_effects(mut e: ActiveEffects) {
 pub fn Runner.reset_skills(mut r: Runner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
     clear_effects(mut r.own_effects)
     clear_effects(mut r.received_effects)
+    r.race_long_vision = 0.0
     r.skills_activated_count = 0
     r.skills_activated_phase_map = [0, 0, 0, 0]
     r.skills_activated_half_race_map = [0, 0]
@@ -267,7 +268,7 @@ pub fn Runner.visible_distance(r: Runner) -> f64 {
     for e in r.own_effects.visible_distance { own += e.modifier }
     let received: f64 = 0.0
     for e in r.received_effects.visible_distance { received += e.modifier }
-    std.f64.max(VISIBLE_DISTANCE + own + received, 0.0)
+    std.f64.max(VISIBLE_DISTANCE + r.race_long_vision + own + received, 0.0)
 }
 
 priv fn extend_durations(mut r: Runner, field: Field) {
@@ -451,7 +452,12 @@ priv fn activate_skill(mut r: Runner, skill: PendingSkill, leader: Option<f64>) 
             r.activated_advantage_effect_types |= 1u64 << effect.effect_type.code().to_u64()
         }
         let scale = if skill.rarity == .Evolution { r.modifiers.evolved_duration_scale } else { 1.0 }
-        apply_own_effect(mut r, skill, effect, effect.base_duration * stretch * (distance / 1000.0) * scale, leader)
+        let duration = if effect.lasts_until_finish() {
+            std.f64.INFINITY
+        } else {
+            effect.base_duration * stretch * (distance / 1000.0) * scale
+        }
+        apply_own_effect(mut r, skill, effect, duration, leader)
     }
     let half: u64 = if r.position >= distance / 2.0 { 1 } else { 0 }
     r.skills_activated_half_race_map[half] += 1
@@ -540,6 +546,10 @@ priv fn apply_shared_effect(
 }
 
 priv fn apply_own_effect(mut r: Runner, skill: PendingSkill, effect: ResolvedEffect, duration: f64, leader: Option<f64>) {
+    if effect.effect_type == .VisibleDistance && effect.lasts_until_finish() {
+        r.race_long_vision += effect.modifier
+        return
+    }
     if effect.effect_type == .Recovery && effect.modifier > 0.0 { r.heals_activated_count += 1 }
     let active = std.mem.take(mut r.own_effects)
     let extends = skill.duration_scaling == .PerOvertake
@@ -550,19 +560,20 @@ priv fn apply_own_effect(mut r: Runner, skill: PendingSkill, effect: ResolvedEff
         .ChangeStrategy => { r.position_keep_strategy = .Runaway }
         .ExtendEvolvedDuration => { r.modifiers.evolved_duration_scale = effect.modifier }
         .ActivateRandomGold => {
-            if skill.cooldown.is_none() { r.pending_removal.insert(skill.skill_id.clone()) }
-            activate_random_golds(mut r, skill.skill_id, effect.modifier.to_u64(), leader)
+            if is_random_gold(skill.rarity) { r.pending_removal.insert(skill.skill_id.clone()) }
+            activate_random_golds(mut r, effect.modifier.to_u64(), leader)
         }
         _ => {}
     }
 }
 
-priv fn unused_golds(r: Runner, caster: str) -> Vec<PendingSkill> {
+priv fn is_random_gold(rarity: SkillRarity) -> bool { rarity == .Gold || rarity == .Evolution }
+
+priv fn unused_golds(r: Runner) -> Vec<PendingSkill> {
     let seen: Set<str> = Set.new()
     let golds: Vec<PendingSkill> = []
     for skill in r.skills {
-        if skill.rarity != .Gold && skill.rarity != .Evolution { continue }
-        if skill.skill_id == caster { continue }
+        if !is_random_gold(skill.rarity) { continue }
         if !seen.insert(base_skill_id(skill.skill_id).clone()) { continue }
         if r.pending_removal.contains(skill.skill_id) || r.used_skills.contains(skill.skill_id) { continue }
         let here = Window { start: r.position, end: r.position + 1.0 }
@@ -571,18 +582,16 @@ priv fn unused_golds(r: Runner, caster: str) -> Vec<PendingSkill> {
     golds
 }
 
-priv fn activate_random_golds(mut r: Runner, caster: str, count: u64, leader: Option<f64>) {
-    let golds = unused_golds(r, caster)
+priv fn activate_random_golds(mut r: Runner, count: u64, leader: Option<f64>) {
+    let golds = unused_golds(r)
     let i = golds.len()
     while i > 0 {
         i -= 1
         golds.swap(i, r.random_gold_rng.uniform(i.to_u32() + 1).to_u64())
     }
     golds.truncate(std.num.min(count, golds.len()))
-    for gold in golds {
-        r.pending_removal.insert(gold.skill_id.clone())
-        activate_skill(mut r, gold, leader)
-    }
+    for gold in golds { r.pending_removal.insert(gold.skill_id.clone()) }
+    for gold in golds { activate_skill(mut r, gold, leader) }
 }
 
 pub fn Runner.process_debuffs(mut r: Runner) {

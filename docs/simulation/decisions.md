@@ -59,9 +59,10 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 - `baseDurationUsage` stretches the effects on the caster, not the ones sent to others. HP and the gap to the leader are read once, before the skill changes them. Usage 4 adds one second per 1000 m of course for each overtake, at most three times. Usages 5 and 6 are not modeled and run for the plain duration.
 - **Assumption:** usage 11 pays 1.0, 1.1, 1.2 and 1.25 for up to 1, 2, 3 and 4 or more overtakes on late corners. The table comes from Japanese guides, not from game data.
 - Speed lost to a natural-deceleration effect is given back when it ends. It is added to the runner's own speed, so the runner slows down from there instead of dropping at once.
-- A random gold effect draws from every gold or evolved skill the runner has not used, also ones the course ruled out. The caster and a gold already drawn are out, so golds that activate golds cannot loop.
+- A random gold effect draws from every gold or evolved skill the runner has not used, also ones the course ruled out. A gold caster and every gold drawn count as used before any of them fires, so golds that activate golds fire once each.
 - An effect aimed at others that cannot be sent to them does nothing. It never lands on the caster instead.
-- Vision reaches 20 m plus the vision effects a runner has. **Known gap:** a vision effect with duration -1, as on some green skills, ends at once instead of lasting the race. The torena-hub engine does the same, and a fix must land in both.
+- Vision reaches 20 m plus the vision effects a runner has.
+- A duration of -1 on the caster's own effect means until the finish. The Japanese texts of `100951` ("until the goal" in a sprint) and `1300011`, `1300021`, `1300031` ("always during the race") say so. For the vision of the Savvy skills (`201521` to `201552`) it comes from player knowledge, because the captures cannot tell. That vision is a flat bonus for the round, so it shows no window in the telemetry.
 - A debuff on others never touches its caster. A teammate counts as a target but takes no harm. Harm is a negative strength or a longer rush, whose number is positive. Good effects do reach teammates. Every outbox is read before any debuff lands, so one delivery cannot change who the next one hits.
 - Frenzied restarts a rush with a fixed length. It does not extend it or stack, and the runner cannot calm down early.
 
@@ -129,6 +130,7 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 
 - The default is 40 seeds. With 8, the noise between runs was as large as the changes to measure. Scores from different seed counts cannot be compared.
 - The baseline was saved again when skill timing, strength scaling, vision and the new targets were ported from torena-hub. Over the 62 races at 40 seeds, the mean skill activation error went from 0.258 to 0.251 and the mean finish time error from 0.320 s to 0.327 s (free runs). The new rules follow the mechanics reference, so the small loss in finish time was accepted.
+- Race-long vision for the Savvy skills moved 23 of the 1,612 scores, in two races. The means above did not change.
 - Each score may get worse by a small tolerance, which only absorbs rounding between machines.
 - A pinned run fails when it fires other skills than the game did, because its scores mean nothing then.
 - Lane error is not a number when a recording has no lanes, so a missing column never looks perfect.

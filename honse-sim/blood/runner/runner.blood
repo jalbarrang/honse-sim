@@ -257,6 +257,7 @@ pub struct Runner {
     pub pending_debuffs: Vec<PendingDebuff> = []
     pub pending_removal: Set<str> = Set.new()
     pub triggers: Vec<SkillTrigger> = []
+    pub race_long_vision: f64 = 0.0
     pub triggers_built: bool = false
     pub triggers_trajectory: Option<OrderTrajectory> = .None
 
