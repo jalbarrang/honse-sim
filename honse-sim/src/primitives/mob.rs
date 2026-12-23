@@ -37,6 +37,7 @@ fn mob_runner(index: usize, strategy: Strategy, stats: i32) -> CreateRunner {
         mood: Mood::Normal,
         strategy,
         popularity: 0,
+        fans: None,
         team: None,
         aptitudes: RunnerAptitudes {
             distance: Aptitude::A,

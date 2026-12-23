@@ -93,6 +93,17 @@ pub struct StaminaLedger {
     pub baseline_spent: f64,
     /// HP actually drained across every tick.
     pub total_spent: f64,
+    /// What the same ticks would have cost with every status modifier at 1.0 —
+    /// the speed the runner actually travelled, with no downhill discount, no
+    /// pace-down discount and none of the rushed, spot-struggle or dueling
+    /// penalties. The whole effect of the status modifiers is
+    /// `total_spent - running_spent`, exactly, because each tick is the same
+    /// `hp_per_second_at` call with `modifier` substituted.
+    ///
+    /// Distinct from [`Self::baseline_spent`], which also takes the speed the
+    /// mechanics supplied back out: that one is the reference for pricing a
+    /// cause's counterfactual, this one is what the running itself cost.
+    pub running_spent: f64,
     /// Counterfactual amount attributed to downhill mode. Negative: a saving.
     pub downhill: f64,
     /// Counterfactual amount attributed to being rushed.

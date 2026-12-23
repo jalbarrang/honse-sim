@@ -9,7 +9,7 @@
 //! `DUELING_SAMPLES` overrides the seed count (default 8) and `DUELING_FIXTURE`
 //! filters by file name, the same knobs the accuracy harness exposes.
 //!
-//! Why this exists: the capture accuracy harness left an open item,
+//! Why this exists: `docs/simulation/patterns.md` carries an open item,
 //! "Late-race speed excess is overtaking time". Dueling fires in exactly that
 //! window — final straight, packed, top half — and grants both target speed and
 //! acceleration. The capture replay does not record dueling at all, so its share

@@ -15,6 +15,7 @@ use uma_sim_primitives::runner::mechanics::DuelingRates;
 use uma_sim_primitives::shared_kernel::ids::RunnerId;
 use uma_sim_primitives::shared_kernel::language::GroundCondition;
 use uma_sim_primitives::shared_kernel::params::RaceParameters;
+use uma_sim_primitives::skill_bashin::same_skill;
 use uma_sim_primitives::skills::model::Skill;
 
 /// Metres per horse length. The game scores one bashin as 2.5 m.
@@ -76,6 +77,12 @@ pub struct SkillRankEntry {
     pub median: f64,
     /// Per-sample bashin deltas, ascending.
     pub results: Vec<f64>,
+    /// Sampling races in which the candidate skill activated at least once.
+    ///
+    /// A marginal cannot separate "never fired" from "fired for no gain" — both
+    /// score zero — so the count is reported alongside it. The ranking engine
+    /// runs every race itself, so counting costs nothing here.
+    pub fires: u32,
 }
 
 /// Ranking output: one entry per candidate, in input order.
@@ -94,7 +101,7 @@ pub fn rank_skills(params: &SkillRankParams) -> Result<SkillRankData, SimError> 
         return Ok(SkillRankData::default());
     }
 
-    let baseline = run_positions(params, params.runner.clone());
+    let (baseline, _) = run_positions(params, params.runner.clone(), None);
 
     let mut entries = Vec::with_capacity(params.candidates.len());
     for candidate in &params.candidates {
@@ -108,7 +115,8 @@ pub fn rank_skills(params: &SkillRankParams) -> Result<SkillRankData, SimError> 
                 .any(|id| id == skill.skill_id.as_str())
         });
         runner.skills.push(candidate.skill.clone());
-        let candidate_positions = run_positions(params, runner);
+        let (candidate_positions, fires) =
+            run_positions(params, runner, Some(candidate.skill.skill_id.as_str()));
         entries.push(summarize(
             candidate.skill.skill_id.0.clone(),
             &baseline,
@@ -116,14 +124,20 @@ pub fn rank_skills(params: &SkillRankParams) -> Result<SkillRankData, SimError> 
             params.nsamples,
             params.window_start,
             params.window_end,
+            fires,
         )?);
     }
 
     Ok(SkillRankData { entries })
 }
 
-/// Run one runner for `nsamples` rounds and collect only its positions.
-fn run_positions(params: &SkillRankParams, runner: CreateRunner) -> PositionData {
+/// Run one runner for `nsamples` rounds and collect its positions, plus how many
+/// of those rounds activated `tracked` (when the caller names a skill to watch).
+fn run_positions(
+    params: &SkillRankParams,
+    runner: CreateRunner,
+    tracked: Option<&str>,
+) -> (PositionData, u32) {
     let mut settings = params.settings.clone();
     // A ranking measures a marginal, so isolate each skill's placement stream:
     // adding the candidate must not reshuffle the baseline's skills.
@@ -139,12 +153,26 @@ fn run_positions(params: &SkillRankParams, runner: CreateRunner) -> PositionData
     let collector = PositionDataCollector::for_runner_ids([id]);
     race.subscribe(collector.handle());
 
+    let mut fires = 0;
     for i in 0..params.nsamples {
         race.prepare_round(params.master_seed + i as u64);
         race.run();
+        // `used_skills` is cleared per round, so this reads just-finished round.
+        // Activation ids carry the execution suffix, hence `same_skill`.
+        if let Some(skill_id) = tracked {
+            let fired = race.runners().first().is_some_and(|runner| {
+                runner
+                    .used_skills
+                    .iter()
+                    .any(|used| same_skill(used, skill_id))
+            });
+            if fired {
+                fires += 1;
+            }
+        }
     }
 
-    collector.result()
+    (collector.result(), fires)
 }
 
 /// Per-sample bashin of `candidate` over `baseline` inside the window, then its summary.
@@ -155,6 +183,7 @@ fn summarize(
     nsamples: usize,
     window_start: f64,
     window_end: f64,
+    fires: u32,
 ) -> Result<SkillRankEntry, SimError> {
     let mut results = Vec::with_capacity(nsamples);
 
@@ -185,6 +214,7 @@ fn summarize(
         max: results[results.len() - 1],
         median,
         results,
+        fires,
     })
 }
 
@@ -224,4 +254,95 @@ fn round_positions(data: &PositionData, round: usize) -> Result<&[f64], SimError
         .and_then(|round| round.runners.first())
         .map(|runner| runner.position.as_slice())
         .ok_or(SimError::MissingCollectedRunner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mob::generate_mob_field;
+    use crate::runner::test_support::{test_course, test_race_params};
+    use uma_sim_primitives::shared_kernel::ids::SkillId;
+    use uma_sim_primitives::skills::effect::{SkillRarity, SkillTarget};
+    use uma_sim_primitives::skills::model::{RawSkillEffect, SkillAlternative};
+
+    /// A skill whose only gate is a ground condition.
+    fn ground_gated(skill_id: &str, ground: i32) -> Skill {
+        Skill {
+            skill_id: SkillId::new(skill_id),
+            rarity: SkillRarity::White,
+            tags: vec![],
+            activate_lot: Some(0),
+            level: 1,
+            alternatives: vec![SkillAlternative {
+                base_duration: 24_000.0,
+                base_duration_usage: None,
+                cooldown_time: None,
+                condition: format!("ground_condition=={ground}"),
+                precondition: None,
+                effects: vec![RawSkillEffect {
+                    modifier: 2_000.0,
+                    target: SkillTarget::SelfTarget,
+                    effect_type: 31,
+                    value_usage: None,
+                    value_level_usage: None,
+                    pre_applied_multiplier: None,
+                    target_details: None,
+                }],
+            }],
+        }
+    }
+
+    /// The marginal cannot tell "never fired" from "fired for no gain", so the
+    /// ranking counts the races each candidate fired in. Ground gates make the two
+    /// extremes exact: the race is Firm, so `ground_condition==1` always holds and
+    /// `ground_condition==2` never does.
+    #[test]
+    fn rank_counts_the_races_a_skill_fired_in() {
+        let mut runner = generate_mob_field()
+            .into_iter()
+            .next()
+            .expect("a mob runner");
+        runner.skills.clear();
+
+        let params = SkillRankParams {
+            course: test_course(),
+            ground: GroundCondition::Firm,
+            parameters: test_race_params(),
+            settings: SimulationSettings::default(),
+            dueling_rates: DuelingRates {
+                runaway: 10.0,
+                front_runner: 10.0,
+                pace_chaser: 10.0,
+                late_surger: 10.0,
+                end_closer: 10.0,
+            },
+            runner,
+            candidates: vec![
+                RankCandidate {
+                    skill: ground_gated("200001", 1),
+                    supersedes: vec![],
+                },
+                RankCandidate {
+                    skill: ground_gated("200002", 2),
+                    supersedes: vec![],
+                },
+            ],
+            nsamples: 3,
+            master_seed: 4242,
+            window_start: 0.0,
+            window_end: 2400.0,
+        };
+
+        let data = rank_skills(&params).expect("ranking runs");
+
+        assert_eq!(data.entries.len(), 2);
+        assert_eq!(
+            data.entries[0].fires, 3,
+            "a condition the race always meets must fire in every race"
+        );
+        assert_eq!(
+            data.entries[1].fires, 0,
+            "a condition the race never meets must fire in none"
+        );
+    }
 }

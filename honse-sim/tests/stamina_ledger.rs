@@ -38,9 +38,11 @@ fn race_params() -> RaceParameters {
         time_of_day: TimeOfDay::Midday,
         grade: Grade::G1,
         num_umas: Some(3),
-        order_ranges: None,
+        order_rate_ranges: None,
+        sampled_order_trajectory: None,
         skill_id: None,
         strategy_counts: None,
+        favorite_strategy: None,
         common_skills: None,
     }
 }
@@ -52,6 +54,7 @@ fn runner(name: &str, strategy: Strategy, stamina: i32) -> CreateRunner {
         mood: Mood::Great,
         strategy,
         popularity: 0,
+        fans: None,
         team: None,
         aptitudes: RunnerAptitudes {
             distance: Aptitude::A,

@@ -56,9 +56,11 @@ fn test_race_params() -> RaceParameters {
         time_of_day: TimeOfDay::Midday,
         grade: Grade::G1,
         num_umas: Some(9),
-        order_ranges: None,
+        order_rate_ranges: None,
+        sampled_order_trajectory: None,
         skill_id: None,
         strategy_counts: None,
+        favorite_strategy: None,
         common_skills: None,
     }
 }
@@ -70,6 +72,7 @@ fn empty_forced() -> CreateRunner {
         mood: Mood::Normal,
         strategy: Strategy::FrontRunner,
         popularity: 0,
+        fans: None,
         team: None,
         aptitudes: RunnerAptitudes {
             distance: Aptitude::A,

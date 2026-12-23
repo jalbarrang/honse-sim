@@ -76,6 +76,7 @@ fn skill(id: &str) -> Skill {
             // while the kernel walks the skill vector. A fixed trigger would
             // hide the reshuffling this test exists to catch.
             base_duration: 30000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "phase_random==1".to_owned(),
             precondition: None,
@@ -86,6 +87,7 @@ fn skill(id: &str) -> Skill {
                 value_usage: None,
                 value_level_usage: None,
                 pre_applied_multiplier: None,
+                target_details: None,
             }],
         }],
     }
@@ -98,6 +100,7 @@ fn runner(skills: Vec<Skill>) -> CreateRunner {
         mood: Mood::Great,
         strategy: Strategy::FrontRunner,
         popularity: 0,
+        fans: None,
         team: None,
         aptitudes: RunnerAptitudes {
             distance: Aptitude::A,
@@ -184,9 +187,11 @@ fn race_params() -> RaceParameters {
         time_of_day: TimeOfDay::Midday,
         grade: Grade::G1,
         num_umas: Some(1),
-        order_ranges: None,
+        order_rate_ranges: None,
+        sampled_order_trajectory: None,
         skill_id: None,
         strategy_counts: None,
+        favorite_strategy: None,
         common_skills: None,
     }
 }

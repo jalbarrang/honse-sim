@@ -17,6 +17,7 @@ use crate::shared_kernel::math::Timer;
 use crate::shared_kernel::region::{Region, RegionList};
 use crate::skills::activation::ActivationSamplePolicy;
 use crate::skills::condition::dynamic::DynamicCondition;
+use crate::skills::duration_scaling::DurationScalingPolicy;
 use crate::skills::effect::{SkillRarity, SkillTarget, SkillType};
 use crate::skills::level_scaling::level_multiplier;
 use crate::skills::value_scaling::ValueScalingPolicy;
@@ -51,6 +52,11 @@ pub struct RawSkillEffect {
     /// up to 1.2x with no way to notice.
     #[serde(default)]
     pub pre_applied_multiplier: Option<f64>,
+    /// The selector value for the two targets that need one: `UmaId` names an
+    /// uma and `AheadOfPosition` a placing (`skill_data.target_value_*`, called
+    /// `target_details` by the data dump). `None` for every other selector.
+    #[serde(default)]
+    pub target_details: Option<i32>,
 }
 
 /// A single alternative (condition branch) of a skill's effect data.
@@ -59,6 +65,11 @@ pub struct RawSkillEffect {
 pub struct SkillAlternative {
     /// Base duration in raw (×10000) units.
     pub base_duration: f64,
+    /// `skill_data.ability_time_usage_*`: how the duration is scaled from race
+    /// state at activation. Absent or `1` is [`DurationScalingPolicy::Direct`].
+    /// One code per alternative, so it lives here rather than per effect.
+    #[serde(default)]
+    pub base_duration_usage: Option<i32>,
     /// Optional cooldown between activations (raw units).
     #[serde(default)]
     pub cooldown_time: Option<f64>,
@@ -116,9 +127,20 @@ pub struct SkillEffectSpec {
     pub modifier: f64,
     /// How the runtime modifier is derived from `modifier`.
     pub value_scaling: ValueScalingPolicy,
+    /// The raw `ability_value_usage`. The policy alone cannot say *which* tiered
+    /// basis an effect scales on, and usage 12 (career fans) resolves against a
+    /// per-runner input the others do not have.
+    pub value_usage: Option<i32>,
+    /// The tier multiplier the extract already folded into `modifier`. Usage 12
+    /// divides it back out to re-apply the caster's own fan tier.
+    pub pre_applied_multiplier: Option<f64>,
     /// Optional level-usage discriminator. `Some(1)` means the skill level was
     /// already folded into `modifier` when this spec was built.
     pub value_level_usage: Option<i32>,
+    /// The selector value for the two targets that need one: `UmaId` names an
+    /// uma and `AheadOfPosition` a placing. Carried from the raw effect so the
+    /// resolver can answer them; `None` for every other selector.
+    pub target_details: Option<i32>,
 }
 
 /// A runtime-**resolved** effect: the value-scaling policy has already been
@@ -144,8 +166,8 @@ pub struct ResolvedSkillEffect {
 /// nothing rather than contributing a guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmodeledEffect {
-    /// The raw type id has no [`SkillType`] mapping (vision `8`, temptation
-    /// `13`, carnival/event `502`/`503`, ...). Carries the raw id.
+    /// The raw type id has no [`SkillType`] mapping (carnival/event `502`/`503`,
+    /// ...). Carries the raw id.
     EffectType(i32),
     /// The `value_usage` has no [`ValueScalingPolicy`] mapping, so the runtime
     /// value cannot be derived. Carries the raw usage.
@@ -203,7 +225,10 @@ fn classify_effect(
         base_duration,
         modifier: effect.modifier / 10000.0 * level_scale,
         value_scaling,
+        value_usage: effect.value_usage,
+        pre_applied_multiplier: effect.pre_applied_multiplier,
         value_level_usage: effect.value_level_usage,
+        target_details: effect.target_details,
     })
 }
 
@@ -215,10 +240,10 @@ fn classify_effect(
 ///
 /// Effects the engine cannot model are **skipped**, not fatal — see
 /// [`UnmodeledEffect`] for the two reasons. The game bundles unmodeled effects
-/// alongside ones we do model — e.g. every Savvy skill carries Wisdom Up (`5`)
-/// *and* a vision effect (`8`). Rejecting the whole alternative silently killed
-/// the entire skill (no trigger, no stat bonus, no proc). Dropping only the
-/// unmodeled effect keeps the known ones live. An alternative whose effects are
+/// alongside ones we do model — e.g. a Savvy skill's Wisdom Up (`5`) next to a
+/// carnival/event effect (`502`). Rejecting the whole alternative silently
+/// killed the entire skill (no trigger, no stat bonus, no proc). Dropping only
+/// the unmodeled effect keeps the known ones live. An alternative whose effects are
 /// *all* unmodeled yields an empty list, which `build_skill_data` treats as "no
 /// trigger" (correct — there is nothing to simulate).
 ///
@@ -290,6 +315,8 @@ pub struct SkillTrigger {
     pub effects: Vec<SkillEffectSpec>,
     /// Extra runtime gate evaluated each tick (`None` == always-true).
     pub extra_condition: Option<DynamicCondition>,
+    /// What has to happen earlier in the race before the condition counts.
+    pub precondition: Option<Precondition>,
     /// For `EnemyStrategy`-targeted (and Kakari-strategy) external debuffs, the
     /// running style the debuff hits — derived from the activation condition
     /// (`running_style_count_<style>_otherself`), since the effect data does not
@@ -301,6 +328,22 @@ pub struct SkillTrigger {
     /// carries several trigger windows can activate again at a later window
     /// once this has elapsed since the previous activation.
     pub cooldown: Option<f64>,
+    /// How this alternative's effect duration is scaled from race state
+    /// (`skill_data.ability_time_usage_*`).
+    pub duration_scaling: DurationScalingPolicy,
+}
+
+/// The live part of an alternative's `precondition`.
+///
+/// A precondition only has to hold once: from then on the alternative waits on
+/// its main condition alone. One with no live part needs no entry, because
+/// reaching its region is already enforced by the trigger window.
+#[derive(Debug, Clone)]
+pub struct Precondition {
+    /// Where on the course it may be met.
+    pub regions: RegionList,
+    /// The runtime gate that has to hold there.
+    pub condition: DynamicCondition,
 }
 
 /// A skill whose trigger point has been fixed, awaiting the runner reaching it.
@@ -323,6 +366,9 @@ pub struct PendingSkill {
     pub effects: Vec<SkillEffectSpec>,
     /// Extra runtime gate evaluated each tick (`None` == always-true).
     pub extra_condition: Option<DynamicCondition>,
+    /// The precondition still to be met. Cleared for the rest of the race on the
+    /// first tick it holds.
+    pub precondition: Option<Precondition>,
     /// Derived target running style for `EnemyStrategy` external debuffs (see
     /// [`SkillTrigger::target_strategy`]).
     pub target_strategy: Option<Strategy>,
@@ -335,6 +381,9 @@ pub struct PendingSkill {
     /// [`SkillTrigger::cooldown`]). Carried per pending trigger so every
     /// window of a cooldown skill arms the same gate.
     pub cooldown: Option<f64>,
+    /// How this skill's effect duration is scaled from race state (see
+    /// [`SkillTrigger::duration_scaling`]).
+    pub duration_scaling: DurationScalingPolicy,
 }
 
 /// An opponent-facing (external) debuff a runner emitted this frame, awaiting the
@@ -354,6 +403,9 @@ pub struct EmittedDebuff {
     pub target: SkillTarget,
     /// Derived target running style for `EnemyStrategy`/`KakariStrategy`.
     pub target_strategy: Option<Strategy>,
+    /// The selector value for `UmaId`/`AheadOfPosition`, copied off the effect
+    /// spec so the resolver can name the uma or the placing.
+    pub target_details: Option<i32>,
 }
 
 /// A targeted (debuff/ally) skill awaiting its trigger point.
@@ -384,9 +436,15 @@ pub struct ActiveSkill {
     pub effect_target: SkillTarget,
     /// Effect type.
     pub effect_type: SkillType,
-    /// Whether the current-speed effect decays naturally on expiry (adds a
-    /// one-frame acceleration when it ends).
+    /// Whether the current-speed effect decays naturally on expiry: the
+    /// modifier moves into the runner's own current speed so true speed is
+    /// continuous and the ordinary deceleration rule takes over.
     pub natural_deceleration: bool,
+    /// Overtakes already spent extending this effect's timer, for a duration
+    /// policy that grows while active
+    /// ([`DurationScalingPolicy::IncrementOrderUp`]). `None` for every fixed
+    /// duration, which is the overwhelming majority.
+    pub overtake_extensions: Option<u8>,
 }
 
 /// A currently-active targeted (debuff/ally) effect on a runner.
@@ -408,6 +466,7 @@ mod tests {
     fn build_skill_effects_scales_by_10000() {
         let alt = SkillAlternative {
             base_duration: 30000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "phase>=2".to_owned(),
             precondition: None,
@@ -419,6 +478,7 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: -10000.0,
@@ -427,6 +487,7 @@ mod tests {
                     value_usage: Some(8),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
             ],
         };
@@ -443,11 +504,12 @@ mod tests {
     #[test]
     fn build_skill_effects_skips_unknown_type_and_keeps_known() {
         // Regression: a Savvy-shaped alternative bundles Wisdom Up (5, modeled)
-        // with a vision effect (8, unmodeled). The unknown type must be dropped,
-        // not reject the whole alternative — otherwise the skill silently never
-        // activates and the wit bonus is lost.
+        // with an effect the engine has no type for. The unknown type must be
+        // dropped, not reject the whole alternative — otherwise the skill
+        // silently never activates and the wit bonus is lost.
         let alt = SkillAlternative {
             base_duration: -10000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "running_style==2".to_owned(),
             precondition: None,
@@ -459,32 +521,64 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 100000.0,
                     target: SkillTarget::SelfTarget,
-                    effect_type: 8, // vision (unmodeled)
+                    effect_type: 502, // carnival/event (unmodeled)
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
             ],
         };
         let effects = build_skill_effects(&alt, 1);
-        assert_eq!(effects.len(), 1, "the unmodeled type-8 effect is dropped");
+        assert_eq!(effects.len(), 1, "the unmodeled type-502 effect is dropped");
         assert_eq!(effects[0].effect_type, SkillType::WisdomUp);
         assert_eq!(effects[0].modifier, 60.0);
     }
 
     #[test]
+    fn a_vision_effect_is_modeled_in_metres() {
+        // docs/race-mechanics/chapters/07-lane.md § Vision: visible distance is
+        // in metres, and every vision skill in the data is `valueUsage: 1`
+        // (direct), so the raw 150000 is 15 m on top of the 20 m base.
+        let alt = SkillAlternative {
+            base_duration: 300000.0,
+            base_duration_usage: None,
+            cooldown_time: None,
+            condition: "distance_type==3&phase_random==0".to_owned(),
+            precondition: None,
+            effects: vec![RawSkillEffect {
+                modifier: 150000.0,
+                target: SkillTarget::SelfTarget,
+                effect_type: 8,
+                value_usage: Some(1),
+                value_level_usage: Some(1),
+                pre_applied_multiplier: None,
+                target_details: None,
+            }],
+        };
+        let effects = build_skill_effects(&alt, 1);
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect_type, SkillType::VisibleDistance);
+        assert_eq!(effects[0].modifier, 15.0);
+        assert_eq!(effects[0].base_duration, 30.0);
+        assert!(unmodeled_effects(&alt).is_empty());
+    }
+
+    #[test]
     fn unmodeled_effects_reports_exactly_what_build_drops() {
         // One effect per drop reason plus a modeled Direct one: an unsupported
-        // usage (19), a tiered usage that never said which tier it carries (12),
+        // usage (22), a tiered usage that never said which tier it carries (12),
         // and an unmodeled effect type (8). The report and the builder must
         // partition the same list — anything else means a consumer is told
         // something the simulation does not do.
         let alt = SkillAlternative {
             base_duration: 50000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "phase>=2".to_owned(),
             precondition: None,
@@ -496,6 +590,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 500.0,
@@ -504,22 +599,25 @@ mod tests {
                     value_usage: Some(12),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 500.0,
                     target: SkillTarget::SelfTarget,
-                    effect_type: 8,
+                    effect_type: 502,
                     value_usage: Some(1),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 500.0,
                     target: SkillTarget::SelfTarget,
                     effect_type: 27,
-                    value_usage: Some(19),
+                    value_usage: Some(22),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
             ],
         };
@@ -528,8 +626,8 @@ mod tests {
             unmodeled_effects(&alt),
             vec![
                 (1, UnmodeledEffect::MissingPreAppliedMultiplier(12)),
-                (2, UnmodeledEffect::EffectType(8)),
-                (3, UnmodeledEffect::ValueUsage(19)),
+                (2, UnmodeledEffect::EffectType(502)),
+                (3, UnmodeledEffect::ValueUsage(22)),
             ]
         );
         assert_eq!(
@@ -543,6 +641,7 @@ mod tests {
     fn unmodeled_effects_is_empty_for_a_fully_modeled_alternative() {
         let alt = SkillAlternative {
             base_duration: 30000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "phase>=2".to_owned(),
             precondition: None,
@@ -553,6 +652,7 @@ mod tests {
                 value_usage: None,
                 value_level_usage: None,
                 pre_applied_multiplier: None,
+                target_details: None,
             }],
         };
         assert!(unmodeled_effects(&alt).is_empty());
@@ -562,6 +662,7 @@ mod tests {
     fn build_skill_effects_all_unknown_yields_empty() {
         let alt = SkillAlternative {
             base_duration: 0.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: String::new(),
             precondition: None,
@@ -572,6 +673,7 @@ mod tests {
                 value_usage: None,
                 value_level_usage: None,
                 pre_applied_multiplier: None,
+                target_details: None,
             }],
         };
         assert!(build_skill_effects(&alt, 1).is_empty());
@@ -591,6 +693,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 12000.0,
+                base_duration_usage: Some(3),
                 cooldown_time: Some(2000.0),
                 condition: "phase>=1".to_owned(),
                 precondition: None,
@@ -601,12 +704,17 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         };
         let json = serde_json::to_string(&skill).expect("serialize");
         assert!(json.contains("\"skillId\":"), "json was: {json}");
         assert!(json.contains("\"baseDuration\":12000"));
+        assert!(
+            json.contains("\"baseDurationUsage\":3"),
+            "duration usage must survive the boundary; json was: {json}"
+        );
         assert!(json.contains("\"cooldownTime\":2000"));
         assert!(json.contains("\"type\":27"));
 

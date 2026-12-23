@@ -19,7 +19,8 @@ pub enum ValueScalingPolicy {
     /// A tiered multiplier the data extract has **already applied** to the
     /// stored modifier, so this policy resolves to that modifier unchanged.
     ///
-    /// Covers every basis whose tiers top out at 1.2×:
+    /// Covers every basis whose tiers top out at 1.2×. Usage 12 and 13 then
+    /// re-resolve against the runner's own input (see `pre_applied_tier_value`):
     ///
     /// | usage | basis | tier at 1.2× |
     /// |---|---|---|
@@ -43,17 +44,30 @@ pub enum ValueScalingPolicy {
     /// not say which tier was applied is dropped rather than assumed, because
     /// assuming would understate it by up to 1.2× with nothing to notice.
     /// Modeling any of these for real means dividing that multiplier back out
-    /// first. See docs/race-mechanics/ § "Value Scaling, Ability Value Usage".
+    /// first. See docs/race-mechanics/chapters/06-skills.md § "Value Scaling, Ability Value Usage".
     PreAppliedTier,
     /// Reserved for usage 14, enabled once activated-tag state exists.
     MultiplyActivatedTaggedSkillCount,
+    /// Usage 11: multiplied by how many runners the caster passed on a corner
+    /// from the late race on (see [`late_corner_overtake_multiplier`]).
+    MultiplyLateCornerOvertakeCount,
+    /// Usage 19: a flat +0.1 added to the modifier when the caster is at least
+    /// [`DISTANCE_DIFF_TOP_THRESHOLD`] behind the leader at activation.
+    AddDistanceDiffTop,
 }
+
+/// Gap to the leader (meters) at which usage 19 adds its bonus.
+pub const DISTANCE_DIFF_TOP_THRESHOLD: f64 = 20.0;
+/// Flat modifier usage 19 adds once the gap is reached (+0.1 m/s for Target Speed).
+pub const DISTANCE_DIFF_TOP_BONUS: f64 = 0.1;
 
 /// Whether a raw value usage requires *caster* context (read-only activated-skill
 /// state) to resolve, and so cannot be resolved for an injected effect that has
-/// no caster. Usage 14 counts the caster's activated green skills.
+/// no caster. Usage 14 counts the caster's activated green skills; usage 19
+/// reads the caster's gap to the leader; usage 11 counts the caster's
+/// late-race corner overtakes.
 pub fn requires_caster_context(value_usage: Option<i32>) -> bool {
-    matches!(value_usage, Some(14))
+    matches!(value_usage, Some(11 | 14 | 19))
 }
 
 /// A raw usage the simulator cannot faithfully evaluate.
@@ -75,7 +89,9 @@ impl ValueScalingPolicy {
             None | Some(1) => Ok(Self::Direct),
             Some(2 | 3..=7 | 10 | 12 | 13 | 24) => Ok(Self::PreAppliedTier),
             Some(8 | 9) => Ok(Self::MultiplyRandom),
+            Some(11) => Ok(Self::MultiplyLateCornerOvertakeCount),
             Some(14) => Ok(Self::MultiplyActivatedTaggedSkillCount),
+            Some(19) => Ok(Self::AddDistanceDiffTop),
             Some(value) => Err(UnsupportedValueUsage(value)),
         }
     }
@@ -91,6 +107,11 @@ impl ValueScalingPolicy {
             // Usage 14 is a generic count-based value multiplier (Copano Rickey
             // scales Target Speed and Acceleration); not restricted by type.
             Self::MultiplyActivatedTaggedSkillCount => true,
+            // Lyrical Journey (100571) adds to Target Speed; the bonus is flat,
+            // so nothing about it depends on the effect type.
+            Self::AddDistanceDiffTop => true,
+            // Firelight (110341) scales Target Speed; a plain multiplier.
+            Self::MultiplyLateCornerOvertakeCount => true,
         }
     }
 }
@@ -107,6 +128,19 @@ pub struct EffectResolutionContext<'a> {
     skill_rng: Option<&'a mut dyn Prng>,
     /// Number of distinct activated skills carrying a green tag (601–615).
     activated_green_count: usize,
+    /// The caster's career fan count (usage 12). `None` = unknown, which keeps
+    /// the extract's assumption of the top tier.
+    career_fans: Option<u32>,
+    /// The caster's gap to the leader in meters at activation (usage 19).
+    /// `None` = unknown (the vacuum engine has no real leader), which assumes
+    /// the bonus tier.
+    distance_from_top: Option<f64>,
+    /// Runners the caster passed on a corner from the late race on (usage 11).
+    /// `None` = unknown (vacuum), which assumes the top tier.
+    late_corner_overtakes: Option<i64>,
+    /// The caster's highest raw (pre-mood) base stat (usage 13). `None` keeps
+    /// the extract's assumption of the top tier.
+    highest_raw_stat: Option<i32>,
 }
 
 impl<'a> EffectResolutionContext<'a> {
@@ -115,12 +149,40 @@ impl<'a> EffectResolutionContext<'a> {
         Self {
             skill_rng,
             activated_green_count: 0,
+            career_fans: None,
+            distance_from_top: None,
+            late_corner_overtakes: None,
+            highest_raw_stat: None,
         }
     }
 
     /// Set the activated green-skill count used by caster-context scaling.
     pub fn with_activated_green_count(mut self, count: usize) -> Self {
         self.activated_green_count = count;
+        self
+    }
+
+    /// Set the caster's career fan count, which usage 12 scales from.
+    pub fn with_career_fans(mut self, fans: Option<u32>) -> Self {
+        self.career_fans = fans;
+        self
+    }
+
+    /// Set the caster's gap to the leader, which usage 19 reads.
+    pub fn with_distance_from_top(mut self, distance: Option<f64>) -> Self {
+        self.distance_from_top = distance;
+        self
+    }
+
+    /// Set the caster's highest raw base stat, which usage 13 scales from.
+    pub fn with_highest_raw_stat(mut self, stat: Option<i32>) -> Self {
+        self.highest_raw_stat = stat;
+        self
+    }
+
+    /// Set the caster's late-race corner overtake count, which usage 11 reads.
+    pub fn with_late_corner_overtakes(mut self, count: Option<i64>) -> Self {
+        self.late_corner_overtakes = count;
         self
     }
 }
@@ -168,6 +230,55 @@ pub fn activated_tagged_multiplier(activated_green_count: usize) -> f64 {
     }
 }
 
+/// Late-race corner overtakes → multiplier tier (usage 11).
+///
+/// `0..=1 → 1.0x`, `2 → 1.1x`, `3 → 1.2x`, `4+ → 1.25x`. From Japanese guide
+/// tables for Firelight; the sources stop at 4, so 4 is read as the cap.
+/// See docs/triage-ledger.md § "Late-race corner overtakes".
+pub fn late_corner_overtake_multiplier(overtakes: i64) -> f64 {
+    match overtakes {
+        i64::MIN..=1 => 1.0,
+        2 => 1.1,
+        3 => 1.2,
+        _ => 1.25,
+    }
+}
+
+/// Highest raw base stat → multiplier tier (usage 13).
+///
+/// `<600 → 0.8x`, `600–799 → 0.9x`, `800–999 → 1.0x`, `1000–1099 → 1.1x`,
+/// `1100+ → 1.2x` (GLOBAL.md § Ability-value scaling, MultiplyMaximumRawStatus).
+pub fn highest_raw_stat_multiplier(stat: i32) -> f64 {
+    match stat {
+        i32::MIN..=599 => 0.8,
+        600..=799 => 0.9,
+        800..=999 => 1.0,
+        1000..=1099 => 1.1,
+        _ => 1.2,
+    }
+}
+
+/// Career fan count → multiplier tier (usage 12).
+///
+/// | fans | multiplier |
+/// |---|---|
+/// | < 20,000 | 0.8x |
+/// | 20,000–49,999 | 0.9x |
+/// | 50,000–99,999 | 1.0x |
+/// | 100,000–159,999 | 1.1x |
+/// | 160,000+ | 1.2x |
+///
+/// The same table the site shows a reader in `value-scaling/career-fans.ts`.
+pub fn career_fans_multiplier(fans: u32) -> f64 {
+    match fans {
+        0..=19_999 => 0.8,
+        20_000..=49_999 => 0.9,
+        50_000..=99_999 => 1.0,
+        100_000..=159_999 => 1.1,
+        _ => 1.2,
+    }
+}
+
 /// Resolve one effect spec's runtime modifier under its value-scaling policy.
 ///
 /// - [`ValueScalingPolicy::Direct`] returns the base modifier unchanged.
@@ -175,16 +286,21 @@ pub fn activated_tagged_multiplier(activated_green_count: usize) -> f64 {
 ///   exactly one skill-RNG draw: 60% → `0.0`, 30% → `base × 0.02`, 10% →
 ///   `base × 0.04`. A non-Recovery effect is rejected (the DTO backstop already
 ///   refuses to build such a skill; this is defense in depth).
-/// - [`ValueScalingPolicy::MultiplyActivatedTaggedSkillCount`] (usage 14) is
-///   enabled in a later step and rejected here.
+/// - [`ValueScalingPolicy::MultiplyActivatedTaggedSkillCount`] (usage 14)
+///   multiplies by the activated green-skill tier.
+/// - [`ValueScalingPolicy::MultiplyLateCornerOvertakeCount`] (usage 11)
+///   multiplies by the late-race corner overtake tier, or the top tier when the
+///   count is unknown.
+/// - [`ValueScalingPolicy::AddDistanceDiffTop`] (usage 19) adds
+///   [`DISTANCE_DIFF_TOP_BONUS`] at a gap of 20 m or more, or when the gap is
+///   unknown.
 pub fn resolve_modifier(
     effect: &SkillEffectSpec,
     context: &mut EffectResolutionContext<'_>,
 ) -> Result<f64, ResolveError> {
     match effect.value_scaling {
         ValueScalingPolicy::Direct => Ok(effect.modifier),
-        // The tier is pre-applied at extraction; see the variant doc comment.
-        ValueScalingPolicy::PreAppliedTier => Ok(effect.modifier),
+        ValueScalingPolicy::PreAppliedTier => Ok(pre_applied_tier_value(effect, context)),
         ValueScalingPolicy::MultiplyRandom => {
             if effect.effect_type != SkillType::Recovery {
                 return Err(ResolveError::UnsupportedForEffect(
@@ -207,7 +323,53 @@ pub fn resolve_modifier(
         ValueScalingPolicy::MultiplyActivatedTaggedSkillCount => {
             Ok(effect.modifier * activated_tagged_multiplier(context.activated_green_count))
         }
+        ValueScalingPolicy::MultiplyLateCornerOvertakeCount => {
+            let multiplier = context.late_corner_overtakes.map_or(
+                late_corner_overtake_multiplier(i64::MAX),
+                late_corner_overtake_multiplier,
+            );
+            Ok(effect.modifier * multiplier)
+        }
+        ValueScalingPolicy::AddDistanceDiffTop => {
+            let far_enough = context
+                .distance_from_top
+                .is_none_or(|gap| gap >= DISTANCE_DIFF_TOP_THRESHOLD);
+            Ok(if far_enough {
+                effect.modifier + DISTANCE_DIFF_TOP_BONUS
+            } else {
+                effect.modifier
+            })
+        }
     }
+}
+
+/// The stored modifier with the extract's applied tier undone and the tier the
+/// runner actually lands in re-applied.
+///
+/// Usage 12 (career fans) and 13 (highest raw stat) are resolvable here: their
+/// input is on the runner. Every other usage keeps the pass-through described on
+/// [`ValueScalingPolicy::PreAppliedTier`]. Usage 2 (learned skills) stays a
+/// pass-through on purpose: a simulated runner carries only the skills under
+/// test, so counting them would understate the effect.
+///
+/// A runner with no input for the usage keeps the extract's assumption of the
+/// top tier.
+fn pre_applied_tier_value(effect: &SkillEffectSpec, context: &EffectResolutionContext<'_>) -> f64 {
+    let tier = match effect.value_usage {
+        Some(12) => context.career_fans.map(career_fans_multiplier),
+        Some(13) => context.highest_raw_stat.map(highest_raw_stat_multiplier),
+        _ => None,
+    };
+    let Some(tier) = tier else {
+        return effect.modifier;
+    };
+    // Without the applied multiplier the modifier's basis is unknown, so the
+    // runner's tier cannot be layered on without guessing what is already in
+    // there.
+    let Some(applied) = effect.pre_applied_multiplier.filter(|value| *value > 0.0) else {
+        return effect.modifier;
+    };
+    effect.modifier / applied * tier
 }
 
 #[cfg(test)]
@@ -244,11 +406,15 @@ mod tests {
                 "usage {usage} is pre-applied at extraction"
             );
         }
-        // Usages with no tier table we can point at stay unsupported.
+        assert_eq!(
+            ValueScalingPolicy::from_value_usage(Some(11)),
+            Ok(ValueScalingPolicy::MultiplyLateCornerOvertakeCount)
+        );
         assert_eq!(
             ValueScalingPolicy::from_value_usage(Some(19)),
-            Err(UnsupportedValueUsage(19))
+            Ok(ValueScalingPolicy::AddDistanceDiffTop)
         );
+        // Usages with no tier table we can point at stay unsupported.
         assert_eq!(
             ValueScalingPolicy::from_value_usage(Some(22)),
             Err(UnsupportedValueUsage(22))
@@ -288,7 +454,24 @@ mod tests {
             base_duration: 0.0,
             modifier,
             value_scaling,
+            value_usage: None,
+            pre_applied_multiplier: None,
             value_level_usage: None,
+            target_details: None,
+        }
+    }
+
+    /// A usage-12 effect: the extract folded `applied` in, so `modifier` already
+    /// carries that tier.
+    fn career_fans_spec(modifier: f64, applied: f64) -> SkillEffectSpec {
+        SkillEffectSpec {
+            value_usage: Some(12),
+            pre_applied_multiplier: Some(applied),
+            ..spec(
+                SkillType::TargetSpeed,
+                modifier,
+                ValueScalingPolicy::PreAppliedTier,
+            )
         }
     }
 
@@ -312,6 +495,93 @@ mod tests {
     }
 
     #[test]
+    fn career_fans_tiers_scale_the_base_out_of_the_pre_applied_multiplier() {
+        // I Wanna Win with You (210071) ships 0.42 at the 1.2x tier, so its base
+        // is 0.35; every tier is that base times the fan table.
+        let effect = career_fans_spec(0.42, 1.2);
+        for (fans, expected) in [
+            (0, 0.28),
+            (19_999, 0.28),
+            (20_000, 0.315),
+            (50_000, 0.35),
+            (100_000, 0.385),
+            (160_000, 0.42),
+            (2_000_000, 0.42),
+        ] {
+            let mut ctx = EffectResolutionContext::new(None).with_career_fans(Some(fans));
+            let resolved = resolve_modifier(&effect, &mut ctx).expect("resolves");
+            assert!(
+                (resolved - expected).abs() < 1e-9,
+                "{fans} fans: expected {expected}, got {resolved}"
+            );
+        }
+    }
+
+    #[test]
+    fn highest_raw_stat_tiers_scale_past_my_limits() {
+        // Past My Limits (210081) ships 0.42 at the 1.2x tier, so its base is
+        // 0.35; every tier is that base times the highest-stat table.
+        let mut effect = career_fans_spec(0.42, 1.2);
+        effect.value_usage = Some(13);
+        for (stat, expected) in [
+            (599, 0.28),
+            (600, 0.315),
+            (800, 0.35),
+            (1000, 0.385),
+            (1099, 0.385),
+            (1100, 0.42),
+            (1600, 0.42),
+        ] {
+            let mut ctx = EffectResolutionContext::new(None).with_highest_raw_stat(Some(stat));
+            let resolved = resolve_modifier(&effect, &mut ctx).expect("resolves");
+            assert!(
+                (resolved - expected).abs() < 1e-9,
+                "stat {stat}: expected {expected}, got {resolved}"
+            );
+        }
+    }
+
+    #[test]
+    fn learned_skill_count_keeps_the_pre_applied_top_tier() {
+        // Usage 2 stays at the extract's 1.2x even with runner inputs present.
+        let mut effect = career_fans_spec(0.42, 1.2);
+        effect.value_usage = Some(2);
+        let mut ctx = EffectResolutionContext::new(None)
+            .with_career_fans(Some(0))
+            .with_highest_raw_stat(Some(0));
+        assert_eq!(resolve_modifier(&effect, &mut ctx), Ok(0.42));
+    }
+
+    #[test]
+    fn career_fans_unknown_keeps_the_top_tier() {
+        // No fan count on the runner: the extract's assumption stands, which is
+        // exactly what this effect resolved to before fans were an input.
+        let effect = career_fans_spec(0.42, 1.2);
+        let mut ctx = EffectResolutionContext::new(None);
+        assert_eq!(resolve_modifier(&effect, &mut ctx), Ok(0.42));
+    }
+
+    #[test]
+    fn career_fans_leave_other_tiered_usages_alone() {
+        // Usage 5 has no per-runner input, so a fan count must not touch it.
+        let mut effect = spec(SkillType::Accel, 0.2, ValueScalingPolicy::PreAppliedTier);
+        effect.value_usage = Some(5);
+        effect.pre_applied_multiplier = Some(1.2);
+        let mut ctx = EffectResolutionContext::new(None).with_career_fans(Some(0));
+        assert_eq!(resolve_modifier(&effect, &mut ctx), Ok(0.2));
+    }
+
+    #[test]
+    fn career_fans_without_an_applied_multiplier_are_left_alone() {
+        // The modifier's basis is unknown, so layering a fan tier on it would
+        // guess at what is already folded in.
+        let mut effect = career_fans_spec(0.42, 1.2);
+        effect.pre_applied_multiplier = None;
+        let mut ctx = EffectResolutionContext::new(None).with_career_fans(Some(0));
+        assert_eq!(resolve_modifier(&effect, &mut ctx), Ok(0.42));
+    }
+
+    #[test]
     fn radiant_star_climax_effects_resolve_to_their_stored_modifiers() {
         // Radiant Star (210061): all three effects carry usage 10, so the skill
         // was inert before usage 10 mapped to a policy. The extract stores
@@ -325,6 +595,58 @@ mod tests {
             );
             let mut ctx = EffectResolutionContext::new(None);
             assert_eq!(resolve_modifier(&effect, &mut ctx), Ok(modifier));
+        }
+    }
+
+    #[test]
+    fn late_corner_overtakes_scale_firelight_by_tier() {
+        // Firelight (110341): 0.35 Target Speed. An unknown count (vacuum)
+        // takes the 1.25x top tier.
+        let effect = spec(
+            SkillType::TargetSpeed,
+            0.35,
+            ValueScalingPolicy::MultiplyLateCornerOvertakeCount,
+        );
+        for (count, expected) in [
+            (Some(0), 0.35),
+            (Some(1), 0.35),
+            (Some(2), 0.385),
+            (Some(3), 0.42),
+            (Some(4), 0.4375),
+            (Some(9), 0.4375),
+            (None, 0.4375),
+        ] {
+            let mut ctx = EffectResolutionContext::new(None).with_late_corner_overtakes(count);
+            let resolved = resolve_modifier(&effect, &mut ctx).expect("resolves");
+            assert!(
+                (resolved - expected).abs() < 1e-9,
+                "count {count:?}: expected {expected}, got {resolved}"
+            );
+        }
+    }
+
+    #[test]
+    fn distance_diff_top_adds_bonus_from_twenty_meters_back() {
+        // Lyrical Journey (100571): 0.25 Target Speed, +0.1 once 20 m or more
+        // behind the leader. An unknown gap (vacuum) takes the bonus.
+        let effect = spec(
+            SkillType::TargetSpeed,
+            0.25,
+            ValueScalingPolicy::AddDistanceDiffTop,
+        );
+        for (gap, expected) in [
+            (Some(0.0), 0.25),
+            (Some(19.99), 0.25),
+            (Some(20.0), 0.35),
+            (Some(80.0), 0.35),
+            (None, 0.35),
+        ] {
+            let mut ctx = EffectResolutionContext::new(None).with_distance_from_top(gap);
+            let resolved = resolve_modifier(&effect, &mut ctx).expect("resolves");
+            assert!(
+                (resolved - expected).abs() < 1e-9,
+                "gap {gap:?}: expected {expected}, got {resolved}"
+            );
         }
     }
 
@@ -397,6 +719,7 @@ mod tests {
         use crate::skills::model::{build_skill_effects, RawSkillEffect, SkillAlternative};
         let alt = SkillAlternative {
             base_duration: 50000.0,
+            base_duration_usage: None,
             cooldown_time: None,
             condition: "phase>=2".to_owned(),
             precondition: None,
@@ -408,6 +731,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 500.0,
@@ -416,6 +740,7 @@ mod tests {
                     value_usage: Some(14),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
                 RawSkillEffect {
                     modifier: 500.0,
@@ -424,6 +749,7 @@ mod tests {
                     value_usage: Some(14),
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 },
             ],
         };

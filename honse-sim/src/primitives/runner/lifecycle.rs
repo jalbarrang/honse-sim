@@ -26,6 +26,7 @@ use crate::shared_kernel::params::{RaceParameters, StatLine};
 use crate::shared_kernel::region::RegionList;
 use crate::shared_kernel::rng::{Prng, Xoshiro256StarStar};
 use crate::skills::condition::language::ConditionParser;
+use crate::skills::condition::timers::ConditionTimers;
 use crate::skills::condition::ConditionResolution;
 use crate::skills::effect::PositionKeepState;
 use crate::skills::model::Skill;
@@ -63,6 +64,9 @@ pub struct CreateRunner {
     pub strategy: Strategy,
     /// Betting popularity rank (1 = most popular). `0` means unknown/unset.
     pub popularity: i64,
+    /// Career fan count (ファン数). `None` = unknown, and the fan-scaled skill
+    /// effects keep the top tier their data was extracted at.
+    pub fans: Option<u32>,
     /// CM/LoH team grouping (1-based). `None` = no team. Teammates can trigger
     /// and be targeted by skills, but are excluded from the *effect* of
     /// external debuffs (mechanics § Skill Target).
@@ -193,6 +197,7 @@ impl Runner {
             position_keep_strategy: props.strategy,
             mood: props.mood,
             popularity: props.popularity,
+            fans: props.fans,
             team: props.team,
             aptitudes: props.aptitudes,
             stats: props.stats,
@@ -255,10 +260,15 @@ impl Runner {
             lane_mode: crate::runner::lane::LaneMode::Normal,
             overtake_linger_left: 0.0,
             front_blocker: None,
+            front_block_gap: None,
             is_overtaking: false,
             first_position_in_late_race: false,
             order_min_since_grace: None,
             order_max_since_grace: None,
+            condition_timers: ConditionTimers::default(),
+            overtakes_by_phase: [0; 4],
+            overtakes_final_corner: 0,
+            overtakes_late_corner: 0,
             hills: Vec::new(),
             current_hill_index: -1,
             next_hill_to_check: 0,
@@ -324,6 +334,9 @@ impl Runner {
             spot_struggle_enabled: true,
             downhill_enabled: true,
             target_speed_skills_active: Vec::new(),
+            visible_distance_skills_active: Vec::new(),
+            permanent_visible_distance: 0.0,
+            targeted_visible_distance_active: Vec::new(),
             current_speed_skills_active: Vec::new(),
             lane_movement_skills_active: Vec::new(),
             change_lane_skills_active: Vec::new(),
@@ -333,6 +346,7 @@ impl Runner {
             targeted_acceleration_active: Vec::new(),
             targeted_lane_movement_skills_active: Vec::new(),
             targeted_change_lane_skills_active: Vec::new(),
+            condition_resolution: ConditionResolution::Dynamic,
             skills_activated_count: 0,
             skills_activated_phase_map: [0; 4],
             skills_activated_half_race_map: [0; 2],
@@ -346,6 +360,7 @@ impl Runner {
             emitted_debuffs: Vec::new(),
             pending_skills: Vec::new(),
             compiled_skill_triggers: None,
+            compiled_order_ranges: None,
             pending_targeted_skills: Vec::new(),
             pending_skill_removal: std::collections::HashSet::new(),
             course_distance: course.distance,
@@ -388,12 +403,17 @@ impl Runner {
         // history must not survive into the next round.
         self.order_min_since_grace = None;
         self.order_max_since_grace = None;
+        self.condition_timers = ConditionTimers::default();
+        self.overtakes_by_phase = [0; 4];
+        self.overtakes_final_corner = 0;
+        self.overtakes_late_corner = 0;
         self.finish_time = 0.0;
         self.accumulate_time = Timer::new(0.0);
         self.condition_timer = Timer::new(-1.0);
         self.conditions.clear();
         self.condition_values.clear();
         self.position_keep_strategy = self.strategy;
+        self.condition_resolution = ctx.condition_resolution;
         self.out_of_hp = false;
         self.out_of_hp_position = None;
         self.is_rushed = false;
@@ -498,6 +518,7 @@ mod tests {
             mood: Mood::Great,
             strategy,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,

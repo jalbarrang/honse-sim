@@ -29,13 +29,14 @@ use uma_sim_primitives::runner::skills::FieldView;
 use uma_sim_primitives::runner::Runner;
 use uma_sim_primitives::shared_kernel::ids::RunnerId;
 use uma_sim_primitives::shared_kernel::language::{strategy_matches, GroundCondition, Strategy};
-use uma_sim_primitives::shared_kernel::params::RaceParameters;
+use uma_sim_primitives::shared_kernel::params::{sample_order_trajectory, RaceParameters};
 use uma_sim_primitives::shared_kernel::region::{Region, RegionList};
 use uma_sim_primitives::shared_kernel::rng::{Prng, Xoshiro256StarStar};
 use uma_sim_primitives::skills::condition::catalog::build_catalog;
 use uma_sim_primitives::skills::condition::dynamic::register_all_dynamic_conditions;
 use uma_sim_primitives::skills::condition::language::ConditionParser;
 use uma_sim_primitives::skills::condition::{ConditionCatalog, ConditionResolution};
+use uma_sim_primitives::skills::debuff::harms_receiver;
 use uma_sim_primitives::spot_struggle::{
     run_spot_struggle_exits, run_spot_struggle_groups, SpotStruggleState,
 };
@@ -291,6 +292,28 @@ impl Race {
 
         self.prepare_race();
 
+        // Draw one position per phase from the assumed order bands. The bands say
+        // where the runner *may* be, and the static condition filters can only
+        // read that existentially — a condition any position inside the band
+        // admits would hold in every sample. Drawing the position replaces the
+        // point band the filters judge, so the same assumption answers "probable"
+        // instead of "possible", and an order-gated skill fires at its real rate.
+        //
+        // The assumption travels as percentages of the field and the draw is a
+        // position, so the render happens here — once — with the game's own rule.
+        let sampled_params = self.race_params.order_rate_ranges.map(|ranges| {
+            let mut params = self.race_params.clone();
+            let num_umas = params.num_umas.unwrap_or(self.runners.len() as u32);
+            params.sampled_order_trajectory = Some(sample_order_trajectory(
+                ranges,
+                num_umas,
+                master_seed,
+                self.round_iteration,
+            ));
+            params
+        });
+        let race_params = sampled_params.as_ref().unwrap_or(&self.race_params);
+
         self.seed = master_seed;
         self.rng = Box::new(Xoshiro256StarStar::from_u64_seed(master_seed));
 
@@ -378,7 +401,7 @@ impl Race {
                 // position-keep window (ADR-0005, no paradigm branch).
                 condition_resolution: ConditionResolution::Static,
                 pos_keep_end_multiplier: 10.0,
-                race_params: &self.race_params,
+                race_params,
                 whole_course: &self.whole_course,
                 parser: &parser,
                 skill_samples: self.settings.skill_samples,
@@ -569,8 +592,14 @@ impl Race {
             let source_team = runner.team;
             let emitted = std::mem::take(&mut runner.emitted_debuffs);
             for debuff in emitted {
-                let targets =
-                    resolve_debuff_targets(snapshot, source, debuff.target, debuff.target_strategy);
+                let targets = resolve_debuff_targets(
+                    snapshot,
+                    source,
+                    debuff.target,
+                    debuff.target_strategy,
+                    debuff.target_details,
+                    self.course.horse_lane,
+                );
                 for target in targets {
                     routes.push(Route {
                         target,
@@ -586,15 +615,17 @@ impl Race {
         // Phase 2: apply onto each target via the targeted-effect path.
         // Teammates stay valid *targets* (they count toward a skill's maximum
         // target in-game) but are excluded from the debuff *effect*
-        // (docs/race-mechanics/ § Skill Target), so the exclusion happens
-        // here at application, after target resolution.
+        // (docs/race-mechanics/chapters/06-skills.md § Skill Target), so the exclusion happens
+        // here at application, after target resolution — and only for debuffs,
+        // because an ally buff is cast *at* a teammate on purpose.
         for route in routes {
             // Direct index: ids are dense, so the target's id is its field slot.
             // `get_mut` keeps the old `find` semantics for an absent runner.
             let Some(target) = self.runners.get_mut(route.target.0 as usize) else {
                 continue;
             };
-            if route.source_team.is_some() && route.source_team == target.team {
+            let is_debuff = harms_receiver(&route.effect);
+            if is_debuff && route.source_team.is_some() && route.source_team == target.team {
                 continue;
             }
             target.receive_targeted_effect(
@@ -714,6 +745,7 @@ mod tests {
             mood: Mood::Normal,
             strategy,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,
@@ -920,6 +952,7 @@ mod tests {
             },
             target: SkillTarget::EnemyStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -982,6 +1015,7 @@ mod tests {
             },
             target: SkillTarget::EnemyStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -989,6 +1023,64 @@ mod tests {
         // The teammate is spared; the opponent is hit.
         assert!(race.runners[1].targeted_current_speed_active.is_empty());
         assert_eq!(race.runners[2].targeted_current_speed_active.len(), 1);
+    }
+
+    #[test]
+    fn an_ally_buff_reaches_the_teammate_it_targets() {
+        use uma_sim_primitives::race_support::build_field_snapshot;
+        use uma_sim_primitives::shared_kernel::ids::SkillId;
+        use uma_sim_primitives::skills::effect::{SkillTarget, SkillType};
+        use uma_sim_primitives::skills::model::{EmittedDebuff, ResolvedSkillEffect};
+
+        // Team 1 caster + teammate, team 2 opponent — the same field as the
+        // debuff case, so the two tests pin opposite sides of the teammate rule.
+        let mut race = Race::new(
+            test_course(),
+            GroundCondition::Firm,
+            SimulationSettings::default(),
+            test_race_params(),
+            None,
+        );
+        let mut caster = props("caster", Strategy::LateSurger);
+        caster.team = Some(1);
+        let mut teammate = props("teammate", Strategy::FrontRunner);
+        teammate.team = Some(1);
+        let mut opponent = props("opponent", Strategy::FrontRunner);
+        opponent.team = Some(2);
+        race.add_runner(caster);
+        race.add_runner(teammate);
+        race.add_runner(opponent);
+        race.prepare_round(7);
+
+        let snapshot = build_field_snapshot(
+            &mut race.runners,
+            &race.finished_runners,
+            &mut race.order_tracker,
+        );
+
+        // "All your teammates": a positive Target Speed buff, emitted to the
+        // allies rather than applied to the caster.
+        race.runners[0].emitted_debuffs.push(EmittedDebuff {
+            skill_id: SkillId::new("105102111"),
+            effect: ResolvedSkillEffect {
+                target: SkillTarget::AllAllies,
+                effect_type: SkillType::TargetSpeed,
+                base_duration: 3.0,
+                modifier: 0.15,
+            },
+            target: SkillTarget::AllAllies,
+            target_strategy: None,
+            target_details: None,
+        });
+
+        race.coordinate_external_debuffs(&snapshot);
+
+        assert_eq!(race.runners[1].targeted_target_speed_active.len(), 1);
+        assert!(race.runners[2].targeted_target_speed_active.is_empty());
+        assert!(
+            race.runners[0].targeted_target_speed_active.is_empty(),
+            "the caster gets its own effect from the skill, not the ally copy"
+        );
     }
 
     #[test]
@@ -1024,6 +1116,7 @@ mod tests {
             },
             target: SkillTarget::EnemyStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -1101,6 +1194,82 @@ mod tests {
         assert_eq!(
             race.runners[0].spot_struggle_start_position,
             Some(race.runners[0].position)
+        );
+    }
+
+    /// An order band is an assumption about the possible positions, so the round
+    /// has to draw one position from it per phase. Without the draw, a condition
+    /// that *any* position in the band admits holds in every round — the skill
+    /// below fires 60 times out of 60, because 6 is one of the positions the late
+    /// band allows. With the draw it fires at the band's own rate.
+    #[test]
+    fn order_band_conditions_fire_at_the_band_rate() {
+        use uma_sim_primitives::shared_kernel::ids::SkillId;
+        use uma_sim_primitives::skills::effect::{SkillRarity, SkillTarget};
+        use uma_sim_primitives::skills::model::{RawSkillEffect, Skill, SkillAlternative};
+
+        // A stand-in for a skill gated on being 6th or worse.
+        let skill = Skill {
+            skill_id: SkillId::new("900101"),
+            rarity: SkillRarity::White,
+            tags: vec![],
+            activate_lot: Some(0),
+            level: 1,
+            alternatives: vec![SkillAlternative {
+                base_duration: 24_000.0,
+                base_duration_usage: None,
+                cooldown_time: None,
+                condition: "order>=6".to_owned(),
+                precondition: None,
+                effects: vec![RawSkillEffect {
+                    modifier: 2_000.0,
+                    target: SkillTarget::SelfTarget,
+                    effect_type: 31,
+                    value_usage: None,
+                    value_level_usage: None,
+                    pre_applied_multiplier: None,
+                    target_details: None,
+                }],
+            }],
+        };
+
+        // Only the late band reaches 6th, and it reaches it at one of its three
+        // positions, so the skill can only fire there. Bands are percentages of
+        // the field, so 1st-5th of nine is 11-56 and 4th-6th is 44-67.
+        let mut params = test_race_params();
+        params.order_rate_ranges = Some([(11, 56), (11, 56), (44, 67), (11, 56)]);
+
+        let mut race = Race::new(
+            test_course(),
+            GroundCondition::Firm,
+            SimulationSettings::default(),
+            params,
+            None,
+        );
+        let mut runner_props = props("late", Strategy::LateSurger);
+        runner_props.skills = vec![skill];
+        race.add_runner(runner_props);
+
+        let rounds = 60;
+        let mut procs = 0;
+        for round in 0..rounds {
+            race.prepare_round_at(4242 + round as u64, round);
+            race.run();
+            if race.runners[0]
+                .used_skills
+                .iter()
+                .any(|skill_id| skill_id == "900101")
+            {
+                procs += 1;
+            }
+        }
+        // Triangular over 4..=6 puts 2/9 of the draws on 6, so ~13 of 60 rounds.
+        // The assertion stays loose on purpose: it pins "sometimes", which is the
+        // whole point, without pinning the sampler's exact weights.
+        assert!(procs > 0, "the skill never fired over {rounds} rounds");
+        assert!(
+            procs < rounds / 2,
+            "the skill fired in {procs} of {rounds} rounds — the band is still being read as a guarantee"
         );
     }
 }

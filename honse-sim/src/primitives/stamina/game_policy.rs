@@ -220,6 +220,10 @@ impl StaminaPolicy for GameStaminaPolicy {
         // supplied.
         let neutral_speed = speed - state.speed_contributions.total();
         self.ledger.baseline_spent += self.hp_per_second_at(state, neutral_speed, 1.0) * dt;
+        // The same speeds the runner actually held, with the status modifiers
+        // peeled off. `total_spent - running_spent` is then the whole effect of
+        // the multipliers, with no counterfactual and nothing left over.
+        self.ledger.running_spent += self.hp_per_second_at(state, speed, 1.0) * dt;
         self.ledger.total_spent += drain;
 
         self.current_health -= drain;

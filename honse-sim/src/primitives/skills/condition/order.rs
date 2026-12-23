@@ -23,7 +23,8 @@ pub const CONTINUE_GRACE_PERIOD_SECONDS: f64 = 5.0;
 /// The runner folds its per-tick order into min/max history
 /// ([`Runner::observe_order_history`](crate::runner::Runner::observe_order_history)),
 /// so `in` asks whether the *worst* order recorded still sat inside the band and
-/// `out` whether the *best* one still sat outside it.
+/// `out` whether the *best* one still sat outside it. The place the rate rounds
+/// to belongs to both bands.
 fn order_rate_continue(
     runner: &dyn RunnerView,
     rate: f64,
@@ -39,18 +40,24 @@ fn order_rate_continue(
     } else {
         runner
             .order_min_since_grace()
-            .is_some_and(|best| best > threshold)
+            .is_some_and(|best| best >= threshold)
     };
     let active = runner.accumulate_time() > CONTINUE_GRACE_PERIOD_SECONDS && held;
     compare(bool_num(active), arg as f64, cmp)
 }
 
-fn change_order_up(runner: &dyn RunnerView, arg: i64, cmp: CmpKind) -> bool {
-    let (Some(previous), Some(current)) = (runner.previous_order(), runner.current_order()) else {
-        return false;
-    };
-    let improved = current < previous;
-    compare(bool_num(improved), arg as f64, cmp)
+/// Compare a phase's overtake count against the condition's threshold.
+///
+/// The game asks "how many places did she make up in this phase", so the
+/// count is accumulated per tick ([`Runner::observe_overtakes`]) and read here.
+/// A per-tick "is gaining right now" can never satisfy a threshold above one.
+fn change_order_up(
+    runner: &dyn RunnerView,
+    arg: i64,
+    count: fn(&dyn RunnerView) -> i64,
+    cmp: CmpKind,
+) -> bool {
+    compare(count(runner) as f64, arg as f64, cmp)
 }
 
 /// Register every order / position dynamic condition.
@@ -109,13 +116,13 @@ pub fn register_order_conditions() {
     });
 
     register_dynamic_condition("change_order_up_end_after", |arg, cmp| {
-        DynamicCondition::new(move |r| change_order_up(r, arg, cmp))
+        DynamicCondition::new(move |r| change_order_up(r, arg, |r| r.overtakes_from_late(), cmp))
     });
     register_dynamic_condition("change_order_up_finalcorner_after", |arg, cmp| {
-        DynamicCondition::new(move |r| change_order_up(r, arg, cmp))
+        DynamicCondition::new(move |r| change_order_up(r, arg, |r| r.overtakes_final_corner(), cmp))
     });
     register_dynamic_condition("change_order_up_middle", |arg, cmp| {
-        DynamicCondition::new(move |r| change_order_up(r, arg, cmp))
+        DynamicCondition::new(move |r| change_order_up(r, arg, |r| r.overtakes_middle(), cmp))
     });
 
     register_dynamic_condition("distance_diff_top", |arg, cmp| {
@@ -161,13 +168,6 @@ pub fn register_order_conditions() {
             compare(rate, arg as f64, cmp)
         })
     });
-
-    register_dynamic_condition("is_behind_in", |arg, cmp| {
-        DynamicCondition::new(move |r| match r.current_order() {
-            Some(order) => compare(order as f64, arg as f64, cmp),
-            None => false,
-        })
-    });
 }
 
 #[cfg(test)]
@@ -185,6 +185,9 @@ mod tests {
         previous_order: Option<i64>,
         order_min_since_grace: Option<i64>,
         order_max_since_grace: Option<i64>,
+        overtakes_middle: i64,
+        overtakes_from_late: i64,
+        overtakes_final_corner: i64,
         leader_position: Option<f64>,
         last_position: Option<f64>,
     }
@@ -213,6 +216,15 @@ mod tests {
         }
         fn order_max_since_grace(&self) -> Option<i64> {
             self.order_max_since_grace
+        }
+        fn overtakes_middle(&self) -> i64 {
+            self.overtakes_middle
+        }
+        fn overtakes_from_late(&self) -> i64 {
+            self.overtakes_from_late
+        }
+        fn overtakes_final_corner(&self) -> i64 {
+            self.overtakes_final_corner
         }
         fn leader_position(&self) -> Option<f64> {
             self.leader_position
@@ -298,7 +310,7 @@ mod tests {
         let factory = get_dynamic_condition("order_rate_out50_continue").expect("registered");
         let cond = factory(1, CmpKind::Eq);
 
-        // 12 runners, threshold = 6 -> outside means order > 6. Currently 9th,
+        // 12 runners, threshold = 6 -> outside means 6th or worse. Currently 9th,
         // but the runner was 2nd earlier, so it did enter the band.
         let broken = TestRunner {
             num_umas: 12,
@@ -323,6 +335,27 @@ mod tests {
     }
 
     #[test]
+    fn order_rate_out_continue_accepts_the_place_the_rate_rounds_to() {
+        register_order_conditions();
+        // 9 runners: 70% rounds to 6th and 50% to 5th.
+        for (name, boundary) in [
+            ("order_rate_out70_continue", 6),
+            ("order_rate_out50_continue", 5),
+        ] {
+            let cond = get_dynamic_condition(name).expect("registered")(1, CmpKind::Eq);
+            let best_place = |best| TestRunner {
+                num_umas: 9,
+                order_min_since_grace: Some(best),
+                order_max_since_grace: Some(9),
+                accumulate_time: 40.0,
+                ..Default::default()
+            };
+            assert!(cond.eval(&best_place(boundary)), "{name}");
+            assert!(!cond.eval(&best_place(boundary - 1)), "{name}");
+        }
+    }
+
+    #[test]
     fn order_rate_continue_needs_history_to_activate() {
         register_order_conditions();
         let factory = get_dynamic_condition("order_rate_out50_continue").expect("registered");
@@ -340,24 +373,48 @@ mod tests {
     }
 
     #[test]
-    fn change_order_up_detects_improvement() {
+    fn change_order_up_reads_the_phase_count_not_the_tick() {
+        register_order_conditions();
+        // The Final Sprint (100191) is `change_order_up_end_after>=2`: two places
+        // made up after the late race began.
+        let factory = get_dynamic_condition("change_order_up_end_after").expect("registered");
+        let cond = factory(2, CmpKind::Gte);
+
+        let one = TestRunner {
+            overtakes_from_late: 1,
+            ..Default::default()
+        };
+        assert!(!cond.eval(&one));
+
+        let two = TestRunner {
+            overtakes_from_late: 2,
+            ..Default::default()
+        };
+        assert!(cond.eval(&two));
+
+        // Each token reads its own region, not whichever one happens to be set.
+        let middle_only = TestRunner {
+            overtakes_middle: 5,
+            ..Default::default()
+        };
+        assert!(!cond.eval(&middle_only));
+    }
+
+    #[test]
+    fn change_order_up_middle_reads_the_middle_count() {
         register_order_conditions();
         let factory = get_dynamic_condition("change_order_up_middle").expect("registered");
-        let cond = factory(1, CmpKind::Eq);
+        let cond = factory(1, CmpKind::Gte);
 
-        let improved = TestRunner {
-            previous_order: Some(5),
-            current_order: Some(3),
+        assert!(cond.eval(&TestRunner {
+            overtakes_middle: 1,
             ..Default::default()
-        };
-        assert!(cond.eval(&improved));
-
-        let dropped = TestRunner {
-            previous_order: Some(3),
-            current_order: Some(5),
+        }));
+        assert!(!cond.eval(&TestRunner {
+            overtakes_from_late: 3,
+            overtakes_final_corner: 3,
             ..Default::default()
-        };
-        assert!(!cond.eval(&dropped));
+        }));
     }
 
     #[test]

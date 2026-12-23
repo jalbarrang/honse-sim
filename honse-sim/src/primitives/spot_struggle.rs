@@ -13,7 +13,7 @@
 //! synthetic engine reaches the same verdict from a **smaller field**, not from a
 //! looser rule.
 //!
-//! Canon and its evidence: `docs/race-mechanics/` § *Spot Struggle*, plus the
+//! Canon and its evidence: `docs/race-mechanics/chapters/09-spot-struggle.md`, plus the
 //! amendments recorded in `docs/race-mechanics/GLOBAL.md`. Two of those
 //! amendments are load-bearing here and are called out at their constants: the
 //! 150m unlock is **field-global**, and `DistanceGap2` / `LaneGap2` (5.0m /

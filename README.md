@@ -83,11 +83,11 @@ The first crates.io release must use the temporary `CRATES_IO_BOOTSTRAP_TOKEN` r
 
 ## Mechanics documentation
 
-- [`docs/race-mechanics/`](docs/race-mechanics/) contains the detailed mechanics model.
-- [`docs/race-mechanics/GLOBAL.md`](docs/race-mechanics/GLOBAL.md) contains formulas and known limitations.
+- [`docs/race-mechanics/`](docs/race-mechanics/README.md) is the vendored mechanics reference: the chapter book under `chapters/`, with [`GLOBAL.md`](docs/race-mechanics/GLOBAL.md) as the distilled lookup spec for the Global release.
+- [`docs/triage-ledger.md`](docs/triage-ledger.md) records what this repository decides about a mechanic, with the evidence behind each decision.
 - [`docs/simulation/patterns.md`](docs/simulation/patterns.md) describes the two engine patterns.
 
-Race mechanics are reverse-engineered and can contain errors. Update the mechanics documentation and cite the source when new evidence changes an implemented rule.
+Race mechanics are reverse-engineered and can contain errors. Record a decision in the triage ledger and cite the source when new evidence changes an implemented rule — the `race-mechanics/` tree is upstream and re-synced wholesale, so edits there do not survive.
 
 ## License
 

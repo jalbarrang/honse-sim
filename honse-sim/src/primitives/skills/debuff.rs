@@ -10,8 +10,9 @@ use crate::skills::model::{RawSkillEffect, ResolvedSkillEffect, Skill, SkillEffe
 const SELF_TARGET_ID: i32 = SkillTarget::SelfTarget as i32;
 
 /// Effect type ids that qualify as external debuffs.
-const EXTERNAL_DEBUFF_EFFECT_TYPES: [i32; 7] = [
+const EXTERNAL_DEBUFF_EFFECT_TYPES: [i32; 8] = [
     SkillType::Recovery as i32,
+    SkillType::VisibleDistance as i32,
     SkillType::CurrentSpeed as i32,
     SkillType::CurrentSpeedWithNaturalDeceleration as i32,
     SkillType::TargetSpeed as i32,
@@ -85,17 +86,34 @@ pub fn is_external_debuff_effect<E: DebuffEffectLike>(effect: &E) -> bool {
 
 /// Whether `effect` should be **emitted** from a live cast onto other runners.
 ///
-/// A superset of [`is_external_debuff_effect`] that also covers the Frenzied
-/// family (effect type 13, `RushedDuration`): a *positive*-modifier
-/// opponent-facing effect that extends a rushed target's timer. The sign
-/// exception is confined to this cast-emit predicate so the negative-modifier
-/// injection invariant (and its DTO guard) is untouched.
+/// A superset of [`is_external_debuff_effect`] with two extras:
+///
+/// - the Frenzied family (effect type 13, `RushedDuration`): a *positive*-modifier
+///   opponent-facing effect that extends a rushed target's timer;
+/// - ally buffs (`AllAllies`): a positive effect that belongs on the caster's
+///   teammates rather than on the caster. The data pairs every one of them with
+///   the caster's own effect, so the ally copy never includes the caster.
+///
+/// The sign exceptions are confined to this cast-emit predicate so the
+/// negative-modifier injection invariant (and its DTO guard) is untouched.
 pub fn is_emittable_external_effect<E: DebuffEffectLike>(effect: &E) -> bool {
     if is_external_debuff_effect(effect) {
         return true;
     }
-    effect.effect_type_id() == SkillType::RushedDuration as i32
-        && effect.target_id() != SELF_TARGET_ID
+    if effect.target_id() == SELF_TARGET_ID {
+        return false;
+    }
+    if effect.effect_type_id() == SkillType::RushedDuration as i32 {
+        return true;
+    }
+    effect.target_id() == SkillTarget::AllAllies as i32 && effect.modifier() > 0.0
+}
+
+/// Whether `effect` hurts the runner it lands on, and so spares the caster's
+/// teammates. The Frenzied family (`RushedDuration`) does so with a positive
+/// modifier, which is why the sign alone cannot decide.
+pub fn harms_receiver<E: DebuffEffectLike>(effect: &E) -> bool {
+    effect.modifier() < 0.0 || effect.effect_type_id() == SkillType::RushedDuration as i32
 }
 
 /// Return references to the effects in `effects` that are external debuffs.
@@ -129,6 +147,7 @@ mod tests {
             value_usage: None,
             value_level_usage: None,
             pre_applied_multiplier: None,
+            target_details: None,
         }
     }
 
@@ -168,6 +187,27 @@ mod tests {
     }
 
     #[test]
+    fn ally_buffs_are_emitted_but_not_injectable() {
+        // "All your teammates": a positive Target Speed buff belongs on the
+        // allies, so a live cast emits it. Injection stays debuff-only.
+        let allies = raw(27, SkillTarget::AllAllies, 0.15);
+        assert!(is_emittable_external_effect(&allies));
+        assert!(!is_external_debuff_effect(&allies));
+        // The caster's own copy is not emitted; it applies locally.
+        assert!(!is_emittable_external_effect(&raw(
+            27,
+            SkillTarget::SelfTarget,
+            0.35
+        )));
+        // Negative effects are covered by the debuff rule, not this one.
+        assert!(is_emittable_external_effect(&raw(
+            27,
+            SkillTarget::AllAllies,
+            -0.05
+        )));
+    }
+
+    #[test]
     fn filters_debuff_effects() {
         let effects = vec![
             raw(27, SkillTarget::All, -0.05),
@@ -188,6 +228,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 0.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: String::new(),
                 precondition: None,

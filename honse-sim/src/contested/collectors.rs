@@ -18,14 +18,14 @@ use uma_sim_primitives::events::{RaceObservation, RaceObserver, RunnerObservatio
 // the shared primitives module (ADR-0005 step 4). Re-exported below so existing
 // `application::collectors::{SkillEffectLog, EffectPerspective}` paths (and the
 // WASM DTO layer) keep resolving.
-use uma_sim_primitives::projection::{close_all, count_effects, reconcile_effects, OpenLogRef};
+use uma_sim_primitives::projection::{
+    close_all, count_effects, reconcile_effects, OpenLogRef, ACTIVE_EFFECT_TYPES,
+};
 pub use uma_sim_primitives::projection::{EffectPerspective, SkillEffectLog};
 use uma_sim_primitives::shared_kernel::ids::RunnerId;
 
 /// Ticks per simulated second (15 FPS); matches the aggregate frame rate.
 const TICKS_PER_SECOND: f64 = 15.0;
-/// Duration-based effect types (tracked as position ranges, not point events).
-const ACTIVE_EFFECT_TYPES: [i32; 6] = [21, 22, 27, 28, 31, 35];
 /// Position-keep discriminants the event log watches (mirror `PositionKeepState`).
 const PK_PACE_UP: i64 = 1;
 const PK_PACE_DOWN: i64 = 2;
@@ -38,12 +38,24 @@ pub struct TickSample {
     pub time: f64,
     /// Longitudinal position in meters.
     pub position: f64,
-    /// Current speed in m/s.
-    pub speed: f64,
+    /// True velocity in m/s: the integrator's current speed plus the live
+    /// current-speed modifiers, i.e. the speed the runner actually travels at.
+    /// The compare read model reports the same quantity.
+    pub velocity: f64,
     /// Lateral lane offset.
     pub lane: f64,
     /// Remaining absolute HP.
     pub health: f64,
+    /// Target speed owed to position keeping, m/s.
+    pub position_keep_speed: f64,
+    /// Target speed owed to downhill mode, m/s.
+    pub downhill_speed: f64,
+    /// Target speed owed to dueling, m/s.
+    pub dueling_speed: f64,
+    /// Target speed owed to spot struggle, m/s.
+    pub spot_struggle_speed: f64,
+    /// Gap to the runner blocking this one in front, 0 when not blocked.
+    pub front_block_gap: f64,
 }
 
 /// The per-round trace for one focused runner.
@@ -189,12 +201,18 @@ impl RaceObserver for CollectorObserver {
         let distance = race.course_distance();
         let position = runner.position().min(distance);
         let seed = inner.data.rounds.last().map_or(0, |r| r.seed);
+        let contributions = runner.speed_contributions();
         let sample = TickSample {
             time: runner.accumulate_time(),
             position: runner.position(),
-            speed: runner.current_speed(),
+            velocity: runner.current_speed() + runner.current_speed_modifier(),
             lane: runner.current_lane(),
             health: runner.current_health(),
+            position_keep_speed: contributions.position_keep,
+            downhill_speed: contributions.downhill,
+            dueling_speed: contributions.dueling,
+            spot_struggle_speed: contributions.spot_struggle,
+            front_block_gap: runner.front_block_gap().unwrap_or(0.0),
         };
 
         let active = runner.active_effects();
@@ -778,6 +796,9 @@ fn other_detail(other_runner_ids: Vec<RunnerId>) -> Option<RaceLogEventDetail> {
 mod tests {
     use super::*;
 
+    use uma_sim_primitives::events::StaticEffectView;
+    use uma_sim_primitives::projection::ActiveEffectView;
+
     struct DummyRace;
     impl RaceObservation for DummyRace {}
 
@@ -810,6 +831,46 @@ mod tests {
         assert_eq!(data.rounds[0].focus[0].runner_id, RunnerId(1));
         assert_eq!(data.rounds[0].focus[0].samples.len(), 2);
         assert_eq!(data.rounds[0].focus[0].samples[1].position, 30.0);
+    }
+
+    /// A runner holding one vision effect (type 8) with a real duration.
+    struct VisionRunner;
+    impl RunnerObservation for VisionRunner {
+        fn position(&self) -> f64 {
+            500.0
+        }
+        fn skills_activated_count(&self) -> i64 {
+            1
+        }
+        fn used_skills(&self) -> Vec<&str> {
+            vec!["200451"]
+        }
+        fn active_effects(&self) -> Vec<ActiveEffectView> {
+            vec![ActiveEffectView {
+                skill_id: "200451".to_owned(),
+                effect_type: 8,
+                effect_target: 1,
+                modifier: 20.0,
+            }]
+        }
+        fn skill_static_effects(&self) -> Vec<StaticEffectView> {
+            vec![StaticEffectView {
+                skill_id: "200451".to_owned(),
+                effect_type: 8,
+                effect_target: 1,
+            }]
+        }
+    }
+
+    #[test]
+    fn a_timed_vision_effect_is_logged_once() {
+        let collector = RaceSimDataCollector::new(vec![RunnerId(0)]);
+        let mut obs = collector.handle();
+        obs.on_round_start(&DummyRace, 1);
+        obs.on_after_runner_tick(&DummyRace, &VisionRunner, 0.0625);
+
+        let data = collector.result();
+        assert_eq!(data.rounds[0].focus[0].skill_activations["200451"].len(), 1);
     }
 
     /// Configurable runner double for event-log diffing.

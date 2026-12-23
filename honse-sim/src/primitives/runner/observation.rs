@@ -99,6 +99,12 @@ impl RunnerObservation for Runner {
     fn current_speed_modifier(&self) -> f64 {
         self.modifiers.current_speed.total()
     }
+    fn speed_contributions(&self) -> crate::stamina::policy::SpeedContributions {
+        self.speed_contributions
+    }
+    fn front_block_gap(&self) -> Option<f64> {
+        self.front_block_gap
+    }
     fn active_effects(&self) -> Vec<ActiveEffectView> {
         let buckets = [
             &self.target_speed_skills_active,
@@ -106,6 +112,7 @@ impl RunnerObservation for Runner {
             &self.acceleration_skills_active,
             &self.lane_movement_skills_active,
             &self.change_lane_skills_active,
+            &self.visible_distance_skills_active,
         ];
         buckets
             .into_iter()
@@ -125,6 +132,7 @@ impl RunnerObservation for Runner {
             &self.targeted_acceleration_active,
             &self.targeted_lane_movement_skills_active,
             &self.targeted_change_lane_skills_active,
+            &self.targeted_visible_distance_active,
         ];
         buckets
             .into_iter()

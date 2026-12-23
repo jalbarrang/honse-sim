@@ -234,7 +234,11 @@ fn primary_position_of(round: &PositionRound) -> Option<&PositionRoundData> {
 
 /// Whether two skill ids name the same skill, ignoring an activation variant
 /// suffix (`200011-1` is `200011`).
-fn same_skill(left: &str, right: &str) -> bool {
+/// Whether two skill ids name the same skill.
+///
+/// Activation records carry execution-suffixed ids (`"200011-0-0"`), so a caller
+/// looking for its own skill has to compare the base id, not the raw string.
+pub fn same_skill(left: &str, right: &str) -> bool {
     SkillId::new(left).base() == SkillId::new(right).base()
 }
 

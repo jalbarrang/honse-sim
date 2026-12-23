@@ -9,6 +9,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Duration-based effect types, tracked as position ranges. Every other type is
+/// logged as a point when its skill activates, so a type missing here is logged
+/// twice.
+pub const ACTIVE_EFFECT_TYPES: [i32; 7] = [8, 21, 22, 27, 28, 31, 35];
+
 /// Snapshot of one active (duration-based) skill effect, exposed to the compare
 /// read-model so it can reconcile effect-activation position ranges.
 #[derive(Debug, Clone, PartialEq)]

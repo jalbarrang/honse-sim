@@ -6,13 +6,12 @@
 //! the side, or actively overtaking.
 
 use crate::skills::condition::dynamic::{
-    bool_num, compare, register_dynamic_condition, DynamicCondition, RunnerView,
+    bool_num, compare, held_for, register_dynamic_condition, DynamicCondition, RunnerView,
 };
+use crate::skills::condition::timers::TimedState;
 
 const FRONT_BLOCK_DISTANCE_METERS: f64 = 5.0;
 const FRONT_BLOCK_LANE_MULTIPLIER: f64 = 1.0;
-const SIDE_BLOCK_DISTANCE_METERS: f64 = 3.0;
-const SIDE_BLOCK_LANE_MULTIPLIER: f64 = 1.0;
 const OVERTAKE_DISTANCE_METERS: f64 = 5.0;
 const OVERTAKE_LANE_MULTIPLIER: f64 = 2.0;
 const MOVING_LANE_EPSILON: f64 = 0.00001;
@@ -32,44 +31,6 @@ fn has_front_blocking_runner(runner: &dyn RunnerView) -> bool {
     })
 }
 
-/// `(left_blocked, right_blocked)` — whether a runner sits within the side-block
-/// window on each flank.
-fn side_blocking_state(runner: &dyn RunnerView) -> (bool, bool) {
-    let threshold = lane_threshold(runner, SIDE_BLOCK_LANE_MULTIPLIER);
-    let mut left_blocked = false;
-    let mut right_blocked = false;
-
-    for snapshot in runner.other_snapshots() {
-        let lane_delta = snapshot.current_lane - runner.current_lane();
-        let distance_delta = (snapshot.position - runner.position()).abs();
-
-        if lane_delta.abs() > threshold
-            || lane_delta.abs() < MOVING_LANE_EPSILON
-            || distance_delta > SIDE_BLOCK_DISTANCE_METERS
-        {
-            continue;
-        }
-
-        if lane_delta < 0.0 {
-            left_blocked = true;
-        } else {
-            right_blocked = true;
-        }
-    }
-
-    (left_blocked, right_blocked)
-}
-
-fn has_side_blocking_runner(runner: &dyn RunnerView) -> bool {
-    let (left, right) = side_blocking_state(runner);
-    left || right
-}
-
-fn has_all_side_blocking_runners(runner: &dyn RunnerView) -> bool {
-    let (left, right) = side_blocking_state(runner);
-    left && right
-}
-
 fn is_overtaking_runner(runner: &dyn RunnerView) -> bool {
     let threshold = lane_threshold(runner, OVERTAKE_LANE_MULTIPLIER);
     runner.other_snapshots().iter().any(|snapshot| {
@@ -78,16 +39,6 @@ fn is_overtaking_runner(runner: &dyn RunnerView) -> bool {
         let lane_delta = (snapshot.current_lane - runner.current_lane()).abs();
         is_faster && distance_gap <= OVERTAKE_DISTANCE_METERS && lane_delta <= threshold
     })
-}
-
-/// The "continuous time" proxy: while `predicate` holds, the runner's elapsed
-/// race time is compared against `arg`; otherwise zero is compared.
-fn continuous_time(runner: &dyn RunnerView, active: bool) -> f64 {
-    if active {
-        runner.accumulate_time()
-    } else {
-        0.0
-    }
 }
 
 /// Register every blocking / overtake dynamic condition.
@@ -99,30 +50,13 @@ pub fn register_blocking_conditions() {
     });
 
     register_dynamic_condition("blocked_front_continuetime", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(
-                continuous_time(r, has_front_blocking_runner(r)),
-                arg as f64,
-                cmp,
-            )
-        })
+        held_for(TimedState::BlockedFront, arg, cmp)
     });
-
     register_dynamic_condition("blocked_all_continuetime", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            let active = has_front_blocking_runner(r) && has_all_side_blocking_runners(r);
-            compare(continuous_time(r, active), arg as f64, cmp)
-        })
+        held_for(TimedState::BlockedAll, arg, cmp)
     });
-
     register_dynamic_condition("blocked_side_continuetime", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(
-                continuous_time(r, has_side_blocking_runner(r)),
-                arg as f64,
-                cmp,
-            )
-        })
+        held_for(TimedState::BlockedSide, arg, cmp)
     });
 
     register_dynamic_condition("is_overtake", |arg, cmp| {
@@ -137,15 +71,10 @@ pub fn register_blocking_conditions() {
     });
 
     register_dynamic_condition("overtake_target_time", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(continuous_time(r, is_overtaking_runner(r)), arg as f64, cmp)
-        })
+        held_for(TimedState::IsOvertakeTarget, arg, cmp)
     });
-
     register_dynamic_condition("overtake_target_no_order_up_time", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(continuous_time(r, is_overtaking_runner(r)), arg as f64, cmp)
-        })
+        held_for(TimedState::HasOvertakeTarget, arg, cmp)
     });
 }
 
@@ -156,6 +85,7 @@ mod tests {
         get_dynamic_condition, register_all_dynamic_conditions, RunnerSnapshot,
     };
     use crate::skills::condition::operator::CmpKind;
+    use crate::skills::condition::timers::ConditionTimers;
 
     #[derive(Default)]
     struct TestRunner {
@@ -164,6 +94,7 @@ mod tests {
         current_speed: f64,
         lane_change_speed: f64,
         accumulate_time: f64,
+        timers: ConditionTimers,
         snapshots: Vec<RunnerSnapshot>,
     }
 
@@ -185,6 +116,9 @@ mod tests {
         }
         fn accumulate_time(&self) -> f64 {
             self.accumulate_time
+        }
+        fn seconds_held(&self, state: TimedState) -> f64 {
+            self.timers.seconds_held(state)
         }
         fn other_snapshots(&self) -> &[RunnerSnapshot] {
             &self.snapshots
@@ -228,27 +162,32 @@ mod tests {
     }
 
     #[test]
-    fn blocked_side_continuetime_uses_elapsed_time_when_blocked() {
-        register_blocking_conditions();
-        let factory = get_dynamic_condition("blocked_side_continuetime").expect("registered");
-        let cond = factory(2, CmpKind::Gte);
-
-        let blocked = TestRunner {
-            position: 100.0,
-            current_lane: 1.0,
-            accumulate_time: 9.0,
-            snapshots: vec![snap(101.0, 0.5, 0.0)],
-            ..Default::default()
-        };
-        assert!(cond.eval(&blocked));
-
-        let unblocked = TestRunner {
-            position: 100.0,
-            accumulate_time: 9.0,
-            snapshots: vec![],
-            ..Default::default()
-        };
-        assert!(!cond.eval(&unblocked));
+    fn timed_conditions_read_the_run_not_the_race_clock() {
+        register_all_dynamic_conditions();
+        for (name, state) in [
+            ("blocked_front_continuetime", TimedState::BlockedFront),
+            ("blocked_side_continuetime", TimedState::BlockedSide),
+            ("blocked_all_continuetime", TimedState::BlockedAll),
+            ("overtake_target_time", TimedState::IsOvertakeTarget),
+            (
+                "overtake_target_no_order_up_time",
+                TimedState::HasOvertakeTarget,
+            ),
+            ("infront_near_lane_time", TimedState::NearInfront),
+            ("behind_near_lane_time", TimedState::NearBehind),
+            ("behind_near_lane_time_set1", TimedState::NearBehindSet1),
+        ] {
+            let cond = get_dynamic_condition(name).expect("registered")(2, CmpKind::Gte);
+            let mut runner = TestRunner {
+                accumulate_time: 60.0,
+                ..Default::default()
+            };
+            runner.timers.observe(state, true, 1.0);
+            runner.timers.observe(state, true, 1.0);
+            assert!(!cond.eval(&runner), "{name} after 1 s");
+            runner.timers.observe(state, true, 1.0);
+            assert!(cond.eval(&runner), "{name} after 2 s");
+        }
     }
 
     #[test]

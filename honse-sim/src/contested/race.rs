@@ -17,8 +17,8 @@ use uma_sim_primitives::events::{RaceObservation, RaceObserver, RaceObservers};
 use uma_sim_primitives::position_keep::{update_position_keep_coefficient, PositionKeepContext};
 use uma_sim_primitives::race_support::{
     assign_gates, build_field_snapshot, front_blocking_runner, has_side_blocking_runner,
-    is_overtaking_runner, proximity_snapshots, refill_field_view, resolve_debuff_targets,
-    FieldOrderTracker, FieldSnapshot,
+    is_overtaking_runner, observe_condition_timers, overtake_targeting, proximity_snapshots,
+    refill_field_view, resolve_debuff_targets, FieldOrderTracker, FieldSnapshot,
 };
 use uma_sim_primitives::runner::lifecycle::{CreateRunner, PrepareContext};
 use uma_sim_primitives::runner::physics::{
@@ -36,6 +36,7 @@ use uma_sim_primitives::skills::condition::catalog::build_catalog;
 use uma_sim_primitives::skills::condition::dynamic::register_all_dynamic_conditions;
 use uma_sim_primitives::skills::condition::language::ConditionParser;
 use uma_sim_primitives::skills::condition::{ConditionCatalog, ConditionResolution};
+use uma_sim_primitives::skills::debuff::harms_receiver;
 use uma_sim_primitives::spot_struggle::{
     run_spot_struggle_exits, run_spot_struggle_groups, SpotStruggleState,
 };
@@ -399,6 +400,11 @@ impl Race {
 
         self.race_params.num_umas = Some(self.runners.len() as u32);
         self.race_params.strategy_counts = Some(strategy_counts);
+        self.race_params.favorite_strategy = self
+            .runners
+            .iter()
+            .find(|runner| runner.popularity == 1)
+            .map(|runner| runner.strategy);
         self.race_params.common_skills = Some(common_skills);
     }
 
@@ -421,6 +427,7 @@ impl Race {
             &mut self.order_tracker,
         );
         let proximity = proximity_snapshots(&snapshot);
+        let targeting = overtake_targeting(&proximity, self.course.horse_lane);
 
         let base_speed = self.base_speed();
 
@@ -474,6 +481,15 @@ impl Race {
                 field,
                 position_keep,
                 self.course.horse_lane,
+            );
+            observe_condition_timers(
+                runner,
+                &snapshot,
+                targeting,
+                field_inputs.front_block.is_some(),
+                field_inputs.side_blocked,
+                self.course.horse_lane,
+                dt,
             );
             let ctx = UpdateContext {
                 base_speed,
@@ -538,8 +554,14 @@ impl Race {
             let source_team = runner.team;
             let emitted = std::mem::take(&mut runner.emitted_debuffs);
             for debuff in emitted {
-                let targets =
-                    resolve_debuff_targets(snapshot, source, debuff.target, debuff.target_strategy);
+                let targets = resolve_debuff_targets(
+                    snapshot,
+                    source,
+                    debuff.target,
+                    debuff.target_strategy,
+                    debuff.target_details,
+                    self.course.horse_lane,
+                );
                 for target in targets {
                     routes.push(Route {
                         target,
@@ -555,15 +577,17 @@ impl Race {
         // Phase 2: apply onto each target via the targeted-effect path.
         // Teammates stay valid *targets* (they count toward a skill's maximum
         // target in-game) but are excluded from the debuff *effect*
-        // (docs/race-mechanics/ § Skill Target), so the exclusion happens
-        // here at application, after target resolution.
+        // (docs/race-mechanics/chapters/06-skills.md § Skill Target), so the exclusion happens
+        // here at application, after target resolution — and only for debuffs,
+        // because an ally buff is cast *at* a teammate on purpose.
         for route in routes {
             // Direct index: ids are dense, so the target's id is its field slot.
             // `get_mut` keeps the old `find` semantics for an absent runner.
             let Some(target) = self.runners.get_mut(route.target.0 as usize) else {
                 continue;
             };
-            if route.source_team.is_some() && route.source_team == target.team {
+            let is_debuff = harms_receiver(&route.effect);
+            if is_debuff && route.source_team.is_some() && route.source_team == target.team {
                 continue;
             }
             target.receive_targeted_effect(
@@ -621,7 +645,7 @@ impl Race {
             .filter(|r| !r.finished)
             .map(|r| {
                 let on_final = r.is_on_final_straight(&self.course);
-                // No strategy exclusion (canon: docs/race-mechanics/
+                // No strategy exclusion (canon: docs/race-mechanics/chapters/15-short-mechanics.md
                 // "Dueling"; hakuraku.moe/notes/dueling). Former duel
                 // participants never re-enter a duel. The initiator does NOT
                 // need to be on the final straight during the window - only
@@ -912,6 +936,7 @@ mod tests {
             mood: Mood::Normal,
             strategy,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,
@@ -1149,6 +1174,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 30000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "running_style_count_nige_otherself>=1&phase_random==2".to_owned(),
                 precondition: None,
@@ -1159,6 +1185,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }];
@@ -1255,6 +1282,7 @@ mod tests {
             },
             target: SkillTarget::EnemyStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -1322,6 +1350,7 @@ mod tests {
             },
             target: SkillTarget::EnemyStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -1347,22 +1376,28 @@ mod tests {
         use uma_sim_primitives::skills::model::{EmittedDebuff, ResolvedSkillEffect};
 
         // R0 caster (Pace Chaser), R1 Front Runner (rushed target), R2 Front
-        // Runner (not rushed), R3 Pace Chaser (wrong style, rushed).
+        // Runner (not rushed), R3 Pace Chaser (wrong style, rushed), R4 Front
+        // Runner (rushed, but on the caster's team).
         let mut race = Race::new(
             test_course(),
             GroundCondition::Firm,
             SimulationSettings::default(),
             test_race_params(),
         );
-        race.add_runner(props("caster", Strategy::PaceChaser));
+        let mut caster = props("caster", Strategy::PaceChaser);
+        caster.team = Some(1);
+        let mut teammate = props("teammate", Strategy::FrontRunner);
+        teammate.team = Some(1);
+        race.add_runner(caster);
         race.add_runner(props("rushed-front", Strategy::FrontRunner));
         race.add_runner(props("calm-front", Strategy::FrontRunner));
         race.add_runner(props("rushed-pace", Strategy::PaceChaser));
+        race.add_runner(teammate);
         race.prepare_round(11);
 
-        // Put two runners into the rushed state. R1 carries a longer window than
+        // Put three runners into the rushed state. R1 carries a longer window than
         // the debuff's, which the overwrite must *shorten*.
-        for idx in [1usize, 3] {
+        for idx in [1usize, 3, 4] {
             race.runners[idx].is_rushed = true;
             race.runners[idx].rushed_timer.t = 7.0;
             race.runners[idx].rushed_max_duration = 20.0;
@@ -1388,6 +1423,7 @@ mod tests {
             },
             target: SkillTarget::KakariStrategy,
             target_strategy: Some(Strategy::FrontRunner),
+            target_details: None,
         });
 
         race.coordinate_external_debuffs(&snapshot);
@@ -1403,6 +1439,9 @@ mod tests {
         // Rushed Pace Chaser: wrong style, not a target.
         assert!((race.runners[3].rushed_max_duration - 20.0).abs() < 1e-9);
         assert!(!race.runners[3].rushed_timer_locked);
+        // Rushed teammate of the matching style: spared.
+        assert!((race.runners[4].rushed_max_duration - 20.0).abs() < 1e-9);
+        assert!(!race.runners[4].rushed_timer_locked);
         // Caster is never self-targeted.
         assert!((race.runners[0].rushed_max_duration - 12.0).abs() < 1e-9);
         // Emitter outbox drained.
@@ -1442,6 +1481,25 @@ mod tests {
         let view = build_field_view(RunnerId(0), &snapshot);
         assert_eq!(view.self_order, Some(3));
         assert_eq!(view.num_umas, 3);
+    }
+
+    #[test]
+    fn the_favorite_is_the_supplied_rank_not_a_gate() {
+        let mut race = pace_chaser_race(3);
+        race.runners[2].popularity = 1;
+        race.runners[2].strategy = Strategy::EndCloser;
+        for (slot, gate) in [(0, 0), (1, 1), (2, 2)] {
+            race.runners[slot].fixed_gate = Some(gate);
+        }
+        race.prepare_round(99);
+        assert_eq!(
+            race.race_params.favorite_strategy,
+            Some(Strategy::EndCloser)
+        );
+
+        race.runners[2].popularity = 0;
+        race.prepare_round(99);
+        assert_eq!(race.race_params.favorite_strategy, None);
     }
 
     #[test]

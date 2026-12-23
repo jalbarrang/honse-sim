@@ -35,7 +35,8 @@ pub fn level_multiplier(effect_type: SkillType, level: u8) -> f64 {
         | SkillType::StaminaUp
         | SkillType::PowerUp
         | SkillType::GutsUp
-        | SkillType::WisdomUp => STAT[row],
+        | SkillType::WisdomUp
+        | SkillType::AllStatsUp => STAT[row],
         SkillType::Recovery
         | SkillType::CurrentSpeed
         | SkillType::CurrentSpeedWithNaturalDeceleration

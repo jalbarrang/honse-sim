@@ -18,7 +18,8 @@ use crate::shared_kernel::rng::Prng;
 /// How a skill's static activation window is sampled into concrete triggers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActivationSamplePolicy {
-    /// Fire at the start of the first region (no randomness).
+    /// Arm every region as it is (no randomness): the skill fires at the first
+    /// point of any of them where its runtime gate holds.
     Immediate,
     /// Length-weighted random point across all regions.
     Random,
@@ -123,10 +124,10 @@ impl ActivationSamplePolicy {
     /// activation `regions`.
     ///
     /// One realization holds every trigger window a single race realization
-    /// provides: most policies place exactly one, but `AllCornerRandom` places
-    /// up to four (and a cooldown skill can activate at a later one once its
-    /// cooldown has elapsed). Callers select one realization per round and arm
-    /// one pending trigger per window.
+    /// provides: `Immediate` keeps every region, `AllCornerRandom` places up to
+    /// four, and the rest place exactly one. A cooldown skill can activate again
+    /// at a later window once its cooldown has elapsed. Callers select one
+    /// realization per round and arm one pending trigger per window.
     pub fn sample(
         &self,
         regions: &RegionList,
@@ -138,7 +139,7 @@ impl ActivationSamplePolicy {
                 if regions.0.is_empty() {
                     return Vec::new();
                 }
-                (0..nsamples).map(|_| vec![regions.0[0]]).collect()
+                (0..nsamples).map(|_| regions.0.clone()).collect()
             }
             ActivationSamplePolicy::Random | ActivationSamplePolicy::CornerRandom => {
                 Self::sample_weighted(regions, nsamples, rng)
@@ -371,11 +372,14 @@ mod tests {
     }
 
     #[test]
-    fn immediate_returns_first_region_only() {
+    fn immediate_keeps_every_region() {
         let r = regions(&[(0.0, 100.0), (200.0, 300.0)]);
         let mut rng = Xoshiro256StarStar::from_u64_seed(1);
         let out = ActivationSamplePolicy::Immediate.sample(&r, 3, &mut rng);
-        assert_eq!(out, vec![vec![Region::new(0.0, 100.0)]; 3]);
+        assert_eq!(
+            out,
+            vec![vec![Region::new(0.0, 100.0), Region::new(200.0, 300.0)]; 3]
+        );
     }
 
     #[test]

@@ -9,7 +9,6 @@
 //! to the policy: a finite override clamps a negative Recovery *before* any roll
 //! and therefore consumes no random draw.
 
-use crate::shared_kernel::rng::Prng;
 use crate::skills::effect::SkillType;
 use crate::skills::model::SkillEffectSpec;
 use crate::skills::value_scaling::{resolve_modifier, EffectResolutionContext, ResolveError};
@@ -24,9 +23,8 @@ use crate::skills::value_scaling::{resolve_modifier, EffectResolutionContext, Re
 ///   uniformly.
 pub fn resolve_effect_modifier(
     effect: &SkillEffectSpec,
-    skill_rng: Option<&mut dyn Prng>,
     override_value: Option<f64>,
-    activated_green_count: usize,
+    mut context: EffectResolutionContext<'_>,
 ) -> Result<f64, ResolveError> {
     if effect.effect_type == SkillType::Recovery && effect.modifier < 0.0 {
         if let Some(value) = override_value {
@@ -36,8 +34,6 @@ pub fn resolve_effect_modifier(
         }
     }
 
-    let mut context =
-        EffectResolutionContext::new(skill_rng).with_activated_green_count(activated_green_count);
     resolve_modifier(effect, &mut context)
 }
 
@@ -55,7 +51,10 @@ mod tests {
             base_duration: 0.0,
             modifier,
             value_scaling,
+            value_usage: None,
+            pre_applied_multiplier: None,
             value_level_usage: None,
+            target_details: None,
         }
     }
 
@@ -77,22 +76,25 @@ mod tests {
     fn non_recovery_direct_passes_through() {
         let mut effect = recovery_effect(0.5, ValueScalingPolicy::Direct);
         effect.effect_type = SkillType::TargetSpeed;
-        assert_eq!(resolve_effect_modifier(&effect, None, None, 0), Ok(0.5));
+        assert_eq!(
+            resolve_effect_modifier(&effect, None, EffectResolutionContext::new(None)),
+            Ok(0.5)
+        );
     }
 
     #[test]
     fn override_clamps_negative_modifier() {
         let effect = recovery_effect(-1.0, ValueScalingPolicy::MultiplyRandom);
         assert_eq!(
-            resolve_effect_modifier(&effect, None, Some(0.3), 0),
+            resolve_effect_modifier(&effect, Some(0.3), EffectResolutionContext::new(None)),
             Ok(-0.3)
         );
         assert_eq!(
-            resolve_effect_modifier(&effect, None, Some(5.0), 0),
+            resolve_effect_modifier(&effect, Some(5.0), EffectResolutionContext::new(None)),
             Ok(-1.0)
         );
         assert_eq!(
-            resolve_effect_modifier(&effect, None, Some(-2.0), 0),
+            resolve_effect_modifier(&effect, Some(-2.0), EffectResolutionContext::new(None)),
             Ok(0.0)
         );
     }
@@ -100,7 +102,10 @@ mod tests {
     #[test]
     fn direct_recovery_passes_through_without_rolling() {
         let effect = recovery_effect(0.4, ValueScalingPolicy::Direct);
-        assert_eq!(resolve_effect_modifier(&effect, None, None, 0), Ok(0.4));
+        assert_eq!(
+            resolve_effect_modifier(&effect, None, EffectResolutionContext::new(None)),
+            Ok(0.4)
+        );
     }
 
     #[test]
@@ -110,15 +115,19 @@ mod tests {
         let mut low = FixedRng(0.7);
         let mut high = FixedRng(0.95);
         assert_eq!(
-            resolve_effect_modifier(&effect, Some(&mut nothing), None, 0),
+            resolve_effect_modifier(
+                &effect,
+                None,
+                EffectResolutionContext::new(Some(&mut nothing))
+            ),
             Ok(0.0)
         );
         assert_eq!(
-            resolve_effect_modifier(&effect, Some(&mut low), None, 0),
+            resolve_effect_modifier(&effect, None, EffectResolutionContext::new(Some(&mut low))),
             Ok(0.02)
         );
         assert_eq!(
-            resolve_effect_modifier(&effect, Some(&mut high), None, 0),
+            resolve_effect_modifier(&effect, None, EffectResolutionContext::new(Some(&mut high))),
             Ok(0.04)
         );
     }
@@ -127,7 +136,7 @@ mod tests {
     fn missing_rng_errors_for_multiply_random_effect() {
         let effect = recovery_effect(1.0, ValueScalingPolicy::MultiplyRandom);
         assert_eq!(
-            resolve_effect_modifier(&effect, None, None, 0),
+            resolve_effect_modifier(&effect, None, EffectResolutionContext::new(None)),
             Err(ResolveError::MissingSkillRng)
         );
     }

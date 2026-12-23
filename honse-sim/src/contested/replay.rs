@@ -30,8 +30,8 @@ use uma_sim_primitives::shared_kernel::language::Strategy;
 
 /// Ticks per simulated second; matches the aggregate frame rate.
 const TICKS_PER_SECOND: f64 = 15.0;
-/// Displayed race time is the raw time scaled (`docs/race-mechanics/`,
-/// "DisplayedTime = ActualTime * 1.18").
+/// Displayed race time is the raw time scaled
+/// (`docs/race-mechanics/chapters/15-short-mechanics.md`, "DisplayedTime = ActualTime * 1.18").
 const DISPLAY_TIME_SCALE: f64 = 1.18;
 /// `lane_position` units per course width. The game places gate k at
 /// `k / 18` of the width, which is `k * 555` in these units.
@@ -139,12 +139,9 @@ struct GateState {
     running_style: i64,
     start_delay: f64,
     last_spurt_start: Option<f64>,
-    /// Per-id activation occurrence counts already written to the replay
-    /// (a cooldown skill's second proc gets its own event, as in the game).
-    seen_skills: HashMap<String, usize>,
-    /// How many activations the runner had when the replay last reconciled its
-    /// used-skill log. The count only grows, so an unchanged value means no
-    /// skill fired and the per-activation work can be skipped entirely.
+    /// How many entries of the runner's used-skill log the replay has written.
+    /// The log only grows, so the entries past this count are the new ones (a
+    /// cooldown skill's second proc gets its own event, as in the game).
     seen_activations: usize,
     finish_order: Option<i32>,
     finish_time_raw: f64,
@@ -314,39 +311,22 @@ impl RaceObserver for ReplayObserver {
         inner.record(race, runner);
         let gate = runner.id().0 as usize;
         let time = race.accumulated_time();
-        // `used_skills` lists every activation in order; diff per-id occurrence
-        // counts against the gate's ledger to find each new activation.
-        let mut occurrences: HashMap<&str, usize> = HashMap::new();
-        let mut newly_used: Vec<String> = Vec::new();
-        {
-            let state = inner.gate_mut(gate);
-            let used = runner.used_skills();
-            if used.len() == state.seen_activations {
-                return;
-            }
-            state.seen_activations = used.len();
-            for skill_id in used {
-                let occurrence = {
-                    let count = occurrences.entry(skill_id).or_insert(0);
-                    *count += 1;
-                    *count
-                };
-                let seen = state.seen_skills.get(skill_id).copied().unwrap_or(0);
-                state.seen_skills.insert(skill_id.to_owned(), occurrence);
-                if occurrence > seen {
-                    newly_used.push(skill_id.to_owned());
-                }
-            }
+        let used = runner.used_skills();
+        let state = inner.gate_mut(gate);
+        let newly_used = &used[state.seen_activations..];
+        state.seen_activations = used.len();
+        if newly_used.is_empty() {
+            return;
         }
 
         // A repeated skill in one tick shares the target mask collected for
         // that skill, while different skills keep their source-list order.
-        let mut target_masks: HashMap<String, i32> = HashMap::new();
-        for skill_id in newly_used {
-            let target_mask = *target_masks.entry(skill_id.clone()).or_insert_with(|| {
+        let mut target_masks: HashMap<&str, i32> = HashMap::new();
+        for &skill_id in newly_used {
+            let target_mask = *target_masks.entry(skill_id).or_insert_with(|| {
                 inner
                     .target_masks
-                    .remove(&(runner.id(), skill_id.clone()))
+                    .remove(&(runner.id(), skill_id.to_owned()))
                     .unwrap_or(0)
             });
             // A skill the engine names outside the game's numeric space has no
@@ -746,13 +726,14 @@ mod tests {
         obs.on_round_start(&TestRace { time: 0.0 }, 1);
 
         let mut r = runner(2, 10.0);
-        r.used = vec!["200331".to_owned(), "not-a-game-id".to_owned()];
+        let used = vec!["200331".to_owned(), "not-a-game-id".to_owned()];
+        r.used = used.clone();
         obs.on_debuff_routed(RunnerId(2), RunnerId(0), &SkillId::new("200331"));
         obs.on_debuff_routed(RunnerId(2), RunnerId(4), &SkillId::new("200331"));
         tick(&mut obs, 1.0 / 15.0, &[r]);
         // The same skill is still in `used` next tick; it must not repeat.
         let mut again = runner(2, 20.0);
-        again.used = vec!["200331".to_owned()];
+        again.used = used;
         tick(&mut obs, 2.0 / 15.0, &[again]);
         obs.on_round_end(&TestRace { time: 2.0 / 15.0 });
 
@@ -781,6 +762,29 @@ mod tests {
         let events = &collector.result()[0].events;
         let ids: Vec<_> = events.iter().map(|event| event.params[1]).collect();
         assert_eq!(ids, vec![201662, 200331, 201662]);
+    }
+
+    #[test]
+    fn replay_records_a_repeated_skill_once_per_activation() {
+        let collector = RaceReplayCollector::new();
+        let mut obs = collector.handle();
+        obs.on_round_start(&TestRace { time: 0.0 }, 1);
+
+        // One more activation per tick: the skill, its repeat, then another.
+        let activations = ["201662", "201662", "200331"];
+        for count in 1..=activations.len() {
+            let mut r = runner(2, 10.0);
+            r.used = activations[..count]
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            tick(&mut obs, count as f64 / 15.0, &[r]);
+        }
+        obs.on_round_end(&TestRace { time: 0.2 });
+
+        let events = &collector.result()[0].events;
+        let ids: Vec<_> = events.iter().map(|event| event.params[1]).collect();
+        assert_eq!(ids, vec![201662, 201662, 200331]);
     }
 
     #[test]
