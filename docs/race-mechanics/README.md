@@ -46,8 +46,8 @@ For the short version scoped to what is live on the **Global** release — formu
 - The prose is split, verbatim, from the single-file source into 15 chapters. Nothing was rewritten; heading levels, anchors and internal links were normalised for the book layout.
 - The source's hand-written 127-entry table of contents is replaced by the contents above; all 172 internal links (contents entries plus in-prose cross-references) were rewritten to the new chapter files and GitHub-style anchors.
 - The six shortest sections — Start delay, Dueling, Stamina limit break, Zenkai spurt, Finish time and Misc notes — are collected into [Short Mechanics](./chapters/15-short-mechanics.md).
-- A cross-reference bug in the source is corrected here: the position-keeping bullet in [Charge Up](./chapters/10-charge-up.md) linked Lane's Normal Mode instead of Position Keeping's. See the editorial corrections in [`reports/split-report.md`](./reports/split-report.md).
+- A cross-reference bug in the source is corrected here: the position-keeping bullet in [Charge Up](./chapters/10-charge-up.md) linked Lane's Normal Mode instead of Position Keeping's.
 - The untouched original is kept at [`archive/race-mechanics.md`](./archive/race-mechanics.md) as the source of truth.
-- The transformation is reproducible: run `python split_guide.py`; it verifies the split and writes [`reports/split-report.md`](./reports/split-report.md).
+- The transformation is reproducible: run `blood run honse-sim-tasks -- split-guide` from the repository root; it checks every word, link and heading before it writes.
 
 > Content credit: **KuromiAK**. Mechanics derived from reverse engineering by [@umamusu_reveng](https://twitter.com/umamusu_reveng) and [@kak_eng](https://twitter.com/kak_eng) — see the introduction for the full credits.

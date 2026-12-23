@@ -1,0 +1,226 @@
+namespace honse
+
+/// A parsed condition: comparisons joined by `&` and `@` (or).
+pub enum Op {
+    Compare { condition: Condition, cmp: Cmp, arg: i64 },
+    And { left: Op, right: Op, policy: SamplePolicy },
+    Or { left: Op, right: Op, policy: SamplePolicy },
+}
+
+pub enum ParseError {
+    UnexpectedEof,
+    ExpectedExpression,
+    ExpectedConditionLhs,
+    ExpectedNumberRhs,
+    ExpectedOperatorOperand,
+    UnknownCondition(str),
+    ExpectedEquals,
+    ExpectedNumber,
+    InvalidCharacter(u8),
+    ExpectedOperator,
+    StraightVsAllCorner,
+}
+
+pub fn ParseError.message(e: ParseError) -> str {
+    match e {
+        .UnexpectedEof => "unexpected eof"
+        .ExpectedExpression => "expected expression"
+        .ExpectedConditionLhs => "expected condition on left hand side of comparison"
+        .ExpectedNumberRhs => "expected number on right hand side of comparison"
+        .ExpectedOperatorOperand => "expected comparison on side of logical operator"
+        .UnknownCondition(name) => "unknown condition '$name'"
+        .ExpectedEquals => "expected ="
+        .ExpectedNumber => "expected number after -"
+        .InvalidCharacter(c) => "invalid character '${latin1(c)}'"
+        .ExpectedOperator => "expected comparison or operator"
+        .StraightVsAllCorner => "cannot reconcile StraightRandom with AllCornerRandom"
+    }
+}
+
+/// The character whose code point is this byte.
+priv fn latin1(c: u8) -> str {
+    let bytes: Vec<u8> = []
+    if c < 0x80 {
+        bytes.push(c)
+    } else {
+        bytes.push(0xC0 | (c >> 6))
+        bytes.push(0x80 | (c & 0x3F))
+    }
+    std.text.from_utf8(bytes) ?? "?"
+}
+
+@derive(Eq)
+priv enum Token { Int(i64), Ident(str), Cmp(Cmp), And, Or }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_ident(c: u8) -> bool { (c >= 'a' && c <= 'z') || is_digit(c) || c == '_' }
+
+/// Reads digits from `at`, leaving it past the last one.
+priv fn read_number(input: str, mut at: u64) -> i64 {
+    let value: i64 = 0
+    while at < input.len() && is_digit(input.byte(at)) {
+        value = value.wrapping_mul(10).wrapping_add((input.byte(at) - '0').to_i64())
+        at += 1
+    }
+    value
+}
+
+priv fn tokenize(input: str) -> Vec<Token> fails { ParseError } {
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if is_digit(c) {
+            tokens.push(.Int(read_number(input, mut i)))
+            continue
+        }
+        if is_ident(c) {
+            let start = i
+            while i < input.len() && is_ident(input.byte(i)) { i += 1 }
+            tokens.push(.Ident(input[start..i].clone()))
+            continue
+        }
+        i += 1
+        let equals = i < input.len() && input.byte(i) == '='
+        match c {
+            '=' => {
+                if !equals { fail ParseError.ExpectedEquals }
+                tokens.push(.Cmp(.Eq))
+            }
+            '!' => {
+                if !equals { fail ParseError.ExpectedEquals }
+                tokens.push(.Cmp(.Neq))
+            }
+            '<' => tokens.push(.Cmp(if equals { .Lte } else { .Lt }))
+            '>' => tokens.push(.Cmp(if equals { .Gte } else { .Gt }))
+            '@' => { tokens.push(.Or); continue }
+            '&' => { tokens.push(.And); continue }
+            '-' => {
+                if i >= input.len() || !is_digit(input.byte(i)) { fail ParseError.ExpectedNumber }
+                tokens.push(.Int(-read_number(input, mut i)))
+                continue
+            }
+            _ => fail ParseError.InvalidCharacter(c)
+        }
+        if equals { i += 1 }
+    }
+    tokens
+}
+
+const OR_POWER: u8 = 10
+const AND_POWER: u8 = 20
+const CMP_POWER: u8 = 30
+
+priv fn binding_power(t: Token) -> u8 {
+    match t {
+        .Int(_) => 0
+        .Ident(_) => 0
+        .Cmp(_) => CMP_POWER
+        .And => AND_POWER
+        .Or => OR_POWER
+    }
+}
+
+priv enum Node { Int(i64), Condition(Condition), Op(Op) }
+
+/// Parses a skill's condition string.
+pub fn parse_condition(input: str) -> Op fails { ParseError } {
+    let tokens = tokenize(input)?
+    let at: u64 = 0
+    match expression(tokens, mut at, 0)? {
+        .Op(op) => op
+        _ => fail ParseError.ExpectedOperator
+    }
+}
+
+/// Pratt parsing: operators that bind tighter than `power` join the left side.
+priv fn expression(tokens: [Token], mut at: u64, power: u8) -> Node fails { ParseError } {
+    if at >= tokens.len() { fail ParseError.UnexpectedEof }
+    let left: Node = match tokens[at] {
+        .Int(value) => .Int(value)
+        .Ident(name) => {
+            let .Some(condition) = find_condition(name) else { fail ParseError.UnknownCondition(name.clone()) }
+            .Condition(condition)
+        }
+        _ => fail ParseError.ExpectedExpression
+    }
+    at += 1
+    while at < tokens.len() && power < binding_power(tokens[at]) {
+        let token = tokens[at].clone()
+        at += 1
+        match token {
+            .Cmp(cmp) => {
+                let .Condition(condition) = left else { fail ParseError.ExpectedConditionLhs }
+                let .Int(arg) = expression(tokens, mut at, CMP_POWER)? else { fail ParseError.ExpectedNumberRhs }
+                left = .Op(.Compare { condition, cmp, arg })
+            }
+            .And => {
+                let a = operand(move left)?
+                let b = operand(expression(tokens, mut at, AND_POWER)?)?
+                let .Some(policy) = a.policy().reconcile(b.policy()) else { fail ParseError.StraightVsAllCorner }
+                left = .Op(.And { left: move a, right: move b, policy })
+            }
+            _ => {
+                let a = operand(move left)?
+                let b = operand(expression(tokens, mut at, OR_POWER)?)?
+                let .Some(policy) = a.policy().reconcile(b.policy()) else { fail ParseError.StraightVsAllCorner }
+                left = .Op(.Or { left: move a, right: move b, policy })
+            }
+        }
+    }
+    left
+}
+
+priv fn operand(move node: Node) -> Op fails { ParseError } {
+    match move node {
+        .Op(op) => op
+        _ => fail ParseError.ExpectedOperatorOperand
+    }
+}
+
+pub fn Op.policy(op: Op) -> SamplePolicy {
+    match op {
+        .Compare { condition, .. } => condition.policy
+        .And { policy, .. } => policy
+        .Or { policy, .. } => policy
+    }
+}
+
+/// Narrows `windows` to where the whole condition can hold.
+pub fn Op.narrow(
+    op: Op, windows: [Window], course: CourseData, who: EvalRunner, race: RaceParameters, resolution: Resolution,
+) -> Narrowed fails { ConditionError } {
+    match op {
+        .Compare { condition, cmp, arg } => condition.narrow(cmp, arg, windows, course, who, race, resolution)?
+        .And { left, right, .. } => {
+            let a = left.narrow(windows, course, who, race, resolution)?
+            let b = right.narrow(a.windows, course, who, race, resolution)?
+            Narrowed { windows: move b.windows, live: join_live(move a.live, move b.live, true) }
+        }
+        .Or { left, right, .. } => {
+            let a = left.narrow(windows, course, who, race, resolution)?
+            let b = right.narrow(windows, course, who, race, resolution)?
+            // Two `corner_random` branches are tried in order: take the first the course satisfies
+            // instead of sampling both corners.
+            if a.live.is_none() && b.live.is_none()
+                && left.policy() == .CornerRandom && right.policy() == .CornerRandom {
+                return if a.windows.is_empty() { b } else { a }
+            }
+            let merged = union_windows(a.windows, b.windows)
+            Narrowed { windows: move merged, live: join_live(move a.live, move b.live, false) }
+        }
+    }
+}
+
+/// Combines two live checks. A missing check always holds.
+priv fn join_live(move a: Option<Live>, move b: Option<Live>, both: bool) -> Option<Live> {
+    match move a {
+        .None => if both { b } else { if b.is_none() { .None } else { .Some(always_live()) } }
+        .Some(left) => match move b {
+            .None => if both { .Some(move left) } else { .Some(always_live()) }
+            .Some(right) => .Some(if both { Live.Both { left: move left, right: move right } } else { Live.Either { left: move left, right: move right } })
+        }
+    }
+}
+
+priv fn always_live() -> Live { .Check { metric: .Time, cmp: .Gte, arg: std.f64.NEG_INFINITY } }

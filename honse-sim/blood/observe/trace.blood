@@ -1,0 +1,38 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub struct TickSample { pub time: f64, pub position: f64, pub speed: f64, pub lane: f64, pub health: f64 }
+
+/// One runner's round, tick by tick.
+pub struct FocusTrace {
+    pub runner_id: u32
+    pub samples: Vec<TickSample> = []
+    pub skill_activations: Map<str, Vec<EffectEntry>> = Map.new()
+    priv log: EffectLog = EffectLog {}
+    priv source: EntrySource
+    priv used: u64 = 0
+}
+
+pub fn FocusTrace.new(runner_id: u32, seed: u64) -> FocusTrace {
+    FocusTrace { runner_id, source: EntrySource { seed, runner_id } }
+}
+
+pub fn FocusTrace.follow(mut t: FocusTrace, r: Runner, distance: f64) {
+    t.samples.push(TickSample {
+        time: r.accumulate_time.t
+        position: r.position
+        speed: r.current_speed
+        lane: r.current_lane
+        health: r.stamina.current()
+    })
+    let at = std.f64.min(r.position, distance)
+    t.log.update(r.own_effects, at, true, mut t.source)
+    while t.used < r.used_skills.len() {
+        t.log.add_instant(r.skills, r.used_skills[t.used], at, mut t.source)
+        t.used += 1
+    }
+    if r.finished {
+        t.log.close_all(at)
+        t.skill_activations = std.mem.take(mut t.log.entries)
+    }
+}

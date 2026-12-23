@@ -1,0 +1,59 @@
+namespace honse_wire
+
+// The game's own replay layout, so one reader handles captured and simulated races.
+
+const HEADER_BODY_SIZE: u32 = 4
+const SCENARIO_VERSION: u32 = 1
+const HORSE_FRAME_SIZE: u32 = 12
+const HORSE_RESULT_SIZE: u32 = 31
+const EVENT_HEADER_SIZE: u64 = 6
+const MAX_LANE_POSITION: u16 = 9999
+const PADDING: u32 = 0
+
+pub fn encode_replay(replay: honse.RaceReplay) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let horses = replay.results.len().to_u32()
+    out.push_u32_le(HEADER_BODY_SIZE)
+    out.push_u32_le(SCENARIO_VERSION)
+    out.push_u32_le(replay.distance_diff_max.to_bits())
+    out.push_u32_le(horses)
+    out.push_u32_le(HORSE_FRAME_SIZE)
+    out.push_u32_le(HORSE_RESULT_SIZE)
+    out.push_u32_le(PADDING)
+    out.push_u32_le(replay.frames.len().to_u32())
+    out.push_u32_le(4 + horses * HORSE_FRAME_SIZE)
+    for frame in replay.frames {
+        out.push_u32_le(frame.time.to_bits())
+        for h in frame.horses {
+            out.push_u32_le(h.distance.to_bits())
+            out.push_u16_le(std.num.min(h.lane_position, MAX_LANE_POSITION))
+            out.push_u16_le(h.speed)
+            out.push_u16_le(h.hp)
+            out.push_byte(h.temptation_mode.to_u8())
+            out.push_byte(h.block_front_horse_index.to_u8())
+        }
+    }
+    out.push_u32_le(PADDING)
+    for r in replay.results {
+        out.push_u32_le(r.finish_order.to_u32())
+        out.push_u32_le(r.finish_time.to_bits())
+        out.push_u32_le(r.finish_diff_time.to_bits())
+        out.push_u32_le(r.start_delay_time.to_bits())
+        out.push_byte(r.guts_order)
+        out.push_byte(r.wiz_order)
+        out.push_u32_le(r.last_spurt_start_distance.to_bits())
+        out.push_byte(r.running_style)
+        out.push_u32_le(r.defeat.to_u32())
+        out.push_u32_le(r.finish_time_raw.to_bits())
+    }
+    out.push_u32_le(PADDING)
+    out.push_u32_le(replay.events.len().to_u32())
+    for e in replay.events {
+        out.push_u16_le((EVENT_HEADER_SIZE + e.params.len() * 4).to_u16())
+        out.push_u32_le(e.frame_time.to_bits())
+        out.push_byte(e.kind.to_u8())
+        out.push_byte(e.params.len().to_u8())
+        for p in e.params { out.push_u32_le(p.to_u32()) }
+    }
+    out.into_vec()
+}

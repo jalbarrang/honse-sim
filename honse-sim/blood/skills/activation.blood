@@ -1,0 +1,212 @@
+namespace honse
+
+/// Where inside its allowed windows a skill's trigger lands.
+@derive(Copy, Eq)
+pub enum SamplePolicy {
+    /// The first window, as soon as the runner reaches it.
+    Immediate,
+    Random,
+    CornerRandom,
+    StraightRandom,
+    AllCornerRandom,
+    Erlang { k: u32, lambda: f64 },
+    LogNormal { mu: f64, sigma: f64 },
+    Uniform,
+    /// A position the caller pinned.
+    Fixed(f64),
+}
+
+@derive(Copy, Eq)
+priv enum PolicyKind { Immediate, Distribution, Random, Straight, AllCorner, Fixed }
+
+priv fn kind_of(p: SamplePolicy) -> PolicyKind {
+    match p {
+        .Immediate => .Immediate
+        .Erlang { .. } => .Distribution
+        .LogNormal { .. } => .Distribution
+        .Uniform => .Distribution
+        .Random => .Random
+        .CornerRandom => .Random
+        .StraightRandom => .Straight
+        .AllCornerRandom => .AllCorner
+        .Fixed(_) => .Fixed
+    }
+}
+
+/// Picks the policy for two conditions that must both hold: the more specific one wins. `None` when
+/// one asks for a straight and the other for every corner.
+pub fn SamplePolicy.reconcile(a: SamplePolicy, b: SamplePolicy) -> Option<SamplePolicy> {
+    let mine = kind_of(a)
+    if mine == .Fixed { return .Some(a) }
+    match kind_of(b) {
+        .Fixed => .Some(b)
+        .Immediate => .Some(a)
+        .Random => .Some(if mine == .Immediate || mine == .Distribution { b } else { a })
+        .Distribution => .Some(if mine == .Immediate || mine == .Distribution { b } else { a })
+        .Straight => match mine {
+            .Straight => .Some(a)
+            .AllCorner => .None
+            _ => .Some(b)
+        }
+        .AllCorner => if mine == .Straight { .None } else { .Some(b) }
+    }
+}
+
+/// Length of the trigger a random policy places, in meters.
+const TRIGGER_LENGTH: f64 = 10.0
+
+/// Draws `samples` trigger lists from `windows`. The number and order of draws are part of the
+/// contract: a seed replays only if they never change.
+pub fn SamplePolicy.sample(p: SamplePolicy, windows: [Window], samples: u64, mut rng: Rng) -> Vec<Vec<Window>> {
+    let out: Vec<Vec<Window>> = []
+    if p is .Fixed(at) {
+        for _ in 0..samples { out.push([Window { start: at, end: at + TRIGGER_LENGTH }]) }
+        return out
+    }
+    if p is .AllCornerRandom {
+        for _ in 0..samples { out.push(place_corner_triggers(windows, mut rng)) }
+        return out
+    }
+    if windows.len() == 0 { return out }
+    match p {
+        .Immediate => { for _ in 0..samples { out.push([windows[0]]) } }
+        .Random => sample_by_length(windows, samples, mut rng, mut out)
+        .CornerRandom => sample_by_length(windows, samples, mut rng, mut out)
+        .StraightRandom => {
+            for _ in 0..samples {
+                let at = rng.uniform(windows.len().to_u32())
+                out.push([place_in(windows[at.to_u64()], mut rng)])
+            }
+        }
+        _ => sample_distribution(p, windows, samples, mut rng, mut out)
+    }
+    out
+}
+
+/// A whole trigger at a uniform offset inside `w`.
+priv fn place_in(w: Window, mut rng: Rng) -> Window {
+    let span = std.f64.max(w.length() - TRIGGER_LENGTH, 0.0)
+    let start = w.start + rng.uniform(span.to_u32()).to_f64()
+    Window { start, end: start + TRIGGER_LENGTH }
+}
+
+/// Picks a window with probability proportional to its length, then a spot inside it.
+priv fn sample_by_length(windows: [Window], samples: u64, mut rng: Rng, mut out: Vec<Vec<Window>>) {
+    let total: f64 = 0.0
+    for w in windows { total += w.length() }
+    for _ in 0..samples {
+        let threshold = rng.uniform(total.to_u32()).to_f64()
+        let pick = windows.len() - 1
+        let reached: f64 = 0.0
+        for i in 0..windows.len() {
+            reached += windows[i].length()
+            if reached > threshold {
+                pick = i
+                break
+            }
+        }
+        out.push([place_in(windows[pick], mut rng)])
+    }
+}
+
+/// Up to four triggers in running order, each at or after the corner the previous one used.
+priv fn place_corner_triggers(windows: [Window], mut rng: Rng) -> Vec<Window> {
+    let candidates: Vec<Window> = [w for w in windows]
+    candidates.sort_by { a, b => cmp_f64(a.start, b.start) }
+    let triggers: Vec<Window> = []
+    while triggers.len() < 4 && !candidates.is_empty() {
+        let at = rng.uniform(candidates.len().to_u32()).to_u64()
+        let corner = candidates[at]
+        let trigger = place_in(corner, mut rng)
+        let rest: Vec<Window> = []
+        if trigger.start + 2.0 * TRIGGER_LENGTH <= corner.end {
+            rest.push(Window { start: trigger.start + TRIGGER_LENGTH, end: corner.end })
+        }
+        for i in (at + 1)..candidates.len() { rest.push(candidates[i]) }
+        candidates = move rest
+        triggers.push(trigger)
+    }
+    triggers
+}
+
+priv fn sample_distribution(p: SamplePolicy, windows: [Window], samples: u64, mut rng: Rng, mut out: Vec<Vec<Window>>) {
+    let range: f64 = 0.0
+    for w in windows { range += w.length() }
+    let sorted: Vec<Window> = [w for w in windows]
+    sorted.sort_by { a, b => cmp_f64(a.start, b.start) }
+    let draws = match p {
+        .LogNormal { mu, sigma } => log_normal_draws(mu, sigma, range, samples, mut rng)
+        .Erlang { k, lambda } => erlang_draws(k, lambda, range, samples, mut rng)
+        _ => {
+            let flat: Vec<f64> = []
+            for _ in 0..samples { flat.push(rng.uniform(range.to_u32()).to_f64()) }
+            flat
+        }
+    }
+    for i in 0..std.num.min(samples, draws.len()) {
+        let pos = draws[i]
+        let placed = INVALID_WINDOW
+        for w in sorted {
+            pos += w.start
+            if pos > w.end {
+                pos -= w.end
+                continue
+            }
+            placed = Window { start: pos, end: w.end }
+            break
+        }
+        out.push([placed])
+    }
+}
+
+/// Stretches the draws so the smallest lands on 0 and the largest on `upper`.
+priv fn normalize(draws: [f64], min: f64, max: f64, upper: f64) -> Vec<f64> {
+    let range = max - min
+    let out: Vec<f64> = Vec.with_capacity(draws.len())
+    for n in draws { out.push((upper * (n - min) / range).floor()) }
+    out
+}
+
+priv fn log_normal_draws(mu: f64, sigma: f64, upper: f64, samples: u64, mut rng: Rng) -> Vec<f64> {
+    let draws: Vec<f64> = []
+    let min = std.f64.INFINITY
+    let max: f64 = 0.0
+    for _ in 0..((samples + 1) / 2) {
+        // Box-Muller in polar form: reject points outside the unit circle.
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let r2: f64 = 0.0
+        while r2 == 0.0 || r2 >= 1.0 {
+            x = rng.random() * 2.0 - 1.0
+            y = rng.random() * 2.0 - 1.0
+            r2 = x * x + y * y
+        }
+        let m = (-2.0 * ln(r2) / r2).sqrt() * sigma
+        let a = exp(x * m + mu)
+        let b = exp(y * m + mu)
+        min = std.f64.min(std.f64.min(min, a), b)
+        max = std.f64.max(std.f64.max(max, a), b)
+        draws.push(a)
+        draws.push(b)
+    }
+    normalize(draws, min, max, upper)
+}
+
+priv fn erlang_draws(k: u32, lambda: f64, upper: f64, samples: u64, mut rng: Rng) -> Vec<f64> {
+    let draws: Vec<f64> = []
+    let min = std.f64.INFINITY
+    let max: f64 = 0.0
+    for _ in 0..samples {
+        let u: f64 = 1.0
+        for _ in 0..k { u *= rng.random() }
+        let n = -ln(u) / lambda
+        min = std.f64.min(min, n)
+        max = std.f64.max(max, n)
+        draws.push(n)
+    }
+    if samples == 1 {
+        // One draw has no spread to stretch, so scale it against a fixed tail instead.
+        return [(upper * std.f64.min(draws[0] / 18.0, 1.0)).floor()]
+    }
+    normalize(draws, min, max, upper)
+}

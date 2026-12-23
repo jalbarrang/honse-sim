@@ -1,0 +1,148 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub enum RaceEventKind {
+    SkillActivated, Debuffed,
+    Rushed, RushedEnd,
+    DuelingStart, DuelingEnd,
+    SpotStruggleStart, SpotStruggleEnd,
+    FullyCharged, FullyChargedEnd,
+    LastSpurt, HpOut, Finished,
+    PaceDownStart, PaceDownEnd,
+    PaceUpStart, PaceUpEnd,
+    PaceUpExStart, PaceUpExEnd,
+    OvertakeStart, OvertakeEnd,
+    BlockedSideStart, BlockedSideEnd,
+    MidRaceStart, LateRaceStart,
+}
+
+pub struct RaceEvent {
+    pub kind: RaceEventKind
+    pub runner_id: u32
+    pub position: f64
+    pub tick: i64
+    pub skill_id: Option<str> = .None
+    /// The others in the same duel or spot struggle.
+    pub other_runner_ids: Vec<u32> = []
+    pub finish_place: Option<u32> = .None
+    pub finish_time: Option<f64> = .None
+}
+
+/// What a runner was doing on the last tick.
+@derive(Copy, Eq)
+priv struct Seen {
+    rushed: bool = false
+    dueling: bool = false
+    spot_struggle: bool = false
+    fully_charged: bool = false
+    last_spurt: bool = false
+    out_of_hp: bool = false
+    overtaking: bool = false
+    side_blocked: bool = false
+    position_keep: PositionKeepState = .Idle
+    phase: u64 = 0
+    used: u64 = 0
+    landed: u64 = 0
+}
+
+/// Writes down what changed on each tick of a round.
+pub struct EventLog {
+    pub events: Vec<RaceEvent> = []
+    priv seen: Vec<Seen> = []
+    priv finished: u32 = 0
+}
+
+priv fn others_in(seen: [Seen], me: u32, dueling: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..seen.len() {
+        let id = i.to_u32()
+        if id != me && (if dueling { seen[i].dueling } else { seen[i].spot_struggle }) { out.push(id) }
+    }
+    out
+}
+
+/// Ticks are counted from zero.
+priv fn tick_number(race: Race) -> i64 { std.num.max((race.time * 15.0).round().to_i64() - 1, 0) }
+
+pub fn EventLog.follow(mut log: EventLog, race: Race) {
+    let tick = tick_number(race)
+    while log.seen.len() < race.runners.len() { log.seen.push(Seen {}) }
+    for id in race.ticked { note_changes(mut log, race.runners[id.to_u64()], race.course.distance, tick) }
+    for id in race.just_finished {
+        log.finished += 1
+        let r = race.runners.get_view(id.to_u64()) ?? continue
+        log.events.push(RaceEvent {
+            kind: .Finished
+            runner_id: id
+            position: std.f64.min(r.position, race.course.distance)
+            tick
+            finish_place: .Some(log.finished)
+            finish_time: .Some(r.finish_time)
+        })
+    }
+}
+
+priv fn note_changes(mut log: EventLog, r: Runner, distance: f64, tick: i64) {
+    let slot = r.id.to_u64()
+    let before = log.seen[slot]
+    let now = Seen {
+        rushed: r.is_rushed
+        dueling: r.is_dueling
+        spot_struggle: r.in_spot_struggle
+        fully_charged: r.is_fully_charged
+        last_spurt: r.is_last_spurt
+        out_of_hp: r.out_of_hp
+        overtaking: r.is_overtaking
+        side_blocked: r.is_side_blocked
+        position_keep: r.position_keep_state
+        phase: r.phase.index()
+        used: r.used_skills.len()
+        landed: r.landed_debuffs.len()
+    }
+    log.seen[slot] = now
+    let here = RaceEvent { kind: .Rushed, runner_id: r.id, position: std.f64.min(r.position, distance), tick }
+
+    edge(mut log, here, before.rushed, now.rushed, .Rushed, .RushedEnd)
+    if before.phase == 0 && now.phase == 1 { push_kind(mut log, here, .MidRaceStart) }
+    if before.phase == 1 && now.phase == 2 { push_kind(mut log, here, .LateRaceStart) }
+    let was = before.position_keep
+    let is_now = now.position_keep
+    edge(mut log, here, was == .PaceDown, is_now == .PaceDown, .PaceDownStart, .PaceDownEnd)
+    edge(mut log, here, was == .PaceUp, is_now == .PaceUp, .PaceUpStart, .PaceUpEnd)
+    edge(mut log, here, was == .PaceUpEx, is_now == .PaceUpEx, .PaceUpExStart, .PaceUpExEnd)
+    edge(mut log, here, before.overtaking, now.overtaking, .OvertakeStart, .OvertakeEnd)
+    edge(mut log, here, before.side_blocked, now.side_blocked, .BlockedSideStart, .BlockedSideEnd)
+    if before.dueling != now.dueling {
+        let e = here.clone()
+        e.other_runner_ids = others_in(log.seen, r.id, true)
+        push_kind(mut log, e, if now.dueling { .DuelingStart } else { .DuelingEnd })
+    }
+    if before.spot_struggle != now.spot_struggle {
+        let e = here.clone()
+        e.other_runner_ids = others_in(log.seen, r.id, false)
+        push_kind(mut log, e, if now.spot_struggle { .SpotStruggleStart } else { .SpotStruggleEnd })
+    }
+    edge(mut log, here, before.fully_charged, now.fully_charged, .FullyCharged, .FullyChargedEnd)
+    if !before.last_spurt && now.last_spurt { push_kind(mut log, here, .LastSpurt) }
+    if !before.out_of_hp && now.out_of_hp { push_kind(mut log, here, .HpOut) }
+    for i in before.used..now.used {
+        let e = here.clone()
+        e.skill_id = .Some(r.used_skills[i].clone())
+        push_kind(mut log, e, .SkillActivated)
+    }
+    for i in before.landed..now.landed {
+        let e = here.clone()
+        e.skill_id = .Some(r.landed_debuffs[i].skill_id.clone())
+        push_kind(mut log, e, .Debuffed)
+    }
+}
+
+priv fn push_kind(mut log: EventLog, event: RaceEvent, kind: RaceEventKind) {
+    let e = event.clone()
+    e.kind = kind
+    log.events.push(move e)
+}
+
+priv fn edge(mut log: EventLog, here: RaceEvent, before: bool, now: bool, on: RaceEventKind, off: RaceEventKind) {
+    if before != now { push_kind(mut log, here, if now { on } else { off }) }
+}

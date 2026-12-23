@@ -1,0 +1,100 @@
+namespace honse
+
+// Front runners fight for the lead early on. Runaways and front runners never mix: each style starts
+// at most one struggle per race.
+
+const ENTRY_DISTANCE_GAP: f64 = 3.75
+const ENTRY_LANE_GAP_WIDTHS: f64 = 0.165
+const ENTRY_WINDOW_SECTIONS: f64 = 6.0
+const UNLOCK_DISTANCE: f64 = 150.0
+const END_SECTION: f64 = 8.0
+const EXIT_DISTANCE_GAP: f64 = 5.0
+const EXIT_LANE_GAP_WIDTHS: f64 = 0.416
+
+pub struct SpotStruggles {
+    pub unlocked: bool = false
+    pub started: Vec<Strategy> = []
+}
+
+/// Starts a struggle for each style whose leaders are bunched together.
+pub fn SpotStruggles.start(mut s: SpotStruggles, mut runners: Vec<Runner>, course_width: f64) {
+    if !s.unlocked {
+        for r in runners { if r.finished || r.position >= UNLOCK_DISTANCE { s.unlocked = true } }
+        if !s.unlocked { return }
+    }
+    for style in [Strategy.FrontRunner, Strategy.Runaway] {
+        if s.started.contains(style) { continue }
+        let group = bunched(runners, style, course_width)
+        if group.is_empty() { continue }
+        s.started.push(style)
+        for i in group {
+            let section = runners[i].section_length
+            runners[i].spot_struggle_timer.t = 0.0
+            runners[i].in_spot_struggle = true
+            runners[i].spot_struggle_start = .Some(runners[i].position)
+            // Every struggle ends at the same section, wherever it started.
+            runners[i].spot_struggle_end = (section * END_SECTION).floor()
+        }
+    }
+}
+
+/// The runners of a style within reach of its leader, or none when they do not make a group.
+priv fn bunched(runners: [Runner], style: Strategy, course_width: f64) -> Vec<u64> {
+    let members: Vec<u64> = []
+    for i in 0..runners.len() {
+        if !runners[i].finished && runners[i].spot_struggle_start.is_none() && runners[i].strategy == style { members.push(i) }
+    }
+    if members.len() < 2 { return [] }
+    let front = members[0]
+    for i in members { if runners[i].position >= runners[front].position { front = i } }
+    let window_end = (runners[front].section_length * ENTRY_WINDOW_SECTIONS).floor()
+    let in_window = false
+    let group: Vec<u64> = []
+    for i in members {
+        let behind = runners[front].position - runners[i].position
+        let lane_gap = (runners[i].current_lane - runners[front].current_lane).abs()
+        if behind >= 0.0 && behind < ENTRY_DISTANCE_GAP && lane_gap < ENTRY_LANE_GAP_WIDTHS * course_width {
+            group.push(i)
+            if runners[i].position <= window_end { in_window = true }
+        }
+    }
+    if group.len() < 2 || !in_window { [] } else { group }
+}
+
+/// Ends the struggle of every runner that has lost touch with the others in it.
+pub fn end_lost_struggles(mut runners: Vec<Runner>, course_width: f64) {
+    let exits: Vec<u64> = []
+    for i in 0..runners.len() {
+        if runners[i].in_spot_struggle && !runners[i].is_in_forced_spot_struggle && has_lost_touch(runners, i, course_width) {
+            exits.push(i)
+        }
+    }
+    for i in exits {
+        runners[i].in_spot_struggle = false
+        runners[i].spot_struggle_distance_exited = true
+        runners[i].spot_struggle_end = runners[i].position
+    }
+}
+
+priv fn has_lost_touch(runners: [Runner], at: u64, course_width: f64) -> bool {
+    if runners[at].spot_struggle_start.is_none() { return false }
+    let others: u64 = 0
+    let active: u64 = 0
+    let all_left_by_distance = true
+    let behind_all = true
+    let wide_of_all = true
+    for i in 0..runners.len() {
+        if i == at || runners[i].strategy != runners[at].strategy { continue }
+        if runners[i].spot_struggle_start.is_none() || runners[i].is_in_forced_spot_struggle { continue }
+        others += 1
+        if !runners[i].spot_struggle_distance_exited { all_left_by_distance = false }
+        if !runners[i].in_spot_struggle { continue }
+        active += 1
+        if runners[i].position - runners[at].position < EXIT_DISTANCE_GAP { behind_all = false }
+        if (runners[i].current_lane - runners[at].current_lane).abs() < EXIT_LANE_GAP_WIDTHS * course_width {
+            wide_of_all = false
+        }
+    }
+    if others == 0 { return false }
+    if active == 0 { all_left_by_distance } else { behind_all || wide_of_all }
+}

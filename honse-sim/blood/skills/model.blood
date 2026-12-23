@@ -1,0 +1,187 @@
+namespace honse
+
+/// An effect as the game data spells it, modifier in basis points.
+@derive(Copy, Eq)
+pub struct RawEffect {
+    pub modifier: f64
+    pub target: SkillTarget
+    pub effect_type: i32
+    pub value_usage: Option<i32> = .None
+    pub value_level_usage: Option<i32> = .None
+    pub pre_applied_multiplier: Option<f64> = .None
+}
+
+/// One way a skill can fire. The first whose condition the course allows is used.
+@derive(Eq)
+pub struct Alternative {
+    pub base_duration: f64
+    pub cooldown_time: Option<f64> = .None
+    pub condition: str
+    pub precondition: Option<str> = .None
+    pub effects: Vec<RawEffect>
+}
+
+@derive(Eq)
+pub struct Skill {
+    pub skill_id: str
+    pub rarity: SkillRarity
+    pub tags: Vec<i32> = []
+    /// 0 never rolls against Wit, 1 does.
+    pub activate_lot: Option<i32> = .None
+    pub level: u8 = 1
+    pub alternatives: Vec<Alternative>
+}
+
+/// The cooldown in seconds per kilometer, or `None` for a skill that fires once.
+pub fn Alternative.cooldown(a: Alternative) -> Option<f64> {
+    let .Some(time) = a.cooldown_time else { return .None }
+    if time > 0.0 { .Some(time / 10000.0) } else { .None }
+}
+
+/// A modeled effect whose strength is not settled yet.
+@derive(Copy, Eq)
+pub struct EffectSpec {
+    pub target: SkillTarget
+    pub effect_type: SkillType
+    pub base_duration: f64
+    pub modifier: f64
+    pub scaling: ValueScaling
+}
+
+/// An effect with its final strength.
+@derive(Copy, Eq)
+pub struct ResolvedEffect {
+    pub target: SkillTarget
+    pub effect_type: SkillType
+    pub base_duration: f64
+    pub modifier: f64
+}
+
+/// Why the engine leaves an effect out.
+@derive(Copy, Eq)
+pub enum Unmodeled {
+    EffectType(i32),
+    ValueUsage(i32),
+    MissingPreAppliedMultiplier(i32),
+}
+
+priv fn classify(effect: RawEffect, base_duration: f64, level: u8) -> EffectSpec fails { Unmodeled } {
+    let .Some(kind) = SkillType.from_code(effect.effect_type) else { fail Unmodeled.EffectType(effect.effect_type) }
+    let .Some(scaling) = ValueScaling.from_usage(effect.value_usage) else {
+        fail Unmodeled.ValueUsage(effect.value_usage ?? 0)
+    }
+    // Without the annotation nobody knows which tier the number already carries. Dropping the effect
+    // is a visible gap; passing it through would be a wrong number that looks right.
+    if scaling == .PreAppliedTier && effect.pre_applied_multiplier.is_none() {
+        fail Unmodeled.MissingPreAppliedMultiplier(effect.value_usage ?? 0)
+    }
+    let scale: f64 = if effect.value_level_usage == .Some(1) { level_multiplier(kind, level) } else { 1.0 }
+    EffectSpec {
+        target: effect.target
+        effect_type: kind
+        base_duration
+        modifier: effect.modifier / 10000.0 * scale
+        scaling
+    }
+}
+
+/// The effects of an alternative the engine models.
+pub fn build_effects(alt: Alternative, level: u8) -> Vec<EffectSpec> {
+    let out: Vec<EffectSpec> = []
+    for effect in alt.effects {
+        if (try classify(effect, alt.base_duration / 10000.0, level)) is .Ok(spec) { out.push(spec) }
+    }
+    out
+}
+
+/// The effects it does not model, with their positions.
+pub fn unmodeled_effects(alt: Alternative) -> Vec<(u64, Unmodeled)> {
+    let out: Vec<(u64, Unmodeled)> = []
+    for i in 0..alt.effects.len() {
+        if (try classify(alt.effects[i], alt.base_duration / 10000.0, 1)) is .Err(why) { out.push((i, why)) }
+    }
+    out
+}
+
+/// Whether an effect hurts someone else.
+pub fn is_external_debuff(kind: i32, target: SkillTarget, modifier: f64) -> bool {
+    if target == .SelfOnly || !(modifier < 0.0) { return false }
+    match SkillType.from_code(kind) ?? .Noop {
+        .Recovery => true
+        .CurrentSpeed => true
+        .CurrentSpeedWithNaturalDeceleration => true
+        .TargetSpeed => true
+        .Accel => true
+        .LaneMovementSpeed => true
+        .ChangeLane => true
+        _ => false
+    }
+}
+
+/// Whether an effect leaves the caster and lands on other runners.
+pub fn ResolvedEffect.is_emitted(e: ResolvedEffect) -> bool {
+    is_external_debuff(e.effect_type.code(), e.target, e.modifier)
+        || (e.effect_type == .RushedDuration && e.target != .SelfOnly)
+}
+
+/// Whether the skill can be injected as an opponent's debuff.
+pub fn Skill.is_injectable_debuff(s: Skill) -> bool {
+    for alt in s.alternatives {
+        for e in alt.effects {
+            if is_external_debuff(e.effect_type, e.target, e.modifier) { return true }
+        }
+    }
+    false
+}
+
+/// A skill alternative placed on a course, before a round samples where it fires.
+pub struct SkillTrigger {
+    pub skill_id: str
+    pub rarity: SkillRarity
+    pub tags: Vec<i32>
+    pub activate_lot: Option<i32>
+    pub policy: SamplePolicy
+    pub windows: Vec<Window>
+    pub effects: Vec<EffectSpec>
+    pub live: Option<Live>
+    pub target_strategy: Option<Strategy>
+    pub cooldown: Option<f64>
+}
+
+/// A skill waiting for its window this round.
+pub struct PendingSkill {
+    pub skill_id: str
+    pub rarity: SkillRarity
+    pub tags: Vec<i32>
+    pub activate_lot: Option<i32>
+    pub trigger: Window
+    pub effects: Vec<EffectSpec>
+    pub live: Option<Live>
+    pub target_strategy: Option<Strategy>
+    /// The caller pinned it: it fires with no condition and no Wit roll.
+    pub forced: bool
+    pub cooldown: Option<f64>
+}
+
+/// A debuff the caller scripted onto this runner.
+pub struct PendingDebuff {
+    pub skill_id: str
+    pub trigger: Window
+    pub effects: Vec<EffectSpec>
+}
+
+/// A debuff on its way to other runners.
+pub struct EmittedDebuff {
+    pub skill_id: str
+    pub effect: ResolvedEffect
+    pub target_strategy: Option<Strategy>
+}
+
+/// An effect that is running. The timer starts at minus its duration.
+pub struct ActiveSkill {
+    pub skill_id: str
+    pub timer: Timer
+    pub modifier: f64
+    pub target: SkillTarget
+    pub effect_type: SkillType
+}

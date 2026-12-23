@@ -1,54 +1,46 @@
 # honse-sim
 
-`honse-sim` is a Rust workspace for deterministic Uma Musume: Pretty Derby race simulation. It contains the simulation engine and its WebAssembly adapter.
+`honse-sim` is a workspace written in [Blood](https://github.com/anomalyco/blood) for deterministic Uma Musume: Pretty Derby race simulation. It contains the simulation engine and its WebAssembly adapter.
 
 ## Workspace
 
 | Package | Purpose |
 |---|---|
-| [`honse-sim`](honse-sim/) | Shared mechanics plus contested and synthetic race engines. |
-| [`honse-sim-wasm`](honse-sim-wasm/) | DTO validation and WebAssembly bindings. |
-
-The crate exposes shared mechanics at its root and through `honse_sim::primitives`. Live-field orchestration is in `honse_sim::contested`. Synthetic comparison orchestration is in `honse_sim::vacuum`.
+| [`honse-sim`](honse-sim/) | The engine: mechanics, live-field races, synthetic races and comparisons. |
+| [`honse-sim-wire`](honse-sim-wire/) | Reads and checks outside input, and writes results. |
+| [`honse-sim-wasm`](honse-sim-wasm/) | The WebAssembly module and its JavaScript loader. |
+| [`honse-sim-accuracy`](honse-sim-accuracy/) | Scores the engine against captured game races. |
+| [`honse-sim-tasks`](honse-sim-tasks/) | Repository chores: gates, npm package, releases, docs split. |
 
 ## Requirements
 
-Install the Rust toolchain from [`rust-toolchain.toml`](rust-toolchain.toml). Add the WASM target if your toolchain manager does not install it automatically.
+- Blood 0.0.19 and Clang 16 or later. Blood's installer checks the SHA-256 of what it downloads. Then add `~/.blood/bin` to `PATH`.
 
-```bash
-rustup target add wasm32-unknown-unknown
-```
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install.sh
+  sh install.sh --version 0.0.19
+  ```
 
-Install `wasm-pack` to build the npm package.
-
-```bash
-cargo install wasm-pack --version 0.15.0 --locked
-```
-
-Install the pinned release tools to calculate and apply versions locally.
-
-```bash
-cargo install git-cliff --version 2.13.1 --locked
-cargo install cargo-edit --version 0.13.11 --locked
-```
+- `wasm-ld`, to build the npm package: `brew install lld` or `apt-get install lld`.
+- Node, to check the npm package.
+- [git-cliff](https://git-cliff.org/docs/installation) 2.13.1, only to calculate a release version.
 
 ## Commands
 
 Run all commands from the repository root.
 
 ```bash
-cargo test --workspace
-cargo lint
-cargo fmt --check
-cargo qa
-cargo wasm
+blood check
+blood lint
+blood test
+blood run honse-sim-accuracy
 ```
 
 Run the local quality gates before you push a change.
 
 ```bash
-./scripts/quality-gates.sh
-./scripts/quality-gates.sh --quick
+blood run honse-sim-tasks -- gates
+blood run honse-sim-tasks -- gates --quick
 ```
 
 ## npm package
@@ -59,36 +51,36 @@ Consumers install the generated WebAssembly package from npm.
 npm install honse-sim
 ```
 
-Build the package deterministically from the shared workspace version.
+Build the package.
 
 ```bash
-./scripts/package-npm.sh
+blood run honse-sim-tasks -- package
 ```
 
-The script runs `wasm-pack`, preserves the existing `uma_sim_wasm` JavaScript and asset names, and normalizes `honse-sim-wasm/pkg/package.json`. Generated files remain ignored.
+The script compiles the engine to WebAssembly, adds the loader and types from `honse-sim-wasm/js/`, and runs one captured race through the result. Generated files stay out of Git.
 
 ## Releases
 
-All Rust and npm artifacts use the workspace version in [`Cargo.toml`](Cargo.toml). Calculate the next version from Conventional Commits and apply it to the workspace.
+Every `package.blood` and the npm package carry the same version. Calculate the next one from Conventional Commits and write it everywhere.
 
 ```bash
-./scripts/bump-version.sh
+blood run honse-sim-tasks -- bump
 ```
 
 The script uses [`cliff.toml`](cliff.toml) and commits after the latest `vX.Y.Z` tag. A `BREAKING CHANGE` footer or `!` increments the major version. A `feat` commit increments the minor version. Other included changes increment the patch version. Release commits do not increment the version. The initial version is `v0.1.1` because this repository does not have a Git release tag yet.
 
-Review the version diff. Commit it to `main`, and run the full gates. Then start the manual [`Release`](.github/workflows/release.yml) workflow. The workflow reads the version from `Cargo.toml`, validates it, and runs the gates and package dry-runs again. Choose `all` to publish crates.io before npm, or `npm-only` to skip crates.io publication. It creates an immutable version tag and a GitHub Release with generated notes. Reruns resolve the existing tag and skip registry versions that already exist.
+Review the version diff. Commit it to `main`, and run the full gates. Then start the manual [`Release`](.github/workflows/release.yml) workflow. The workflow reads the version from `honse-sim/package.blood`, validates it, and runs the gates and a package dry-run again. It creates an immutable version tag, publishes to npm with trusted publishing, and creates a GitHub Release with generated notes. Reruns resolve the existing tag and skip a version that npm already has.
 
-The first crates.io release must use the temporary `CRATES_IO_BOOTSTRAP_TOKEN` repository secret. Later crates.io releases use trusted publishing. npm releases use trusted publishing in both modes.
+Versions up to 0.13.0 were written in Rust. crates.io gets no new versions.
 
 ## Mechanics documentation
 
 - [`docs/race-mechanics/`](docs/race-mechanics/) contains the detailed mechanics model.
 - [`docs/race-mechanics/GLOBAL.md`](docs/race-mechanics/GLOBAL.md) contains formulas and known limitations.
-- [`docs/simulation/patterns.md`](docs/simulation/patterns.md) describes the two engine patterns.
+- [`docs/simulation/patterns.md`](docs/simulation/patterns.md) describes how the engine runs a race.
 
 Race mechanics are reverse-engineered and can contain errors. Update the mechanics documentation and cite the source when new evidence changes an implemented rule.
 
 ## License
 
-The Rust crate and npm package use the [GPL-3.0-only](LICENSE) license.
+The source and the npm package use the [GPL-3.0-only](LICENSE) license.

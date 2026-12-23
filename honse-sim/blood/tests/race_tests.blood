@@ -1,0 +1,161 @@
+namespace honse
+
+const MIXED_FIELD: [Strategy; 9] = [
+    .FrontRunner, .FrontRunner, .PaceChaser, .PaceChaser, .PaceChaser, .LateSurger, .LateSurger, .EndCloser, .Runaway,
+]
+
+priv fn mixed_race() -> Race { setup_of(full_course(), field_of(MIXED_FIELD)).build(.Contested) }
+
+test "everyone finishes, in the order of their times" (seed: u64) {
+    let race = mixed_race()
+    run_round(mut race, seed)
+    let order = race.finish_order()
+    assert order.len() == 9
+    for i in 1..order.len() { assert order[i].finish_time >= order[i - 1].finish_time }
+}
+
+// Reused state must not leak from one round into the next.
+test "a round depends only on its seed" {
+    let reused = mixed_race()
+    run_round(mut reused, 11)
+    run_round(mut reused, 12)
+    let fresh = mixed_race()
+    run_round(mut fresh, 12)
+    assert reused.finish_order() == fresh.finish_order()
+    run_round(mut fresh, 13)
+    assert reused.finish_order() != fresh.finish_order()
+}
+
+test "one runner's switches leave the others alone" {
+    let setup = setup_of(full_course(), field_of([.PaceChaser, .PaceChaser]))
+    setup.settings.rushed_runners = [false]
+    setup.settings.downhill_runners = [false]
+    setup.settings.conserve_power_runners = [false]
+    setup.settings.wit_checks_runners = [false]
+    let race = (move setup).build(.Contested)
+    race.prepare_round(42, 0)
+    assert !race.runners[0].rushed_enabled && race.runners[1].rushed_enabled
+    assert !race.runners[0].downhill_enabled && race.runners[1].downhill_enabled
+    assert !race.runners[0].conserve_power_enabled && race.runners[1].conserve_power_enabled
+    assert !race.runners[0].wit_checks_enabled && race.runners[1].wit_checks_enabled
+}
+
+test "gates are all different and a fixed gate is kept" (seed: u64) {
+    let runners = field_of(MIXED_FIELD)
+    runners[4].gate = .Some(0)
+    let race = setup_of(full_course(), move runners).build(.Contested)
+    race.prepare_round(seed, 0)
+    assert race.runners[4].gate == 0
+    let gates = [r.gate for r in race.runners]
+    gates.sort()
+    assert gates == [0, 1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+/// Runs one tick with a debuff the first runner just cast.
+priv fn tick_with_debuff(mut race: Race, effect: ResolvedEffect, style: Strategy) {
+    race.runners[0].emitted_debuffs.push(EmittedDebuff { skill_id: "200851", effect, target_strategy: .Some(style) })
+    race.tick(TICK_SECONDS)
+}
+
+const SLOW_DOWN: ResolvedEffect = ResolvedEffect {
+    target: .EnemyStrategy, effect_type: .CurrentSpeed, base_duration: 3.0, modifier: -0.15,
+}
+
+test "a debuff hits the style it names, but no teammate" {
+    let runners = field_of([.LateSurger, .FrontRunner, .FrontRunner, .FrontRunner, .PaceChaser])
+    runners[0].team = .Some(1)
+    runners[1].team = .Some(1)
+    runners[2].team = .Some(2)
+    let race = setup_of(plain_course(2400.0), move runners).build(.Contested)
+    race.prepare_round(7, 0)
+    tick_with_debuff(mut race, SLOW_DOWN, .FrontRunner)
+    assert [h.target for h in race.routed] == [2, 3]
+    assert race.runners[2].landed_debuffs.len() == 1
+    assert race.runners[1].landed_debuffs.is_empty()
+    assert race.runners[4].landed_debuffs.is_empty()
+    assert race.runners[0].emitted_debuffs.is_empty()
+}
+
+test "a race with a debuff skill repeats exactly" {
+    let runners = field_of([.FrontRunner, .FrontRunner, .PaceChaser, .LateSurger, .EndCloser])
+    for i in 0..runners.len() {
+        runners[i].skills = [simple_skill("200851", "running_style_count_nige_otherself>=1&phase_random==2", 21, -1500.0, .EnemyStrategy)]
+    }
+    let a = setup_of(plain_course(2400.0), runners.clone()).build(.Contested)
+    let b = setup_of(plain_course(2400.0), move runners).build(.Contested)
+    run_round(mut a, 2024)
+    run_round(mut b, 2024)
+    assert a.finish_order() == b.finish_order()
+    let landed: u64 = 0
+    for r in a.runners { landed += r.landed_debuffs.len() }
+    assert landed > 0
+}
+
+test "runners who are home keep their place" {
+    let race = setup_of(plain_course(2400.0), field_of([.PaceChaser, .PaceChaser, .PaceChaser])).build(.Contested)
+    race.prepare_round(99, 0)
+    race.runners[0].position = 1000.0
+    race.runners[1].finished = true
+    race.runners[2].finished = true
+    race.finished = [2, 1]
+    race.field.observe(mut race.runners, race.finished)
+    assert race.field.order_of(2) == .Some(1)
+    assert race.field.order_of(1) == .Some(2)
+    assert race.field.order_of(0) == .Some(3)
+}
+
+test "places are remembered only after five seconds" {
+    let race = setup_of(plain_course(2400.0), field_of([.PaceChaser, .PaceChaser, .PaceChaser])).build(.Contested)
+    race.prepare_round(99, 0)
+    while race.time < 0.5 { race.tick(TICK_SECONDS) }
+    assert race.runners[0].order_min_since_grace.is_none()
+    while race.time < 6.0 { race.tick(TICK_SECONDS) }
+    for r in race.runners { assert (r.order_min_since_grace ?? 9) <= (r.order_max_since_grace ?? 0) }
+}
+
+test "a full field struggles for the front and duels at the end" {
+    let crowd: Vec<Strategy> = [.FrontRunner for _ in 0..9]
+    let field = field_of(crowd)
+    for i in 0..field.len() { field[i].stats.stamina = 1600 }
+    let result = run_race_sim(setup_of(full_course(), move field), Sampling { nsamples: 10, master_seed: 5 }, [])?
+    let struggles: u64 = 0
+    let duels: u64 = 0
+    for log in result.event_logs {
+        for e in log {
+            if e.kind == .SpotStruggleStart { struggles += 1 }
+            if e.kind == .DuelingStart {
+                duels += 1
+                assert e.position >= 2200.0
+            }
+        }
+    }
+    assert struggles > 0
+    assert duels > 0
+}
+
+priv fn sim_fault(count: u64, nsamples: u64) -> str {
+    let styles: Vec<Strategy> = [.PaceChaser for _ in 0..count]
+    let field = field_of(styles)
+    let result = try run_race_sim(setup_of(plain_course(2000.0), move field), Sampling { nsamples, master_seed: 1 }, [])
+    if result is .Err(e) { e.message() } else { "" }
+}
+
+test "a race refuses a field it cannot hold" {
+    assert sim_fault(1, 1) == "run_race_sim expects 2..=12 runners, got 1"
+    assert sim_fault(13, 1) == "run_race_sim expects 2..=12 runners, got 13"
+    assert sim_fault(2, 0) == "nsamples must be a positive integer"
+    assert sim_fault(12, 1) == ""
+}
+
+test "a replay is the batch's own round" {
+    let setup = setup_of(full_course(), field_of(MIXED_FIELD))
+    let batch = run_race_sim(setup.clone(), Sampling { nsamples: 3, master_seed: 40 }, [])?
+    let replay = run_race_replay(setup.clone(), 42, 2)?
+    for i in 0..batch.finish_orders[2].len() {
+        let e = batch.finish_orders[2][i].clone()
+        let r = replay.results[e.runner_id.to_u64()]
+        assert r.finish_order == i.to_i32()
+        assert r.finish_time_raw == e.finish_time.to_f32()
+    }
+    for f in replay.frames { assert f.horses.len() == 9 }
+}

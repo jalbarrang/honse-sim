@@ -1,0 +1,6 @@
+Package {
+    name: "honse_tasks"
+    version: "0.30.0"
+    src: "blood"
+    entry: "honse_tasks.main"
+}

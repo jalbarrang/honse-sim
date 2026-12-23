@@ -1,0 +1,100 @@
+namespace honse
+
+// Duels between real neighbours on the final straight. Two runners must stay close for two seconds.
+// Speed, HP and place only matter on the tick the duel starts.
+
+const MAX_DISTANCE_GAP: f64 = 3.0
+const MAX_SPEED_GAP: f64 = 0.6
+const MAX_LANE_GAP_WIDTHS: f64 = 0.25
+const DUEL_EXIT_DISTANCE_GAP: f64 = 5.0
+const DUEL_WINDOW_SECONDS: f64 = 2.0
+const MIN_HP_RATIO: f64 = 0.15
+
+@derive(Copy)
+priv struct Duelist {
+    id: u32
+    in_top_half: bool
+    position: f64
+    lane: f64
+    speed: f64
+    hp_ratio: f64
+    on_final_straight: bool
+    is_dueling: bool
+    forced: bool
+    has_dueled: bool
+    eligible: bool
+}
+
+/// Whether `other` keeps this runner's window open. One that already left a duel cannot, one still
+/// dueling can.
+priv fn is_partner(me: Duelist, other: Duelist, max_lane_gap: f64) -> bool {
+    other.id != me.id
+        && !other.has_dueled
+        && other.on_final_straight
+        && (other.position - me.position).abs() <= MAX_DISTANCE_GAP
+        && (other.lane - me.lane).abs() <= max_lane_gap
+}
+
+pub fn run_duels(mut runners: Vec<Runner>, field: Field, course: CourseData) {
+    let placed: u64 = 0
+    for p in field.places { if p != 0 { placed += 1 } }
+    if placed == 0 { return }
+    let cutoff = (placed.to_f64() / 2.0).ceil().to_i64()
+    let max_lane_gap = MAX_LANE_GAP_WIDTHS * course.course_width
+    let rows: Vec<Duelist> = []
+    for r in runners {
+        if r.finished { continue }
+        rows.push(Duelist {
+            id: r.id
+            in_top_half: if field.order_of(r.id) is .Some(place) { place <= cutoff } else { false }
+            position: r.position
+            lane: r.current_lane
+            speed: r.current_speed
+            hp_ratio: r.stamina.ratio()
+            on_final_straight: r.is_on_final_straight(course)
+            is_dueling: r.is_dueling
+            forced: r.is_in_forced_dueling
+            has_dueled: r.has_dueled
+            eligible: r.dueling_enabled && !r.is_dueling && !r.is_in_forced_dueling && !r.has_dueled
+        })
+    }
+    for me in rows {
+        let slot = me.id.to_u64()
+        if me.eligible {
+            let close = false
+            let ready = false
+            for other in rows {
+                if !is_partner(me, other, max_lane_gap) { continue }
+                close = true
+                if other.hp_ratio >= MIN_HP_RATIO
+                    && (other.speed - me.speed).abs() < MAX_SPEED_GAP
+                    && (me.in_top_half || other.in_top_half) { ready = true }
+            }
+            if !close {
+                runners[slot].can_duel = .None
+            } else if runners[slot].can_duel != .Some(true) {
+                runners[slot].can_duel = .Some(true)
+                runners[slot].dueling_timer.t = 0.0
+            } else if runners[slot].dueling_timer.t >= DUEL_WINDOW_SECONDS
+                && ready && me.on_final_straight && me.hp_ratio >= MIN_HP_RATIO {
+                runners[slot].is_dueling = true
+                runners[slot].dueling_start = runners[slot].position
+            }
+        }
+        // A runner leaves once it is far from everyone who is or was in a duel.
+        if me.is_dueling && !me.forced {
+            let has_other = false
+            let all_far = true
+            for other in rows {
+                if other.id == me.id || !(other.is_dueling || other.has_dueled) { continue }
+                has_other = true
+                if (other.position - me.position).abs() < DUEL_EXIT_DISTANCE_GAP { all_far = false }
+            }
+            if has_other && all_far {
+                runners[slot].is_dueling = false
+                runners[slot].has_dueled = true
+                runners[slot].dueling_end = runners[slot].position
+            }
+        }
+    }
+}

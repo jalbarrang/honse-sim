@@ -1,0 +1,259 @@
+namespace honse
+
+/// Something a condition can measure while the race runs. Every metric is a number so one
+/// comparison covers them all; a yes-or-no metric is 1 or 0.
+@derive(Copy, Eq)
+pub enum Metric {
+    Time, SkillsUsed, SkillsUsedInPhase(u64), SkillsUsedInHalf(u64), HealsUsed,
+    HpRatio, HasHp, StartDelay, RandomLot, GateBlock, Lane, MovingLane,
+    LastSpurt, DelayedSpurt, FullSpurt,
+    Order, OrderRate, InTop(f64), OutOfTop(f64), OrderGained, OrderDelta,
+    GapToLeader, GapToLeaderDecimeters, GapRate,
+    NearCount, NearAheadCount, Surrounded, VisibleCount,
+    LengthsBehind, LengthsAhead, NearBehindTime, NearAheadTime,
+    BlockedFront, BlockedFrontTime, BlockedSideTime, BlockedAllTime, Overtaking, OvertakingTime,
+    Rushed, RushedCount, RushedBehind, RushedAhead, RushedOfStyle { style: Strategy, with_self: bool },
+    DuelingCount, SameStyleAsFavourite, OpponentUsedEffect,
+}
+
+/// The part of a condition only the running race can answer.
+@derive(Eq)
+pub enum Live {
+    Never,
+    Check { metric: Metric, cmp: Cmp, arg: f64 },
+    UsedSkill { id: str },
+    Both { left: Live, right: Live },
+    Either { left: Live, right: Live },
+}
+
+/// Order-band conditions start counting this long after the gate opens.
+pub const CONTINUE_GRACE_PERIOD_SECONDS: f64 = 5.0
+
+const NEAR_METERS: f64 = 3.0
+const LENGTH_METERS: f64 = 2.5
+const FRONT_BLOCK_METERS: f64 = 5.0
+const SIDE_BLOCK_METERS: f64 = 3.0
+const OVERTAKE_METERS: f64 = 5.0
+const VISIBLE_METERS: f64 = 20.0
+const VISIBLE_LANES: f64 = 11.5
+const MOVING_LANE_EPSILON: f64 = 0.00001
+/// The favourite starts from this gate.
+const FAVOURITE_GATE: i64 = 0
+
+pub fn Live.holds(live: Live, r: Runner, field: Field) -> bool {
+    match live {
+        .Never => false
+        .Check { metric, cmp, arg } => check_metric(metric, cmp, arg, r, field)
+        .UsedSkill { id } => r.used_skills.contains(id)
+        .Both { left, right } => left.holds(r, field) && right.holds(r, field)
+        .Either { left, right } => left.holds(r, field) || right.holds(r, field)
+    }
+}
+
+priv fn check_metric(metric: Metric, cmp: Cmp, arg: f64, r: Runner, field: Field) -> bool {
+    match metric {
+        .OrderRate => {
+            let .Some(order) = field.order_of(r.id) else { return false }
+            cmp.holds(order.to_f64(), (field.num_total.to_f64() * (arg / 100.0)).round())
+        }
+        // The argument names an effect type, so the comparison itself is not used.
+        .OpponentUsedEffect => {
+            if arg < 0.0 || arg >= 64.0 { return false }
+            let bit = 1u64 << arg.to_u64()
+            for o in field.runners {
+                if o.id != r.id && (o.activated_advantage_effect_types & bit) != 0 { return true }
+            }
+            false
+        }
+        _ => {
+            let .Some(value) = measure(metric, r, field) else { return false }
+            cmp.holds(value, arg)
+        }
+    }
+}
+
+priv fn flag(on: bool) -> f64 { if on { 1.0 } else { 0.0 } }
+
+/// Reads one metric, or `None` when the field cannot answer it.
+priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
+    let now = r.accumulate_time.t
+    match metric {
+        .Time => .Some(now)
+        .SkillsUsed => .Some(r.skills_activated_count.to_f64())
+        .SkillsUsedInPhase(phase) => .Some(r.skills_activated_phase_map[phase].to_f64())
+        .SkillsUsedInHalf(half) => .Some(r.skills_activated_half_race_map[half].to_f64())
+        .HealsUsed => .Some(r.heals_activated_count.to_f64())
+        .HpRatio => .Some(r.stamina.ratio())
+        .HasHp => .Some(flag(r.stamina.has_hp()))
+        .StartDelay => .Some(r.start_delay)
+        .RandomLot => .Some(r.random_lot.to_f64())
+        .GateBlock => .Some(gate_block(r.gate).to_f64())
+        .Lane => .Some(r.current_lane)
+        .MovingLane => .Some(flag(r.lane_change_speed.abs() > MOVING_LANE_EPSILON))
+        .LastSpurt => .Some(flag(r.is_last_spurt))
+        .DelayedSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition != -1.0))
+        .FullSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition == -1.0))
+        .Order => {
+            let .Some(order) = field.order_of(r.id) else { return .None }
+            .Some(order.to_f64())
+        }
+        .InTop(rate) => {
+            let limit = (field.num_total.to_f64() * rate).round().to_i64()
+            let held = if r.order_max_since_grace is .Some(worst) { worst <= limit } else { false }
+            .Some(flag(now > CONTINUE_GRACE_PERIOD_SECONDS && held))
+        }
+        .OutOfTop(rate) => {
+            let limit = (field.num_total.to_f64() * rate).round().to_i64()
+            let held = if r.order_min_since_grace is .Some(best) { best > limit } else { false }
+            .Some(flag(now > CONTINUE_GRACE_PERIOD_SECONDS && held))
+        }
+        .OrderGained => {
+            let .Some(delta) = order_delta(r, field) else { return .None }
+            .Some(flag(delta < 0.0))
+        }
+        .OrderDelta => order_delta(r, field)
+        .GapToLeader => {
+            let .Some(leader) = field.leader_position else { return .None }
+            .Some(std.f64.max(leader - r.position, 0.0).floor())
+        }
+        .GapToLeaderDecimeters => {
+            let .Some(leader) = field.leader_position else { return .None }
+            .Some(std.f64.max((leader - r.position) * 10.0, 0.0))
+        }
+        // The place inside the field's own spread: 0 at the leader, 100 at the last runner.
+        .GapRate => {
+            let .Some(leader) = field.leader_position else { return .None }
+            let .Some(last) = field.last_position else { return .None }
+            let spread = leader - last
+            if spread <= 0.0 { return .None }
+            .Some((leader - r.position) / spread * 100.0)
+        }
+        .NearCount => {
+            let count: f64 = 0.0
+            for o in field.runners { if o.id != r.id && is_near(r, o, 3.0) { count += 1.0 } }
+            .Some(count)
+        }
+        .NearAheadCount => {
+            let count: f64 = 0.0
+            for o in field.runners { if o.id != r.id && o.position > r.position && is_near(r, o, 3.0) { count += 1.0 } }
+            .Some(count)
+        }
+        .Surrounded => .Some(flag(has_near(r, field, true) && has_near(r, field, false)))
+        .VisibleCount => {
+            let count: f64 = 0.0
+            for o in field.runners {
+                if o.id == r.id { continue }
+                let ahead = o.position - r.position
+                if ahead >= 0.0 && ahead <= VISIBLE_METERS && lane_gap(r, o) <= r.horse_lane * VISIBLE_LANES { count += 1.0 }
+            }
+            .Some(count)
+        }
+        .LengthsBehind => nearest_lengths(r, field, false)
+        .LengthsAhead => nearest_lengths(r, field, true)
+        .NearBehindTime => .Some(if has_near(r, field, false) { now } else { 0.0 })
+        .NearAheadTime => .Some(if has_near(r, field, true) { now } else { 0.0 })
+        .BlockedFront => .Some(flag(front_blocked(r, field)))
+        .BlockedFrontTime => .Some(if front_blocked(r, field) { now } else { 0.0 })
+        .BlockedSideTime => {
+            let sides = blocked_sides(r, field)
+            .Some(if sides.0 || sides.1 { now } else { 0.0 })
+        }
+        .BlockedAllTime => {
+            let sides = blocked_sides(r, field)
+            .Some(if front_blocked(r, field) && sides.0 && sides.1 { now } else { 0.0 })
+        }
+        .Overtaking => .Some(flag(overtaking(r, field)))
+        .OvertakingTime => .Some(if overtaking(r, field) { now } else { 0.0 })
+        .Rushed => .Some(flag(r.is_rushed))
+        .RushedCount => .Some(count_active(field) { o => o.is_rushed })
+        .RushedBehind => .Some(count_active(field) { o => o.id != r.id && o.is_rushed && o.position < r.position })
+        .RushedAhead => .Some(count_active(field) { o => o.id != r.id && o.is_rushed && o.position > r.position })
+        .RushedOfStyle { style, with_self } => .Some(count_active(field) { o =>
+            (with_self || o.id != r.id) && o.is_rushed && strategy_matches(o.strategy, style)
+        })
+        .DuelingCount => .Some(count_active(field) { o => o.is_dueling })
+        .SameStyleAsFavourite => {
+            for o in field.runners {
+                if o.gate == FAVOURITE_GATE { return .Some(flag(strategy_matches(r.strategy, o.strategy))) }
+            }
+            .Some(0.0)
+        }
+        .OrderRate => .None
+        .OpponentUsedEffect => .None
+    }
+}
+
+priv fn count_active(field: Field, keep: Rival -> bool) -> f64 {
+    let count: f64 = 0.0
+    for o in field.runners { if keep(o) { count += 1.0 } }
+    count
+}
+
+priv fn order_delta(r: Runner, field: Field) -> Option<f64> {
+    let .Some(previous) = field.previous_order_of(r.id) else { return .None }
+    let .Some(current) = field.order_of(r.id) else { return .None }
+    .Some((current - previous).to_f64())
+}
+
+/// Gates past the eighth wrap back around, as the race's bracket numbers do.
+priv fn gate_block(gate: i64) -> i64 { if gate < 9 { gate } else { 1 + (24 - gate) % 8 } }
+
+priv fn lane_gap(r: Runner, o: Rival) -> f64 { (o.current_lane - r.current_lane).abs() }
+
+priv fn is_near(r: Runner, o: Rival, lanes: f64) -> bool {
+    (o.position - r.position).abs() <= NEAR_METERS && lane_gap(r, o) <= r.horse_lane * lanes
+}
+
+/// Whether someone runs within one lane and 3 m, ahead or behind.
+priv fn has_near(r: Runner, field: Field, ahead: bool) -> bool {
+    for o in field.runners {
+        if o.id == r.id { continue }
+        let on_side = if ahead { o.position > r.position } else { o.position < r.position }
+        if on_side && is_near(r, o, 1.0) { return true }
+    }
+    false
+}
+
+/// Horse lengths to the closest runner ahead or behind.
+priv fn nearest_lengths(r: Runner, field: Field, ahead: bool) -> Option<f64> {
+    let nearest = std.f64.INFINITY
+    for o in field.runners {
+        if o.id == r.id { continue }
+        let gap = if ahead { o.position - r.position } else { r.position - o.position }
+        if gap > 0.0 && gap < nearest { nearest = gap }
+    }
+    if nearest == std.f64.INFINITY { .None } else { .Some(nearest / LENGTH_METERS) }
+}
+
+priv fn front_blocked(r: Runner, field: Field) -> bool {
+    for o in field.runners {
+        if o.id == r.id { continue }
+        let ahead = o.position - r.position
+        if ahead > 0.0 && ahead <= FRONT_BLOCK_METERS && lane_gap(r, o) <= r.horse_lane { return true }
+    }
+    false
+}
+
+/// Whether the inner and the outer side are taken.
+priv fn blocked_sides(r: Runner, field: Field) -> (bool, bool) {
+    let inner = false
+    let outer = false
+    for o in field.runners {
+        if o.id == r.id { continue }
+        let lane = o.current_lane - r.current_lane
+        if lane.abs() > r.horse_lane || lane.abs() < MOVING_LANE_EPSILON { continue }
+        if (o.position - r.position).abs() > SIDE_BLOCK_METERS { continue }
+        if lane < 0.0 { inner = true } else { outer = true }
+    }
+    (inner, outer)
+}
+
+priv fn overtaking(r: Runner, field: Field) -> bool {
+    for o in field.runners {
+        if o.id == r.id { continue }
+        if r.current_speed > o.current_speed
+            && (o.position - r.position).abs() <= OVERTAKE_METERS
+            && lane_gap(r, o) <= r.horse_lane * 2.0 { return true }
+    }
+    false
+}

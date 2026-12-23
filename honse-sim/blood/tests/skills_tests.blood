@@ -1,0 +1,123 @@
+namespace honse
+
+test "a level raises only the effects that say so" {
+    let alt = Alternative {
+        base_duration: 30000.0
+        condition: ""
+        effects: [
+            RawEffect { modifier: 3500.0, target: .SelfOnly, effect_type: 27 },
+            RawEffect { modifier: 3500.0, target: .SelfOnly, effect_type: 27, value_level_usage: .Some(1) },
+        ]
+    }
+    let first = build_effects(alt, 1)
+    assert near(first[0].modifier, 0.35, 1e-12) && first[0].modifier == first[1].modifier
+    let raised = build_effects(alt, 5)
+    assert raised[0].modifier == first[0].modifier
+    assert raised[1].modifier > first[1].modifier
+}
+
+test "an effect nobody modeled is dropped and named" {
+    let alt = Alternative {
+        base_duration: 0.0
+        condition: ""
+        effects: [
+            RawEffect { modifier: 1.0, target: .SelfOnly, effect_type: 999 },
+            RawEffect { modifier: 1.0, target: .SelfOnly, effect_type: 27 },
+            RawEffect { modifier: 1.0, target: .SelfOnly, effect_type: 27, value_usage: .Some(77) },
+            RawEffect { modifier: 1.0, target: .SelfOnly, effect_type: 27, value_usage: .Some(4) },
+            RawEffect { modifier: 1.0, target: .SelfOnly, effect_type: 27, value_usage: .Some(4), pre_applied_multiplier: .Some(1.2) },
+        ]
+    }
+    assert build_effects(alt, 1).len() == 2
+    let lost = unmodeled_effects(alt)
+    assert lost.len() == 3
+    assert lost[0] == (0, Unmodeled.EffectType(999))
+    assert lost[1] == (2, Unmodeled.ValueUsage(77))
+    assert lost[2] == (3, Unmodeled.MissingPreAppliedMultiplier(4))
+}
+
+const MEASURED: str = "201601"
+const ADDED: str = "200331"
+
+/// Records one runner alone with these skills, over several rounds.
+priv fn solo_rounds(skills: [Skill], isolated: bool) -> Vec<Round> fails { SimError } {
+    let me = plain_runner("Subject", .FrontRunner)
+    me.skills = skills.to_vec()
+    let setup = setup_of(full_course(), [me])
+    setup.settings.isolate_skill_rng = isolated
+    setup.settings.wit_checks = false
+    let rates = DuelingRates { runaway: 10.0, front_runner: 10.0, pace_chaser: 10.0, late_surger: 10.0, end_closer: 10.0 }
+    run_compare(move setup, Sampling { nsamples: 12, master_seed: 91337 }, rates, 1, .Skills)?
+}
+
+priv fn random_speed_skill(id: str) -> Skill { simple_skill(id, "phase_random==1", 27, 3500.0, .SelfOnly) }
+
+priv fn first_start(round: Round, id: str) -> f64 {
+    let .Some(entries) = round.runners[0].skill_activations.lookup(id) else { return -1.0 }
+    entries[0].start
+}
+
+test "skills run in the order of their numbers, not as sent" {
+    let me = plain_runner("Subject", .FrontRunner)
+    me.skills = [random_speed_skill(id) for id in ["201601", "920671", "200331-2", "100602211", "200331"]]
+    let race = setup_of(full_course(), [me]).build(.Contested)
+    assert [s.skill_id.clone() for s in race.runners[0].skills] == ["200331", "200331-2", "201601", "920671", "100602211"]
+}
+
+test "the order skills are sent in never changes a race" {
+    let skills = [random_speed_skill(id) for id in ["201601", "920671", "200331", "100602211"]]
+    let a = solo_rounds(skills, false)?
+    skills.reverse()
+    let b = solo_rounds(skills, false)?
+    let bare = solo_rounds([], false)?
+    for i in 0..a.len() {
+        assert a[i].runners[0].position == b[i].runners[0].position
+        assert a[i].runners[0].position != bare[i].runners[0].position
+    }
+}
+
+test "an extra skill moves another one's window unless streams are isolated" {
+    for isolated in [false, true] {
+        let alone = solo_rounds([random_speed_skill(MEASURED)], isolated)?
+        let both = solo_rounds([random_speed_skill(ADDED), random_speed_skill(MEASURED)], isolated)?
+        let moved: u64 = 0
+        for i in 0..alone.len() {
+            assert first_start(alone[i], MEASURED) >= 0.0
+            // The window is the same draw, but the frame that reaches it can shift by one.
+            if (first_start(alone[i], MEASURED) - first_start(both[i], MEASURED)).abs() > 3.0 { moved += 1 }
+        }
+        assert if isolated { moved == 0 } else { moved > 0 }
+    }
+}
+
+test "a forced position ignores the condition" {
+    let me = plain_runner("Subject", .FrontRunner)
+    me.skills = [simple_skill(MEASURED, "running_style==4", 27, 3500.0, .SelfOnly)]
+    me.forced_positions.insert(MEASURED.clone(), 700.0)
+    let setup = setup_of(full_course(), [me, plain_runner("Other", .LateSurger)])
+    let result = run_race_sim(move setup, Sampling { nsamples: 1, master_seed: 3 }, [0])?
+    let entries = result.collected[0].focus[0].skill_activations.lookup(MEASURED) ?? []
+    assert entries.len() == 1
+    assert near(entries[0].start, 700.0, 3.0)
+}
+
+test "a skill with a cooldown is written down every time it fires" {
+    let me = plain_runner("Subject", .FrontRunner)
+    let skill = simple_skill(MEASURED, "all_corner_random==1", 27, 1500.0, .SelfOnly)
+    skill.alternatives[0].base_duration = 10000.0
+    skill.alternatives[0].cooldown_time = .Some(50000.0)
+    me.skills = [skill]
+    let setup = setup_of(full_course(), [me, plain_runner("Other", .LateSurger)])
+    setup.settings.wit_checks = false
+    let repeats: u64 = 0
+    for seed in 0..12u64 {
+        let replay = run_race_replay(setup.clone(), seed, 0)?
+        let result = run_race_sim(setup.clone(), Sampling { nsamples: 1, master_seed: seed }, [])?
+        let fired: u64 = 0
+        for e in result.event_logs[0] { if e.kind == .SkillActivated { fired += 1 } }
+        // The Rust recorder wrote some of these twice.
+        assert replay.events.len() == fired
+        if fired > 1 { repeats += 1 }
+    }
+    assert repeats > 0
+}

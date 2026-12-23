@@ -1,0 +1,181 @@
+namespace honse
+
+// A round in the shape of the game's own replay file.
+
+/// The game shows times 18% longer than its simulation runs.
+const DISPLAY_TIME_SCALE: f64 = 1.18
+const LANE_UNITS_PER_COURSE_WIDTH: f64 = 10000.0
+const MAX_U16: f64 = 65535.0
+const EVENT_SKILL: i8 = 3
+const NO_BLOCKER: i8 = -1
+
+@derive(Copy, Eq)
+pub struct ReplayHorseFrame {
+    pub distance: f32 = 0.0
+    pub lane_position: u16 = 0
+    pub speed: u16 = 0
+    pub hp: u16 = 0
+    pub temptation_mode: i8 = 0
+    pub block_front_horse_index: i8 = 0
+}
+
+pub struct ReplayFrame { pub time: f32, pub horses: Vec<ReplayHorseFrame> }
+
+@derive(Copy, Eq)
+pub struct ReplayHorseResult {
+    pub finish_order: i32
+    pub finish_time: f32
+    pub finish_diff_time: f32
+    pub start_delay_time: f32
+    pub guts_order: u8
+    pub wiz_order: u8
+    pub last_spurt_start_distance: f32
+    pub running_style: u8
+    pub defeat: i32
+    pub finish_time_raw: f32
+}
+
+pub struct ReplayEvent { pub frame_time: f32, pub kind: i8, pub params: Vec<i32> }
+
+pub struct RaceReplay {
+    pub distance_diff_max: f32 = 0.0
+    pub frames: Vec<ReplayFrame> = []
+    pub results: Vec<ReplayHorseResult> = []
+    pub events: Vec<ReplayEvent> = []
+}
+
+/// Builds a replay while a round runs. Call `follow` once before the first tick and after each one.
+pub struct ReplayRecorder {
+    pub replay: RaceReplay = RaceReplay {}
+    priv used: Vec<u64> = []
+    priv spurt_start: Vec<Option<f64>> = []
+    /// Who each cast skill has hit, as (source, skill, one bit per target).
+    priv hits: Vec<(u32, str, i32)> = []
+}
+
+priv fn units(value: f64) -> u16 { std.f64.clamp(value.round(), 0.0, MAX_U16).to_u16() }
+
+/// How far back the game thinks a rushed runner's style is.
+priv fn temptation_mode(r: Runner) -> i8 {
+    if !r.is_rushed { return 0 }
+    match r.strategy.base() {
+        .FrontRunner => 3
+        .PaceChaser => 2
+        _ => 1
+    }
+}
+
+pub fn ReplayRecorder.follow(mut rec: ReplayRecorder, race: Race) {
+    let horses = if rec.replay.frames.is_empty() {
+        [ReplayHorseFrame {} for _ in 0..race.runners.len()]
+    } else {
+        // Runners already home keep their last frame.
+        rec.replay.frames[rec.replay.frames.len() - 1].horses.clone()
+    }
+    let width = race.course.course_width
+    for r in race.runners {
+        let gate = r.id.to_u64()
+        if rec.used.len() <= gate {
+            rec.used.push(0)
+            rec.spurt_start.push(.None)
+        } else if !race.ticked.contains(r.id) {
+            continue
+        }
+        let at = std.f64.min(r.position, race.course.distance)
+        if rec.spurt_start[gate].is_none() && r.is_last_spurt { rec.spurt_start[gate] = .Some(at) }
+        horses[gate] = ReplayHorseFrame {
+            distance: at.to_f32()
+            lane_position: if width > 0.0 { units(r.current_lane / width * LANE_UNITS_PER_COURSE_WIDTH) } else { 0 }
+            speed: units(r.current_speed * 100.0)
+            hp: units(r.stamina.current())
+            temptation_mode: temptation_mode(r)
+            block_front_horse_index: if r.front_blocker is .Some(id) { id.to_i8() } else { NO_BLOCKER }
+        }
+    }
+    rec.replay.frames.push(ReplayFrame { time: race.time.to_f32(), horses: move horses })
+    for hit in race.routed { note_hit(mut rec.hits, hit) }
+    for id in race.ticked { note_skills(mut rec, race.runners[id.to_u64()], race.time.to_f32()) }
+}
+
+priv fn note_hit(mut hits: Vec<(u32, str, i32)>, hit: RoutedDebuff) {
+    let bit = 1i32 << hit.target.to_i32()
+    for i in 0..hits.len() {
+        if hits[i].0 == hit.source && hits[i].1 == hit.skill_id {
+            hits[i] = (hit.source, hit.skill_id.clone(), hits[i].2 | bit)
+            return
+        }
+    }
+    hits.push((hit.source, hit.skill_id.clone(), bit))
+}
+
+priv fn note_skills(mut rec: ReplayRecorder, r: Runner, time: f32) {
+    let gate = r.id.to_u64()
+    let spent: Vec<u64> = []
+    for i in rec.used[gate]..r.used_skills.len() {
+        let mask: i32 = 0
+        for h in 0..rec.hits.len() {
+            if rec.hits[h].0 == r.id && rec.hits[h].1 == r.used_skills[i] {
+                mask = rec.hits[h].2
+                if !spent.contains(h) { spent.push(h) }
+            }
+        }
+        // A skill id outside the game's numbers has nothing a viewer could look up.
+        let id = std.num.parse_i64(r.used_skills[i]) ?? continue
+        if id > std.i32.MAX.to_i64() || id < std.i32.MIN.to_i64() { continue }
+        rec.replay.events.push(ReplayEvent {
+            frame_time: time, kind: EVENT_SKILL, params: [r.id.to_i32(), id.to_i32(), -1, 0, mask, 0],
+        })
+    }
+    // A mask belongs to one tick's casts.
+    for h in spent { rec.hits[h] = (std.u32.MAX, "", 0) }
+    rec.used[gate] = r.used_skills.len()
+}
+
+/// The rank of a value, highest first. Equal values rank by position.
+priv fn rank_desc(values: [i32], at: u64) -> u8 {
+    let rank: u8 = 0
+    for i in 0..values.len() {
+        if values[i] > values[at] || (values[i] == values[at] && i < at) { rank += 1 }
+    }
+    rank
+}
+
+/// Adds the results once the round is over.
+pub fn ReplayRecorder.finish(mut rec: ReplayRecorder, race: Race) {
+    let widest: f32 = 0.0
+    for frame in rec.replay.frames {
+        if frame.horses.is_empty() { continue }
+        let low = frame.horses[0].distance
+        let high = low
+        for h in frame.horses {
+            if h.distance < low { low = h.distance }
+            if h.distance > high { high = h.distance }
+        }
+        if high - low > widest { widest = high - low }
+    }
+    rec.replay.distance_diff_max = widest
+    let guts = [r.stats.guts for r in race.runners]
+    let wit = [r.stats.wit for r in race.runners]
+    for r in race.runners {
+        let gate = r.id.to_u64()
+        let place: u64 = 0
+        for i in 0..race.finished.len() { if race.finished[i] == r.id { place = i } }
+        let behind: f64 = if place == 0 {
+            0.0
+        } else {
+            (r.finish_time - race.runners[race.finished[place - 1].to_u64()].finish_time) * DISPLAY_TIME_SCALE
+        }
+        rec.replay.results.push(ReplayHorseResult {
+            finish_order: place.to_i32()
+            finish_time: (r.finish_time * DISPLAY_TIME_SCALE).to_f32()
+            finish_diff_time: behind.to_f32()
+            start_delay_time: r.start_delay.to_f32()
+            guts_order: rank_desc(guts, gate)
+            wiz_order: rank_desc(wit, gate)
+            last_spurt_start_distance: (rec.spurt_start[gate] ?? 0.0).to_f32()
+            running_style: r.strategy.base().code().to_u8()
+            defeat: 0
+            finish_time_raw: r.finish_time.to_f32()
+        })
+    }
+}

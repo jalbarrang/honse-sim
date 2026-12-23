@@ -2,19 +2,13 @@ name: Release
 
 on:
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Registry publication target
-        required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - npm-only
 
 concurrency:
   group: release
   cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.19"
 
 jobs:
   resolve:
@@ -32,14 +26,7 @@ jobs:
       - name: Resolve version, tag, and commit
         id: release
         run: |
-          version=$(python3 - <<'PY'
-          import pathlib
-          import tomllib
-
-          with pathlib.Path("Cargo.toml").open("rb") as source:
-              print(tomllib.load(source)["workspace"]["package"]["version"])
-          PY
-          )
+          version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' honse-sim/package.blood)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           tag="v$version"
           if git rev-parse --verify "refs/tags/$tag" >/dev/null 2>&1; then
@@ -65,32 +52,26 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.resolve.outputs.release_sha }}
-      - uses: dtolnay/rust-toolchain@1.97.0
-        with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+      - name: Install Blood and the WebAssembly linker
+        run: |
+          sudo apt-get update && sudo apt-get install --yes lld
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v6.5.0
         with:
           node-version: "24.11.0"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
-      - uses: swatinem/rust-cache@v2.9.2
       - name: Validate release version
-        run: ./scripts/validate-release-version.sh "$VERSION"
+        run: blood run honse-sim-tasks -- validate "$VERSION"
       - name: Install pinned release tools
         run: |
           npm install --global npm@11.17.0
-          cargo install cargo-deny --version 0.20.2 --locked
-          cargo install cargo-machete --version 0.9.2 --locked
-          cargo install wasm-pack --version 0.15.0 --locked
       - name: Run full quality gates
-        run: ./scripts/quality-gates.sh
+        run: blood run honse-sim-tasks -- gates
       - name: Build deterministic npm package
-        run: ./scripts/package-npm.sh
-      - name: Dry-run crates.io package
-        run: cargo package --locked -p honse-sim
-      - name: Dry-run crates.io publish
-        run: cargo publish --locked -p honse-sim --dry-run
+        run: blood run honse-sim-tasks -- package
       - name: Dry-run npm package
         working-directory: honse-sim-wasm/pkg
         run: npm pack --dry-run --json
@@ -121,8 +102,8 @@ jobs:
             git push origin "refs/tags/$tag"
           fi
 
-  publish_registries:
-    name: Publish registries v${{ needs.resolve.outputs.version }}
+  publish_npm:
+    name: Publish npm v${{ needs.resolve.outputs.version }}
     needs: [resolve, create_tag]
     runs-on: ubuntu-latest
     environment: release
@@ -136,56 +117,32 @@ jobs:
         with:
           fetch-depth: 0
           ref: v${{ needs.resolve.outputs.version }}
-      - uses: dtolnay/rust-toolchain@1.97.0
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Install Blood and the WebAssembly linker
+        run: |
+          sudo apt-get update && sudo apt-get install --yes lld
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v6.5.0
         with:
           node-version: "24.11.0"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
-      - uses: swatinem/rust-cache@v2.9.2
       - name: Install pinned packaging tools
         run: |
           npm install --global npm@11.17.0
-          cargo install wasm-pack --version 0.15.0 --locked
-      - name: Rebuild release archives
+      - name: Rebuild the npm archive
         id: archives
         run: |
           test "$(git rev-parse HEAD)" = "${{ needs.resolve.outputs.release_sha }}"
-          ./scripts/validate-release-version.sh "$VERSION"
-          cargo package --locked -p honse-sim
-          ./scripts/package-npm.sh
+          blood run honse-sim-tasks -- validate "$VERSION"
+          blood run honse-sim-tasks -- package
           npm_json=$(cd honse-sim-wasm/pkg && npm pack --json)
           npm_filename=$(python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["filename"])' <<<"$npm_json")
-          echo "crate_archive=target/package/honse-sim-$VERSION.crate" >> "$GITHUB_OUTPUT"
           echo "npm_archive=honse-sim-wasm/pkg/$npm_filename" >> "$GITHUB_OUTPUT"
-      - name: Verify registry state
+      - name: Check npm
         id: registry
-        run: ./scripts/check-release-state.sh "$VERSION" "${{ steps.archives.outputs.crate_archive }}" "${{ steps.archives.outputs.npm_archive }}"
-      - name: Require bootstrap token for the first crates.io release
-        if: inputs.publish == 'all' && steps.registry.outputs.crate_exists_exact != 'true' && steps.registry.outputs.crate_exists_any != 'true'
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
-        run: |
-          test -n "$CARGO_REGISTRY_TOKEN" || {
-            echo "CRATES_IO_BOOTSTRAP_TOKEN is required for the first crates.io release" >&2
-            exit 1
-          }
-      - name: Authenticate to crates.io with OIDC
-        id: crates_auth
-        if: inputs.publish == 'all' && steps.registry.outputs.crate_exists_exact != 'true' && steps.registry.outputs.crate_exists_any == 'true'
-        uses: rust-lang/crates-io-auth-action@v1.0.5
-      - name: Publish first crates.io release with bootstrap token
-        if: inputs.publish == 'all' && steps.registry.outputs.crate_exists_exact != 'true' && steps.registry.outputs.crate_exists_any != 'true'
-        run: cargo publish --locked -p honse-sim
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_BOOTSTRAP_TOKEN }}
-      - name: Publish crates.io release with OIDC
-        if: inputs.publish == 'all' && steps.registry.outputs.crate_exists_exact != 'true' && steps.registry.outputs.crate_exists_any == 'true'
-        run: cargo publish --locked -p honse-sim
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
+        run: blood run honse-sim-tasks -- npm-state "$VERSION" "${{ steps.archives.outputs.npm_archive }}"
       - name: Publish npm release with OIDC
         if: steps.registry.outputs.npm_exists_exact != 'true'
         working-directory: honse-sim-wasm/pkg
@@ -193,7 +150,7 @@ jobs:
 
   github_release:
     name: Create GitHub Release v${{ needs.resolve.outputs.version }}
-    needs: [resolve, publish_registries]
+    needs: [resolve, publish_npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write

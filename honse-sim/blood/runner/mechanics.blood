@@ -1,0 +1,414 @@
+namespace honse
+
+pub const RUSHED_MAX_DURATION: f64 = 12.0
+
+/// How often each style duels, in percent, when there is no real field to duel in.
+@derive(Copy, Eq)
+pub struct DuelingRates {
+    pub runaway: f64
+    pub front_runner: f64
+    pub pace_chaser: f64
+    pub late_surger: f64
+    pub end_closer: f64
+}
+
+priv fn rate_for(rates: DuelingRates, s: Strategy) -> f64 {
+    match s {
+        .Runaway => rates.runaway
+        .FrontRunner => rates.front_runner
+        .PaceChaser => rates.pace_chaser
+        .LateSurger => rates.late_surger
+        .EndCloser => rates.end_closer
+    }
+}
+
+/// Clears every mechanic's state for a new round.
+pub fn Runner.reset_mechanics(mut r: Runner) {
+    r.is_rushed = false
+    r.has_been_rushed = false
+    r.rushed_enter_position = .None
+    r.rushed_timer = Timer {}
+    r.rushed_max_duration = RUSHED_MAX_DURATION
+    r.rushed_timer_locked = false
+    r.rushed_spans.clear()
+    r.forced_rushed_index = 0
+    r.is_in_forced_rushed = false
+
+    r.is_downhill_mode = false
+    r.last_downhill_check_frame = 0
+    r.forced_downhill_index = 0
+
+    r.is_dueling = false
+    r.can_duel = .None
+    r.has_dueled = false
+    r.dueling_timer = Timer {}
+    r.dueling_start = -1.0
+    r.dueling_end = -1.0
+    r.forced_dueling_index = 0
+    r.is_in_forced_dueling = false
+
+    r.in_spot_struggle = false
+    r.has_spot_struggle = false
+    r.spot_struggle_distance_exited = false
+    r.spot_struggle_timer = Timer {}
+    r.spot_struggle_start = .None
+    r.spot_struggle_end = -1.0
+    r.forced_spot_struggle_index = 0
+    r.is_in_forced_spot_struggle = false
+
+    r.is_fully_charged = false
+    r.conserved_power = 0.0
+    r.conserve_power_restart_left = 0.0
+    r.conserve_power_was_rushed = false
+    r.conserve_power_was_spot_struggling = false
+    r.conserve_power_saw_rushed = false
+    r.conserve_power_saw_spot_struggle = false
+    r.fully_charged_timer = Timer {}
+    r.fully_charged_duration = 0.0
+    r.fully_charged_accel = 0.0
+    r.fully_charged_span = .None
+}
+
+// Rushed.
+
+/// The sum of an effect over skills that will fire at the gate.
+priv fn gate_modifiers(r: Runner, kind: SkillType) -> f64 {
+    let sum: f64 = 0.0
+    for skill in r.pending_skills {
+        if skill.trigger.start > 0.0 { continue }
+        for e in skill.effects { if e.effect_type == kind { sum += e.modifier } }
+    }
+    sum
+}
+
+/// Rolls whether the runner rushes, and in which section.
+pub fn Runner.roll_rushed(mut r: Runner) {
+    if !r.rushed_enabled { return }
+    let wit = r.adjusted_stats.wit + gate_modifiers(r, .WisdomUp)
+    let root = 6.5 / log10(0.1 * wit + 1.0)
+    let base = (root * root / 100.0 * 100.0).ceil() / 100.0
+    let chance = std.f64.max(base + gate_modifiers(r, .RushedChance) / 100.0, 0.0)
+    if r.rushed_rng.random() < chance {
+        let section = 2 + r.rushed_rng.uniform(8).to_i64()
+        r.rushed_enter_position = .Some(r.section_length * section.to_f64())
+    }
+}
+
+pub fn Runner.update_rushed(mut r: Runner) {
+    if update_forced_rushed(mut r) { return }
+    if r.rushed_enter_position is .Some(at) {
+        if !r.is_rushed && !r.has_been_rushed && r.position >= at {
+            r.has_been_rushed = true
+            start_rush(mut r)
+        }
+    }
+    if !r.is_rushed { return }
+    // Every 3 seconds the runner has a 55% chance to calm down.
+    let t = r.rushed_timer.t
+    let calms = !r.rushed_timer_locked
+        && t > 0.0
+        && (t / 3.0).floor() > ((t - 0.017) / 3.0).floor()
+        && r.rushed_rng.random() < 0.55
+    if calms || t >= r.rushed_max_duration {
+        r.is_rushed = false
+        r.rushed_timer_locked = false
+        r.rushed_max_duration = RUSHED_MAX_DURATION
+        end_rush(mut r)
+    }
+}
+
+priv fn update_forced_rushed(mut r: Runner) -> bool {
+    if r.forced_rushed_index >= r.forced_rushed.len() { return false }
+    let span = r.forced_rushed[r.forced_rushed_index]
+    if !r.is_in_forced_rushed && r.position >= span.start && r.position < span.end {
+        r.is_in_forced_rushed = true
+        start_rush(mut r)
+    }
+    if r.is_in_forced_rushed && r.position >= span.end {
+        r.is_rushed = false
+        r.is_in_forced_rushed = false
+        r.forced_rushed_index += 1
+        end_rush(mut r)
+        return true
+    }
+    r.is_in_forced_rushed
+}
+
+/// A rushed runner keeps position as if it had a style further forward.
+priv fn start_rush(mut r: Runner) {
+    r.is_rushed = true
+    r.strategy_before_rush = r.position_keep_strategy
+    r.rushed_timer.t = 0.0
+    r.rushed_spans.push((r.position, -1.0))
+    let roll = r.rushed_rng.random()
+    r.position_keep_strategy = match r.strategy {
+        .LateSurger => if roll < 0.75 { .FrontRunner } else { .PaceChaser }
+        .EndCloser => if roll < 0.7 { .FrontRunner } else if roll < 0.9 { .PaceChaser } else { .LateSurger }
+        _ => .FrontRunner
+    }
+}
+
+priv fn end_rush(mut r: Runner) {
+    r.position_keep_strategy = r.strategy_before_rush
+    if r.rushed_spans.is_empty() { return }
+    let last = r.rushed_spans.len() - 1
+    if r.rushed_spans[last].1 == -1.0 { r.rushed_spans[last] = (r.rushed_spans[last].0, r.position) }
+}
+
+// Downhill.
+
+pub fn Runner.update_downhill(mut r: Runner) {
+    let on_downhill = r.current_hill.is_some() && r.slope < 0.0
+    if !r.forced_downhill.is_empty() {
+        while r.forced_downhill_index < r.forced_downhill.len()
+            && r.position >= r.forced_downhill[r.forced_downhill_index].end {
+            r.forced_downhill_index += 1
+        }
+        let inside = r.forced_downhill_index < r.forced_downhill.len()
+            && r.position >= r.forced_downhill[r.forced_downhill_index].start
+        r.is_downhill_mode = inside && on_downhill
+        return
+    }
+    if !r.downhill_enabled || !on_downhill {
+        r.is_downhill_mode = false
+        return
+    }
+    // One roll per second of race time.
+    let frame = (r.accumulate_time.t * 15.0).floor().to_i64()
+    if frame % 15 != 14 || frame == r.last_downhill_check_frame { return }
+    r.last_downhill_check_frame = frame
+    let roll = r.downhill_rng.random()
+    if r.is_downhill_mode {
+        if roll > 0.8 { r.is_downhill_mode = false }
+    } else if roll < r.adjusted_stats.wit * 0.0004 {
+        r.is_downhill_mode = true
+    }
+}
+
+// Dueling.
+
+/// Where duels come from: a coordinator that sees the field, or per-style rates that stand in for it.
+@derive(Copy, Eq)
+pub enum DuelingInput { Coordinated, Artificial(Option<DuelingRates>) }
+
+pub fn Runner.update_dueling(mut r: Runner, input: DuelingInput, course: CourseData) {
+    if update_forced_dueling(mut r) || !r.dueling_enabled { return }
+    let hp = r.stamina.ratio()
+    if r.is_dueling {
+        if hp <= 0.05 {
+            r.is_dueling = false
+            r.has_dueled = true
+            r.dueling_end = r.position
+        }
+        return
+    }
+    if hp < 0.15 || !r.is_on_final_straight(course) { return }
+    let .Artificial(rates) = input else { return }
+    if r.can_duel.is_none() {
+        r.can_duel = .Some(false)
+        if rates is .Some(known) {
+            r.can_duel = .Some(r.dueling_rng.random() < rate_for(known, r.position_keep_strategy) / 100.0)
+            r.dueling_timer.t = 0.0
+        }
+    }
+    if r.can_duel != .Some(true) || r.dueling_timer.t < 2.0 { return }
+    if r.dueling_rng.random() <= 0.4 {
+        r.is_dueling = true
+        r.dueling_start = r.position
+    } else {
+        r.dueling_timer.t = 0.0
+    }
+}
+
+priv fn update_forced_dueling(mut r: Runner) -> bool {
+    if r.forced_dueling_index >= r.forced_dueling.len() { return false }
+    let span = r.forced_dueling[r.forced_dueling_index]
+    if !r.is_in_forced_dueling && !r.is_dueling && r.position >= span.start && r.position < span.end {
+        r.is_dueling = true
+        r.is_in_forced_dueling = true
+        r.dueling_start = r.position
+    }
+    if !r.is_in_forced_dueling { return false }
+    if r.position >= span.end || r.stamina.ratio() <= 0.05 {
+        r.is_dueling = false
+        r.is_in_forced_dueling = false
+        r.dueling_end = r.position
+        r.forced_dueling_index += 1
+    }
+    true
+}
+
+// Spot struggle. The race decides who enters one and who falls out of its group.
+
+priv fn spot_struggle_duration(r: Runner) -> f64 {
+    (700.0 * r.adjusted_stats.guts).sqrt() * 0.012 * strategy_aptitude_factor(r.aptitudes.strategy)
+}
+
+pub fn Runner.update_spot_struggle(mut r: Runner) {
+    if update_forced_spot_struggle(mut r) || !r.spot_struggle_enabled || !r.in_spot_struggle { return }
+    if r.spot_struggle_timer.t >= spot_struggle_duration(r) || r.position >= r.spot_struggle_end {
+        r.in_spot_struggle = false
+        r.spot_struggle_end = r.position
+    }
+}
+
+priv fn update_forced_spot_struggle(mut r: Runner) -> bool {
+    if r.forced_spot_struggle_index >= r.forced_spot_struggle.len() { return false }
+    let span = r.forced_spot_struggle[r.forced_spot_struggle_index]
+    if !r.is_in_forced_spot_struggle && !r.in_spot_struggle && r.position >= span.start && r.position < span.end {
+        r.in_spot_struggle = true
+        r.is_in_forced_spot_struggle = true
+        r.spot_struggle_start = .Some(r.position)
+        r.spot_struggle_end = span.end
+        r.spot_struggle_timer.t = 0.0
+    }
+    if !r.is_in_forced_spot_struggle { return false }
+    if r.position >= span.end || r.spot_struggle_timer.t >= spot_struggle_duration(r) {
+        r.in_spot_struggle = false
+        r.is_in_forced_spot_struggle = false
+        r.spot_struggle_end = r.position
+        r.forced_spot_struggle_index += 1
+    }
+    true
+}
+
+// Conserving power, released as Fully Charged when the last spurt starts.
+
+const POWER_FLOOR: f64 = 1200.0
+const PACE_DOWN_GAIN: f64 = 6.7
+const NORMAL_GAIN: f64 = 4.2
+const CREDIT_SECTIONS: f64 = 10.0
+const RESTART_LOCK_SECONDS: f64 = 1.5
+const SPOT_STRUGGLE_ENTRY_DECAY: f64 = 0.95
+const RUSHED_ENTRY_DECAY: f64 = 0.8
+const SPOT_STRUGGLE_ACTIVITY: f64 = 0.98
+const RUSHED_ACTIVITY: f64 = 0.8
+const RELEASE_DURATION_DIVISOR: f64 = 1450.0
+const MIN_RELEASE_DURATION: f64 = 0.2
+
+/// Power for Charge Up: points past 1200 count in full here, and the ground penalty does not apply.
+pub fn Runner.charge_up_power(r: Runner) -> f64 {
+    r.base_stats.power + 0.5 * std.f64.max(r.stats.power.to_f64() - POWER_FLOOR, 0.0) + r.power_skill_modifier
+}
+
+pub fn Runner.update_conserved_power(mut r: Runner, dt: f64) {
+    if r.is_fully_charged && r.fully_charged_timer.t >= r.fully_charged_duration {
+        r.is_fully_charged = false
+        if r.fully_charged_span is .Some(span) {
+            if span.1 == -1.0 { r.fully_charged_span = .Some((span.0, r.position)) }
+        }
+    }
+    if !r.conserve_power_enabled || r.is_last_spurt { return }
+    r.conserve_power_stat = r.charge_up_power()
+
+    // Entering a spot struggle or a rush costs a share of the gauge, once per entry.
+    if r.in_spot_struggle && !r.conserve_power_was_spot_struggling {
+        r.conserved_power *= SPOT_STRUGGLE_ENTRY_DECAY
+        r.conserve_power_saw_spot_struggle = true
+    }
+    if r.is_rushed && !r.conserve_power_was_rushed {
+        r.conserved_power *= RUSHED_ENTRY_DECAY
+        r.conserve_power_saw_rushed = true
+    }
+    r.conserve_power_was_spot_struggling = r.in_spot_struggle
+    r.conserve_power_was_rushed = r.is_rushed
+
+    let state = r.position_keep_state
+    let spending = (state != .Idle && state != .PaceDown) || r.is_rushed || r.in_spot_struggle
+    if spending {
+        r.conserve_power_restart_left = RESTART_LOCK_SECONDS
+        return
+    }
+    r.conserve_power_restart_left = std.f64.max(r.conserve_power_restart_left - dt, 0.0)
+    if r.conserve_power_restart_left > 0.0 || r.conserve_power_stat <= POWER_FLOOR { return }
+    if r.position >= r.section_length * CREDIT_SECTIONS { return }
+    let gain = if state == .PaceDown { PACE_DOWN_GAIN } else { NORMAL_GAIN }
+    let style: f64 = match r.strategy {
+        .PaceChaser => 0.75
+        .EndCloser => 0.7
+        _ => 1.0
+    }
+    r.conserved_power += gain * style * dt
+}
+
+priv fn release_duration_factor(d: DistanceType) -> f64 {
+    match d {
+        .Short => 0.45
+        .Mile => 1.0
+        .Mid => 0.875
+        .Long => 0.8
+    }
+}
+
+priv fn release_accel_factor(s: Strategy, d: DistanceType) -> f64 {
+    match s.base() {
+        .PaceChaser => match d {
+            .Short => 0.7
+            .Mile => 0.8
+            .Mid => 0.9
+            .Long => 0.9
+        }
+        .LateSurger => match d {
+            .Short => 0.75
+            .Mile => 0.7
+            .Mid => 0.875
+            .Long => 1.0
+        }
+        .EndCloser => match d {
+            .Short => 0.7
+            .Mile => 0.75
+            .Mid => 0.86
+            .Long => 0.9
+        }
+        _ => 1.0
+    }
+}
+
+priv fn begin_fully_charged(mut r: Runner) {
+    if !r.conserve_power_enabled || r.is_fully_charged || r.fully_charged_span.is_some() { return }
+    if r.conserve_power_stat <= POWER_FLOOR { return }
+    let duration = r.conserved_power * r.course_distance.sqrt() * release_duration_factor(r.distance_type)
+        / RELEASE_DURATION_DIVISOR
+    if duration < MIN_RELEASE_DURATION { return }
+    let activity: f64 = 1.0
+    if r.conserve_power_saw_spot_struggle { activity *= SPOT_STRUGGLE_ACTIVITY }
+    if r.conserve_power_saw_rushed { activity *= RUSHED_ACTIVITY }
+    r.is_fully_charged = true
+    r.fully_charged_timer.t = 0.0
+    r.fully_charged_duration = duration
+    r.fully_charged_accel = ((r.conserve_power_stat - POWER_FLOOR) * 130.0).sqrt()
+        * 0.001
+        * release_accel_factor(r.strategy, r.distance_type)
+        * activity
+    r.fully_charged_span = .Some((r.position, -1.0))
+}
+
+// Last spurt.
+
+/// Decides the last spurt once the late race starts. `again` decides it anew, after a heal.
+pub fn Runner.update_last_spurt(mut r: Runner, again: bool) {
+    if r.is_last_spurt || r.phase.index() < 2 { return }
+    if r.last_spurt_transition == -1.0 || again {
+        let wanted = r.last_spurt_speed
+        let state = r.race_state()
+        let spurt = r.stamina.choose_spurt(state, wanted, r.phase_target_speeds[2], r.forced_last_spurt_distance)
+        r.last_spurt_transition = spurt.0
+        r.last_spurt_speed = spurt.1
+        if r.stamina.is_full_spurt() {
+            r.has_achieved_full_spurt = true
+            r.is_last_spurt = true
+            begin_fully_charged(mut r)
+            return
+        }
+        r.non_full_spurt_velocity_diff = .Some(spurt.1 - wanted)
+        r.non_full_spurt_delay_distance = if spurt.0 >= 0.0 {
+            .Some(spurt.0 - r.course_distance * 2.0 / 3.0)
+        } else {
+            .None
+        }
+    }
+    if r.position >= r.last_spurt_transition {
+        r.is_last_spurt = true
+        begin_fully_charged(mut r)
+    }
+}

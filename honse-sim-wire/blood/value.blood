@@ -1,0 +1,310 @@
+namespace honse_wire
+
+// The format values cross to and from JavaScript in: one tag byte, then the content, numbers little
+// endian. `honse-sim-wasm/js/uma_sim_wasm.js` has the other half. Numbers keep all their bits, `undefined` differs
+// from `null`, and a series is one block.
+
+const TAG_UNDEFINED: u8 = 0
+const TAG_NULL: u8 = 1
+const TAG_FALSE: u8 = 2
+const TAG_TRUE: u8 = 3
+const TAG_NUMBER: u8 = 4
+const TAG_BIGINT: u8 = 5
+const TAG_TEXT: u8 = 6
+const TAG_LIST: u8 = 7
+const TAG_OBJECT: u8 = 8
+const TAG_BYTES: u8 = 9
+const TAG_F64_SERIES: u8 = 10
+const TAG_F32_SERIES: u8 = 11
+const TAG_I32_SERIES: u8 = 12
+
+/// A value from JavaScript.
+pub enum Value {
+    /// `undefined` or `null`.
+    Missing,
+    Bool(bool),
+    Number(f64),
+    BigInt(i64),
+    Text(str),
+    List(Vec<Value>),
+    Object(Vec<(str, Value)>),
+    Bytes(Vec<u8>),
+    Series(Vec<f64>),
+}
+
+/// Why a call failed, in words for the caller.
+pub struct CallError { pub message: str }
+
+/// The bytes are not what the loader writes.
+pub fn broken() -> CallError { CallError { message: "the loader sent a value the engine cannot read" } }
+
+priv fn read_text(mut r: std.bytes.Reader) -> str fails { CallError } {
+    let .Some(n) = r.u32_le() else { fail broken() }
+    let .Some(bytes) = r.take(n.to_u64()) else { fail broken() }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn read_value(mut r: std.bytes.Reader) -> Value fails { CallError } {
+    let .Some(tag) = r.u8() else { fail broken() }
+    match tag {
+        TAG_UNDEFINED => .Missing
+        TAG_NULL => .Missing
+        TAG_FALSE => .Bool(false)
+        TAG_TRUE => .Bool(true)
+        TAG_NUMBER => {
+            let .Some(bits) = r.u64_le() else { fail broken() }
+            .Number(std.f64.from_bits(bits))
+        }
+        TAG_BIGINT => {
+            let .Some(bits) = r.u64_le() else { fail broken() }
+            .BigInt(bits.to_i64())
+        }
+        TAG_TEXT => .Text(read_text(mut r)?)
+        TAG_LIST => {
+            let .Some(n) = r.u32_le() else { fail broken() }
+            let items: Vec<Value> = []
+            for _ in 0..n { items.push(read_value(mut r)?) }
+            .List(move items)
+        }
+        TAG_OBJECT => {
+            let .Some(n) = r.u32_le() else { fail broken() }
+            let fields: Vec<(str, Value)> = []
+            for _ in 0..n {
+                let name = read_text(mut r)?
+                fields.push((move name, read_value(mut r)?))
+            }
+            .Object(move fields)
+        }
+        TAG_BYTES => {
+            let .Some(n) = r.u32_le() else { fail broken() }
+            let .Some(bytes) = r.take(n.to_u64()) else { fail broken() }
+            .Bytes(bytes.to_vec())
+        }
+        TAG_F64_SERIES => {
+            let .Some(n) = r.u32_le() else { fail broken() }
+            let values: Vec<f64> = Vec.with_capacity(n.to_u64())
+            for _ in 0..n {
+                let .Some(bits) = r.u64_le() else { fail broken() }
+                values.push(std.f64.from_bits(bits))
+            }
+            .Series(move values)
+        }
+        _ => fail broken()
+    }
+}
+
+/// Names a value for an error message.
+priv fn describe(v: Value) -> str {
+    match v {
+        .Missing => "undefined"
+        .Bool(b) => "boolean `$b`"
+        .Number(n) => "number `$n`"
+        .BigInt(n) => "bigint `$n`"
+        .Text(s) => "string \"$s\""
+        .List(_) => "array"
+        .Object(_) => "object"
+        .Bytes(_) => "bytes"
+        .Series(_) => "typed array"
+    }
+}
+
+priv fn wrong_type(v: Value, expected: str) -> CallError {
+    CallError { message: "invalid type: ${describe(v)}, expected $expected" }
+}
+
+/// Reads a named field. An absent field and an `undefined` one are the same.
+pub fn Value.find(v: Value, name: str) -> Option<view Value> from { v } {
+    if v is .Object(fields) {
+        for i in 0..fields.len() {
+            if fields[i].0 == name {
+                if fields[i].1 is .Missing { return .None }
+                return .Some(fields[i].1)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Value.field(v: Value, name: str) -> view Value from { v } fails { CallError } {
+    if !(v is .Object(_)) { fail wrong_type(v, "an object") }
+    let .Some(found) = v.find(name) else { fail CallError { message: "missing field `$name`" } }
+    found
+}
+
+pub fn Value.as_f64(v: Value) -> f64 fails { CallError } {
+    match v {
+        .Number(n) => n
+        .BigInt(n) => n.to_f64()
+        _ => fail wrong_type(v, "a number")
+    }
+}
+
+const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+priv fn integer(v: Value, low: f64, high: f64, expected: str) -> i64 fails { CallError } {
+    let whole: Option<i64> = match v {
+        .Number(n) => if n == n.floor() && n.abs() <= MAX_SAFE_INTEGER { .Some(n.to_i64()) } else { .None }
+        .BigInt(n) => .Some(n)
+        _ => .None
+    }
+    let .Some(n) = whole else { fail wrong_type(v, expected) }
+    if n.to_f64() < low || n.to_f64() > high {
+        fail CallError { message: "invalid value: integer `$n`, expected $expected" }
+    }
+    n
+}
+
+pub fn Value.as_i32(v: Value) -> i32 fails { CallError } { integer(v, -2147483648.0, 2147483647.0, "i32")?.to_i32() }
+pub fn Value.as_u8(v: Value) -> u8 fails { CallError } { integer(v, 0.0, 255.0, "u8")?.to_u8() }
+pub fn Value.as_u32(v: Value) -> u32 fails { CallError } { integer(v, 0.0, 4294967295.0, "u32")?.to_u32() }
+pub fn Value.as_i64(v: Value) -> i64 fails { CallError } { integer(v, std.f64.NEG_INFINITY, std.f64.INFINITY, "i64")? }
+
+/// A seed or a count. A bigint may use all 64 bits.
+pub fn Value.as_u64(v: Value) -> u64 fails { CallError } {
+    if v is .BigInt(n) { return n.to_u64() }
+    integer(v, 0.0, MAX_SAFE_INTEGER, "u64")?.to_u64()
+}
+
+pub fn Value.as_bool(v: Value) -> bool fails { CallError } {
+    if v is .Bool(b) { b } else { fail wrong_type(v, "a boolean") }
+}
+
+pub fn Value.as_text(v: Value) -> str fails { CallError } {
+    if v is .Text(s) { s.clone() } else { fail wrong_type(v, "a string") }
+}
+
+pub fn Value.as_bytes(v: Value) -> Vec<u8> fails { CallError } {
+    if v is .Bytes(b) { b.clone() } else { fail wrong_type(v, "bytes") }
+}
+
+/// Converts every item of an array.
+pub fn Value.as_list<T>(v: Value, read: Value -> T fails E) -> Vec<T> fails { CallError, E } {
+    let out: Vec<T> = []
+    match v {
+        .List(items) => { for item in items { out.push(read(item)?) } }
+        .Series(items) => { for item in items { out.push(read(.Number(item))?) } }
+        _ => fail wrong_type(v, "an array")
+    }
+    out
+}
+
+/// Numbers from an array or a typed array.
+pub fn Value.as_series(v: Value) -> Vec<f64> fails { CallError } {
+    if v is .Series(items) { return items.clone() }
+    v.as_list() { x => x.as_f64()? }?
+}
+
+/// Converts a field that may be absent.
+pub fn Value.optional<T>(v: Value, name: str, read: Value -> T fails E) -> Option<T> fails { CallError, E } {
+    if v.find(name) is .Some(found) { return .Some(read(found)?) }
+    .None
+}
+
+/// Converts an array field. An absent one is empty.
+pub fn Value.list<T>(v: Value, name: str, read: Value -> T fails E) -> Vec<T> fails { CallError, E } {
+    if v.find(name) is .Some(found) { return found.as_list(read)? }
+    []
+}
+
+/// Builds a value for JavaScript. An object or a list says first how many items follow.
+pub struct Out {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Out.undefined(mut o: Out) { o.bytes.push_byte(TAG_UNDEFINED) }
+pub fn Out.null(mut o: Out) { o.bytes.push_byte(TAG_NULL) }
+pub fn Out.bool(mut o: Out, b: bool) { o.bytes.push_byte(if b { TAG_TRUE } else { TAG_FALSE }) }
+
+pub fn Out.f64(mut o: Out, n: f64) {
+    o.bytes.push_byte(TAG_NUMBER)
+    o.bytes.push_u64_le(n.to_bits())
+}
+
+pub fn Out.int(mut o: Out, n: i64) { o.f64(n.to_f64()) }
+
+/// A seed: a number while JavaScript can hold it exactly, then a bigint.
+pub fn Out.u64(mut o: Out, n: u64) {
+    if n <= MAX_SAFE_INTEGER.to_u64() {
+        o.f64(n.to_f64())
+    } else {
+        o.bytes.push_byte(TAG_BIGINT)
+        o.bytes.push_u64_le(n)
+    }
+}
+
+priv fn raw_text(mut o: Out, s: str) {
+    o.bytes.push_u32_le(s.len().to_u32())
+    o.bytes.push_str(s)
+}
+
+pub fn Out.text(mut o: Out, s: str) {
+    o.bytes.push_byte(TAG_TEXT)
+    raw_text(mut o, s)
+}
+
+pub fn Out.list(mut o: Out, count: u64) {
+    o.bytes.push_byte(TAG_LIST)
+    o.bytes.push_u32_le(count.to_u32())
+}
+
+pub fn Out.object(mut o: Out, count: u64) {
+    o.bytes.push_byte(TAG_OBJECT)
+    o.bytes.push_u32_le(count.to_u32())
+}
+
+/// Names the next value of an object.
+pub fn Out.key(mut o: Out, name: str) { raw_text(mut o, name) }
+
+pub fn Out.raw(mut o: Out, bytes: [u8]) {
+    o.bytes.push_byte(TAG_BYTES)
+    o.bytes.push_u32_le(bytes.len().to_u32())
+    o.bytes.push_bytes(bytes)
+}
+
+/// A `Float32Array`.
+pub fn Out.f32_series(mut o: Out, name: str, values: [f64]) {
+    o.key(name)
+    o.bytes.push_byte(TAG_F32_SERIES)
+    o.bytes.push_u32_le(values.len().to_u32())
+    for v in values { o.bytes.push_u32_le(v.to_f32().to_bits()) }
+}
+
+/// An `Int32Array`.
+pub fn Out.i32_series(mut o: Out, name: str, values: [i64]) {
+    o.key(name)
+    o.bytes.push_byte(TAG_I32_SERIES)
+    o.bytes.push_u32_le(values.len().to_u32())
+    for v in values { o.bytes.push_u32_le(v.to_u32()) }
+}
+
+/// A plain array of numbers.
+pub fn Out.numbers(mut o: Out, values: [f64]) {
+    o.list(values.len())
+    for v in values { o.f64(v) }
+}
+
+pub fn Out.f64_field(mut o: Out, name: str, n: f64) {
+    o.key(name)
+    o.f64(n)
+}
+
+pub fn Out.int_field(mut o: Out, name: str, n: i64) {
+    o.key(name)
+    o.int(n)
+}
+
+pub fn Out.bool_field(mut o: Out, name: str, b: bool) {
+    o.key(name)
+    o.bool(b)
+}
+
+pub fn Out.text_field(mut o: Out, name: str, s: str) {
+    o.key(name)
+    o.text(s)
+}
+
+/// A field that is left `undefined` when it has no value. The loader drops such fields.
+pub fn Out.optional_field(mut o: Out, name: str, n: Option<f64>) {
+    o.key(name)
+    if n is .Some(value) { o.f64(value) } else { o.undefined() }
+}

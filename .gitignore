@@ -1,7 +1,7 @@
-# Rust build output
+# Cargo output from before the move to Blood
 /target/
 
-# Generated wasm-pack output
+# Generated npm package
 /honse-sim-wasm/pkg/
 
 # Operating system and editor files
@@ -19,3 +19,7 @@
 /.pi/discord.json
 
 .claude/settings.local.json
+
+# Blood compiler store and build output
+.blood/
+/build/

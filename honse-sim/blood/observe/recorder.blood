@@ -1,0 +1,146 @@
+namespace honse
+
+/// How much to keep about each runner.
+@derive(Copy, Eq)
+pub enum Detail {
+    /// Positions only.
+    Positions,
+    /// Motion and the runner's own skills.
+    Skills,
+    /// Everything.
+    Full,
+}
+
+/// What one runner did in one round. The series hold a value per tick.
+pub struct RunnerRound {
+    pub runner_id: u32
+    pub time: Vec<f64> = []
+    pub position: Vec<f64> = []
+    pub velocity: Vec<f64> = []
+    pub hp: Vec<f64> = []
+    pub current_lane: Vec<f64> = []
+    pub pacer_gap: Vec<f64> = []
+    pub order: Vec<i64> = []
+    pub skill_activations: Map<str, Vec<EffectEntry>> = Map.new()
+    pub targeted_skill_activations: Map<str, Vec<EffectEntry>> = Map.new()
+    pub used_skills: Vec<str> = []
+    pub start_delay: f64 = 0.0
+    pub rushed: Vec<(f64, f64)> = []
+    pub position_keep: Vec<PositionKeepSpan> = []
+    pub dueling: Option<(f64, f64)> = .None
+    pub spot_struggle: Option<(f64, f64)> = .None
+    pub fully_charged: Option<(f64, f64)> = .None
+    pub fully_charged_accel: Option<f64> = .None
+    pub has_achieved_full_spurt: bool = false
+    pub out_of_hp: bool = false
+    pub out_of_hp_position: Option<f64> = .None
+    pub non_full_spurt_velocity_diff: Option<f64> = .None
+    pub non_full_spurt_delay_distance: Option<f64> = .None
+    pub first_position_in_late_race: bool = false
+    pub stamina: Option<StaminaLedger> = .None
+    pub finish_position: f64 = 0.0
+}
+
+/// One round, as the runners being compared ran it. The first runner is the primary one.
+pub struct Round { pub seed: u64, pub runners: Vec<RunnerRound> }
+
+priv struct Track {
+    round: RunnerRound
+    source: EntrySource
+    own: EffectLog = EffectLog {}
+    received: EffectLog = EffectLog {}
+    used: u64 = 0
+    landed: u64 = 0
+}
+
+/// Runs a round and records the first `focus` runners.
+pub fn Race.record_round(mut race: Race, seed: u64, round: u64, focus: u64, detail: Detail) -> Round {
+    race.prepare_round(seed, round)
+    let tracks: Vec<Track> = []
+    for i in 0..std.num.min(focus, race.runners.len()) {
+        let id = race.runners[i].id
+        tracks.push(Track { round: RunnerRound { runner_id: id }, source: EntrySource { seed, runner_id: id } })
+    }
+    while !race.is_over() {
+        race.tick(TICK_SECONDS)
+        for id in race.ticked {
+            let i = id.to_u64()
+            if i < tracks.len() { follow(mut tracks[i], race.runners[i], race.field, race.course.distance, detail) }
+        }
+        for id in race.just_finished {
+            let i = id.to_u64()
+            if i < tracks.len() { conclude(mut tracks[i], race.runners[i], race.course.distance, detail) }
+        }
+    }
+    let out: Vec<RunnerRound> = []
+    for t in mut tracks {
+        t.round.skill_activations = std.mem.take(mut t.own.entries)
+        t.round.targeted_skill_activations = std.mem.take(mut t.received.entries)
+    }
+    for t in move tracks { out.push(t.round.clone()) }
+    Round { seed, runners: move out }
+}
+
+priv fn follow(mut t: Track, r: Runner, field: Field, distance: f64, detail: Detail) {
+    t.round.position.push(r.position)
+    if detail == .Positions { return }
+    let at = std.f64.min(r.position, distance)
+    t.round.time.push(r.accumulate_time.t)
+    t.round.velocity.push(r.current_speed + r.modifiers.current_speed.total())
+    t.own.update(r.own_effects, at, true, mut t.source)
+    if detail == .Full {
+        t.round.hp.push(r.stamina.current())
+        t.round.current_lane.push(r.current_lane)
+        t.round.pacer_gap.push(if field.pacer_position is .Some(pacer) { pacer - r.position } else { 0.0 })
+        t.round.order.push(field.order_of(r.id) ?? 0)
+        t.received.update(r.received_effects, at, false, mut t.source)
+    }
+    while t.used < r.used_skills.len() {
+        t.own.add_instant(r.skills, r.used_skills[t.used], at, mut t.source)
+        t.used += 1
+    }
+    if detail == .Full && t.landed < r.landed_debuffs.len() {
+        t.received.add_landed(r.landed_debuffs[t.landed..r.landed_debuffs.len()], distance, mut t.source)
+        t.landed = r.landed_debuffs.len()
+    }
+}
+
+/// Cuts a span at the finish. An end below zero means it was still open.
+priv fn clip_span(start: f64, end: f64, distance: f64) -> (f64, f64) {
+    (std.f64.min(start, distance), std.f64.min(if end >= 0.0 { end } else { distance }, distance))
+}
+
+priv fn conclude(mut t: Track, r: Runner, distance: f64, detail: Detail) {
+    if detail == .Positions { return }
+    let at = std.f64.min(r.position, distance)
+    t.own.close_all(at)
+    t.received.close_all(at)
+    t.round.used_skills = r.used_skills.clone()
+    t.round.finish_position = at
+    if detail == .Skills { return }
+    t.round.start_delay = r.start_delay
+    t.round.rushed = [(std.f64.min(s.0, distance), std.f64.min(s.1, distance)) for s in r.rushed_spans]
+    for s in r.position_keep_spans {
+        let end = if s.end > 0.0 { s.end } else { distance }
+        t.round.position_keep.push(PositionKeepSpan {
+            start: std.f64.min(s.start, distance), end: std.f64.min(end, distance), state: s.state,
+        })
+    }
+    if r.dueling_start >= 0.0 { t.round.dueling = .Some(clip_span(r.dueling_start, r.dueling_end, distance)) }
+    if r.spot_struggle_start is .Some(start) {
+        t.round.spot_struggle = .Some(clip_span(start, r.spot_struggle_end, distance))
+    }
+    if r.fully_charged_span is .Some(span) {
+        // Still charged at the line, the span ends where the runner stands.
+        let end = if span.1 >= 0.0 { span.1 } else { r.position }
+        t.round.fully_charged = .Some(clip_span(span.0, end, distance))
+        t.round.fully_charged_accel = .Some(r.fully_charged_accel)
+    }
+    t.round.has_achieved_full_spurt = r.has_achieved_full_spurt
+    t.round.out_of_hp = r.out_of_hp
+    t.round.out_of_hp_position = r.out_of_hp_position
+    t.round.non_full_spurt_velocity_diff = r.non_full_spurt_velocity_diff
+    t.round.non_full_spurt_delay_distance = r.non_full_spurt_delay_distance
+    t.round.first_position_in_late_race = r.first_position_in_late_race
+    t.round.stamina = r.stamina.spent()
+}

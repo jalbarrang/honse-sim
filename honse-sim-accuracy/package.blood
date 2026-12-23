@@ -1,0 +1,10 @@
+Package {
+    name: "honse_accuracy"
+    version: "0.30.0"
+    src: "blood"
+    entry: "honse_accuracy.main"
+    deps: [
+        Dep { name: "honse", source: .Path { path: "../honse-sim" } },
+        Dep { name: "honse_wire", source: .Path { path: "../honse-sim-wire" } },
+    ]
+}

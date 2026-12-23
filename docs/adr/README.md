@@ -7,6 +7,8 @@ These records were written in the `torena-hub` repository before the engine's de
 | [0005](0005-split-sim-engines.md) | Two simulation engines over shared pure primitives |
 | [0008](0008-runtime-effect-value-scaling.md) | Runtime effect value scaling |
 
+Both records describe the engine when it was written in Rust, and they keep the file names of that time. The decisions still hold in the Blood engine, with one change to 0005: the two engines now share one race loop, and `surroundings` in `honse-sim/blood/race/race.blood` is where they differ. [`docs/simulation/patterns.md`](../simulation/patterns.md) describes the current code.
+
 The numbering is inherited and non-contiguous. Keep it: the gaps are meaningful, since the missing numbers were real records that either moved into `torena-hub`'s specs or were dropped.
 
 ## Retired records these two reference

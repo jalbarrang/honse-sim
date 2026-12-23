@@ -1,0 +1,185 @@
+namespace honse
+
+pub const MIN_FIELD_SIZE: u64 = 2
+pub const MAX_FIELD_SIZE: u64 = 12
+pub const MAX_VACUUM_FIELD_SIZE: u64 = 64
+
+@derive(Copy)
+pub enum SimError {
+    InvalidSamples,
+    RaceRunnerCount(u64),
+    ContestedRunnerCount(u64),
+    ContestedFillTo { fill_to: u64, runners: u64 },
+    VacuumRunnerCount(u64),
+    InvalidFocusCount { focus: u64, runners: u64 },
+    UnpairedSamples { first: u64, second: u64 },
+    EmptyPositionSeries,
+    MissingRunner(u64),
+}
+
+pub fn SimError.message(e: SimError) -> str {
+    match e {
+        .InvalidSamples => "nsamples must be a positive integer"
+        .RaceRunnerCount(n) => "run_race_sim expects $MIN_FIELD_SIZE..=$MAX_FIELD_SIZE runners, got $n"
+        .ContestedRunnerCount(n) =>
+            "run_contested_compare expects $MIN_FIELD_SIZE..=$MAX_FIELD_SIZE compared runners, got $n"
+        .ContestedFillTo { fill_to, runners } =>
+            "fill_to must be within $runners..=$MAX_FIELD_SIZE (compared runners..=max field), got $fill_to"
+        .VacuumRunnerCount(n) => "a vacuum field must hold 1..=$MAX_VACUUM_FIELD_SIZE runners, got $n"
+        .InvalidFocusCount { focus, runners } =>
+            "focus_count must be within 1..=$runners (the field size), got $focus"
+        .UnpairedSamples { first, second } => "a paired compare needs one sample count, got $first and $second"
+        .EmptyPositionSeries => "position telemetry is empty while computing the delta"
+        .MissingRunner(i) => "a compare round is missing focus runner $i"
+    }
+}
+
+/// Everything about a race except how often to run it.
+pub struct RaceSetup {
+    pub course: CourseData
+    pub parameters: RaceParameters
+    pub settings: SimulationSettings
+    pub runners: Vec<CreateRunner>
+}
+
+/// Which rounds to run. Round `i` always uses seed `master_seed + i`, so a round can be run again on
+/// its own and come out the same.
+pub struct Sampling {
+    pub nsamples: u64
+    pub master_seed: u64
+    /// Only these rounds, in this order. `None` runs all of them.
+    pub indices: Option<Vec<u64>> = .None
+}
+
+pub fn Sampling.seed(s: Sampling, round: u64) -> u64 { s.master_seed.wrapping_add(round) }
+
+priv fn Sampling.rounds(s: Sampling) -> Vec<u64> {
+    if s.indices is .Some(list) { return list.clone() }
+    [i for i in 0..s.nsamples]
+}
+
+/// Puts the runners at the gate.
+pub fn RaceSetup.build(move setup: RaceSetup, engine: Engine) -> Race {
+    let race = Race {
+        ground: setup.parameters.ground
+        course: move setup.course
+        settings: move setup.settings
+        parameters: move setup.parameters
+        engine
+    }
+    for r in move setup.runners { let _ = race.add_runner(r.clone()) }
+    race
+}
+
+@derive(Eq)
+pub struct FinishEntry {
+    pub runner_id: u32
+    pub name: str
+    pub strategy: Strategy
+    pub finish_position: f64
+    pub finish_time: f64
+}
+
+pub fn Race.finish_order(race: Race) -> Vec<FinishEntry> {
+    let out: Vec<FinishEntry> = []
+    for id in race.finished {
+        let i = id.to_u64()
+        out.push(FinishEntry {
+            runner_id: id
+            name: race.runners[i].name.clone()
+            strategy: race.runners[i].strategy
+            finish_position: race.runners[i].position
+            finish_time: race.runners[i].finish_time
+        })
+    }
+    out
+}
+
+pub struct TracedRound { pub seed: u64, pub focus: Vec<FocusTrace> }
+
+pub struct RaceSimResult {
+    pub finish_orders: Vec<Vec<FinishEntry>> = []
+    pub collected: Vec<TracedRound> = []
+    pub event_logs: Vec<Vec<RaceEvent>> = []
+}
+
+priv fn check_race_size(setup: RaceSetup) fails { SimError } {
+    let n = setup.runners.len()
+    if n < MIN_FIELD_SIZE || n > MAX_FIELD_SIZE { fail SimError.RaceRunnerCount(n) }
+}
+
+/// Runs full races and keeps the results, a log of events, and a trace of each focus runner.
+pub fn run_race_sim(move setup: RaceSetup, sampling: Sampling, focus: [u32]) -> RaceSimResult fails { SimError } {
+    if sampling.nsamples == 0 { fail SimError.InvalidSamples }
+    check_race_size(setup)?
+    let race = (move setup).build(.Contested)
+    let out = RaceSimResult {}
+    for round in 0..sampling.nsamples {
+        let seed = sampling.seed(round)
+        let traces = [FocusTrace.new(id, seed) for id in focus]
+        let log = EventLog {}
+        race.prepare_round(seed, round)
+        while !race.is_over() {
+            race.tick(TICK_SECONDS)
+            for id in race.ticked {
+                // An id listed twice fills only its first trace.
+                for t in 0..traces.len() {
+                    if traces[t].runner_id == id {
+                        traces[t].follow(race.runners[id.to_u64()], race.course.distance)
+                        break
+                    }
+                }
+            }
+            log.follow(race)
+        }
+        out.finish_orders.push(race.finish_order())
+        out.collected.push(TracedRound { seed, focus: move traces })
+        out.event_logs.push(std.mem.take(mut log.events))
+    }
+    out
+}
+
+/// Runs one round and returns it as a game replay.
+pub fn run_race_replay(move setup: RaceSetup, seed: u64, round: u64) -> RaceReplay fails { SimError } {
+    check_race_size(setup)?
+    let race = (move setup).build(.Contested)
+    let recorder = ReplayRecorder {}
+    race.prepare_round(seed, round)
+    recorder.follow(race)
+    while !race.is_over() {
+        race.tick(TICK_SECONDS)
+        recorder.follow(race)
+    }
+    recorder.finish(race)
+    move recorder.replay
+}
+
+/// Runs the compared runners in a real field, filled with mobs up to `fill_to`.
+pub fn run_contested_compare(
+    move setup: RaceSetup, sampling: Sampling, fill_to: Option<u64>, mob_stat: Option<i32>,
+) -> Vec<Round> fails { SimError } {
+    if sampling.nsamples == 0 { fail SimError.InvalidSamples }
+    let compared = setup.runners.len()
+    if compared < MIN_FIELD_SIZE || compared > MAX_FIELD_SIZE { fail SimError.ContestedRunnerCount(compared) }
+    if fill_to is .Some(size) {
+        if size < compared || size > MAX_FIELD_SIZE { fail SimError.ContestedFillTo { fill_to: size, runners: compared } }
+        for mob in generate_mob_runners(size - compared, mob_stat ?? CONTESTED_FILL_MOB_STATS) {
+            setup.runners.push(mob.clone())
+        }
+    }
+    let race = (move setup).build(.Contested)
+    [race.record_round(sampling.seed(i), i, compared, .Full) for i in sampling.rounds()]
+}
+
+/// Runs the compared runners without a real field. The first `focus` are recorded; any after them
+/// only shape the race.
+pub fn run_compare(
+    move setup: RaceSetup, sampling: Sampling, rates: DuelingRates, focus: u64, detail: Detail,
+) -> Vec<Round> fails { SimError } {
+    if sampling.nsamples == 0 { fail SimError.InvalidSamples }
+    let n = setup.runners.len()
+    if n == 0 || n > MAX_VACUUM_FIELD_SIZE { fail SimError.VacuumRunnerCount(n) }
+    if focus == 0 || focus > n { fail SimError.InvalidFocusCount { focus, runners: n } }
+    let race = (move setup).build(.Vacuum { rates: .Some(rates) })
+    [race.record_round(sampling.seed(i), i, focus, detail) for i in sampling.rounds()]
+}

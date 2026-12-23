@@ -1,0 +1,673 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub enum Cmp { Eq, Neq, Lt, Lte, Gt, Gte }
+
+pub fn Cmp.holds(cmp: Cmp, value: f64, arg: f64) -> bool {
+    match cmp {
+        .Eq => value == arg
+        .Neq => value != arg
+        .Lt => value < arg
+        .Lte => value <= arg
+        .Gt => value > arg
+        .Gte => value >= arg
+    }
+}
+
+/// Whether field-dependent conditions read the live field or fall back to a random window.
+@derive(Copy, Eq)
+pub enum Resolution { Dynamic, Static }
+
+/// What a condition may ask about the runner before the race starts.
+@derive(Copy, Eq)
+pub struct EvalRunner {
+    pub base_stats: StatLine
+    pub strategy: Strategy
+    pub mood: Mood
+    pub popularity: i64
+}
+
+pub enum ConditionError {
+    /// The condition has no meaning for this comparison.
+    Unsupported,
+    Invalid(str),
+    /// One side samples a straight, the other every corner.
+    StraightVsAllCorner,
+}
+
+pub fn ConditionError.message(e: ConditionError) -> str {
+    match e {
+        .Unsupported => "unsupported comparison"
+        .Invalid(why) => why.clone()
+        .StraightVsAllCorner => "cannot reconcile StraightRandom with AllCornerRandom"
+    }
+}
+
+/// A number known before the race.
+@derive(Copy, Eq)
+pub enum Fact {
+    BasePower, BaseSpeed, BaseStamina, BaseGuts, BaseWit, Motivation, Popularity,
+    CornerCount, CourseDistance, GroundType, Rotation, TrackId,
+    Grade, GroundCondition, Season, Time, Weather,
+    SameStyleCount, SameStyleRate,
+    OthersOfStyle(Strategy),
+    OwnersOfThisSkill,
+}
+
+/// How a condition narrows the course.
+@derive(Copy, Eq)
+pub enum Rule {
+    /// Always holds.
+    Pass,
+    Fact(Fact),
+    /// A live number checked while the race runs. `scale` divides the argument first.
+    Live { metric: Metric, allow: Allow, scale: f64 },
+    RandomLot,
+    UsedSkill,
+    UsedThisSkill,
+    LastSpurt, LastSpurtCase, LaneType, BadStart, GoodStart, HpEmpty, AnySkillUsed, HealUsed,
+    AccumulateTime,
+    /// Shifts windows past the distance a runner covers in the argument's seconds.
+    AfterSeconds,
+    OrderPlace, OrderRate, OrderInTop(f64), OrderOutOfTop(f64),
+    /// The slice of the course where rushing can happen, sections 2 to 9 of 24.
+    RushSections,
+    AllCorners, Corner, CornerRandom, FinalCorner, FinalCornerLaterHalf, FinalCornerRandom, AfterFinalCorner,
+    LastStraight, LastStraightEntry, LastStraightRandom, LastStraightBattle,
+    StraightFront, StraightRandom,
+    Slope, UpSlope, DownSlope, UpSlopeLaterHalf,
+    DistanceRate, DistanceRateAfter, RemainDistance, Furlong,
+    Phase, PhaseWhole, PhaseFirst(f64), PhaseLaterHalf, PhaseCorner,
+    PhaseStraight, PhaseFirstHalfStraight, PhaseLaterHalfStraight,
+    FromLateRace, WithinMidRace,
+    DistanceType, BasisDistance, DirtGrade, RunningStyle, Abroad, ExistsSkill,
+}
+
+/// The comparisons a live condition accepts.
+@derive(Copy, Eq)
+pub enum Allow { Gte, LteGte, EqLteGte }
+
+priv fn allows(a: Allow, cmp: Cmp) -> bool {
+    match a {
+        .Gte => cmp == .Gte
+        .LteGte => cmp == .Gte || cmp == .Lte
+        .EqLteGte => cmp == .Gte || cmp == .Lte || cmp == .Eq
+    }
+}
+
+/// One entry of the condition catalog.
+@derive(Copy, Eq)
+pub struct Condition {
+    pub rule: Rule
+    pub policy: SamplePolicy = .Immediate
+    /// What replaces `rule` when the live field is there to ask.
+    pub live: Option<Metric> = .None
+}
+
+/// Skills whose phase window runs 10 m past the phase end.
+const PHASE_OVERRUN_SKILLS: [str; 9] = [
+    "100591", "900591", "110261", "910261", "110191", "910191", "120451", "920451", "101502121",
+]
+const PHASE_OVERRUN_METERS: f64 = 10.0
+const DIRT_GRADE_TRACKS: [u32; 4] = [10101, 10103, 10104, 10105]
+const LATE_START_DELAY_SECONDS: f64 = 0.08
+
+/// The windows a condition leaves, and the check it still needs while the race runs.
+pub struct Narrowed {
+    pub windows: Vec<Window>
+    pub live: Option<Live> = .None
+}
+
+priv fn copy_windows(windows: [Window]) -> Vec<Window> { [w for w in windows] }
+
+/// Everything a condition reads apart from its own argument.
+priv fn fact_value(fact: Fact, course: CourseData, who: EvalRunner, race: RaceParameters) -> Option<f64> {
+    match fact {
+        .BasePower => .Some(who.base_stats.power.to_f64())
+        .BaseSpeed => .Some(who.base_stats.speed.to_f64())
+        .BaseStamina => .Some(who.base_stats.stamina.to_f64())
+        .BaseGuts => .Some(who.base_stats.guts.to_f64())
+        .BaseWit => .Some(who.base_stats.wit.to_f64())
+        .Motivation => .Some((who.mood.value() + 3).to_f64())
+        // Betting rank, 1 for the favourite. 0 means nobody supplied one, which passes.
+        .Popularity => if who.popularity > 0 { .Some(who.popularity.to_f64()) } else { .None }
+        .CornerCount => .Some(course.corners.len().to_f64())
+        .CourseDistance => .Some(course.distance)
+        .GroundType => .Some(course.surface.code().to_f64())
+        .Rotation => .Some(course.turn.code().to_f64())
+        .TrackId => .Some(course.race_track_id.to_f64())
+        .Grade => .Some(race.grade.code().to_f64())
+        .GroundCondition => .Some(race.ground.code().to_f64())
+        .Season => .Some(race.season.code().to_f64())
+        .Time => .Some(race.time_of_day.code().to_f64())
+        .Weather => .Some(race.weather.code().to_f64())
+        .SameStyleCount => {
+            let .Some(same) = race.count_of(who.strategy) else { return .None }
+            .Some(same.to_f64())
+        }
+        .SameStyleRate => {
+            let .Some(same) = race.count_of(who.strategy) else { return .None }
+            let .Some(field) = race.num_umas else { return .None }
+            .Some(same.to_f64() / field.to_f64())
+        }
+        .OthersOfStyle(style) => {
+            let .Some(total) = race.count_of(style) else { return .None }
+            if style == .FrontRunner { total += race.count_of(.Runaway) ?? 0 }
+            let own: f64 = if strategy_matches(who.strategy, style) { 1.0 } else { 0.0 }
+            .Some(total.to_f64() - own)
+        }
+        .OwnersOfThisSkill => {
+            if race.common_skills.is_none() { return .None }
+            if race.skill_id is .Some(id) {
+                return .Some((race.owners_of(id) ?? 0).to_f64())
+            }
+            .Some(0.0)
+        }
+    }
+}
+
+priv fn phase_of(arg: i64) -> Phase fails { ConditionError } {
+    match arg {
+        0 => .EarlyRace
+        1 => .MidRace
+        2 => .LateRace
+        3 => .LastSpurt
+        _ => fail ConditionError.Invalid("invalid phase")
+    }
+}
+
+priv fn need(ok: bool, why: str) fails { ConditionError } {
+    if !ok { fail ConditionError.Invalid(why.clone()) }
+}
+
+priv fn need_sorted_corners(course: CourseData) fails { ConditionError } {
+    need(course.corners_sorted(), "course corners must be sorted by start")?
+}
+
+priv fn need_sorted_straights(course: CourseData) fails { ConditionError } {
+    need(course.straights_sorted(), "course straights must be sorted by start")?
+}
+
+priv fn corner_window(c: Corner) -> Window { Window { start: c.start, end: c.start + c.length } }
+
+priv fn straight_windows(course: CourseData) -> Vec<Window> {
+    [Window { start: s.start, end: s.end } for s in course.straights]
+}
+
+priv fn slope_windows(course: CourseData, uphill: bool) -> Vec<Window> {
+    let out: Vec<Window> = []
+    for s in course.slopes {
+        if (uphill && s.slope > 0.0) || (!uphill && s.slope < 0.0) {
+            out.push(Window { start: s.start, end: s.start + s.length })
+        }
+    }
+    out
+}
+
+/// Corners numbered 1 to 4 count back from the finish, so `corner==4` is the last one on any
+/// course, and a longer course repeats the numbers. 0 means everywhere that is not a corner.
+priv fn numbered_corners(number: i64, course: CourseData) -> Vec<Window> {
+    let out: Vec<Window> = []
+    if number == 0 {
+        let last_end: f64 = 0.0
+        for c in course.corners {
+            out.push(Window { start: last_end, end: c.start })
+            last_end = c.start + c.length
+        }
+        if last_end != course.distance { out.push(Window { start: last_end, end: course.distance }) }
+        return out
+    }
+    let count = course.corners.len().to_i64()
+    if count + number < 5 { return out }
+    let first = (count + number - 5) % 4
+    let at = first
+    while at <= count + number - 5 {
+        out.push(corner_window(course.corners[at.to_u64()]))
+        at += 4
+    }
+    out
+}
+
+/// The slope windows for 1 (uphill), 2 (downhill) or 0 (flat).
+priv fn slope_type_windows(kind: i64, course: CourseData) -> Vec<Window> {
+    if kind != 0 { return slope_windows(course, kind == 1) }
+    let out: Vec<Window> = []
+    let last_end: f64 = 0.0
+    for s in course.slopes {
+        if s.slope == 0.0 { continue }
+        out.push(Window { start: last_end, end: s.start })
+        last_end = s.start + s.length
+    }
+    if last_end != course.distance { out.push(Window { start: last_end, end: course.distance }) }
+    out
+}
+
+/// Drops the part of each window a runner passes in its first `seconds`.
+priv fn after_seconds(windows: [Window], seconds: f64, course: CourseData) -> Vec<Window> {
+    if seconds <= 0.0 { return copy_windows(windows) }
+    let base_speed = 20.0 - (course.distance - 2000.0) / 1000.0
+    let average = (3.0 + 0.85 * base_speed) / 2.0
+    let earliest = average * seconds
+    let out: Vec<Window> = []
+    for w in windows {
+        if w.end <= earliest { continue }
+        out.push(Window { start: if w.start < earliest { earliest } else { w.start }, end: w.end })
+    }
+    out
+}
+
+/// Keeps the phases whose place range can satisfy an order condition.
+priv fn order_windows(
+    rule: Rule, cmp: Cmp, arg: i64, windows: [Window], course: CourseData, race: RaceParameters,
+) -> Vec<Window> fails { ConditionError } {
+    let .Some(ranges) = race.order_ranges else { return copy_windows(windows) }
+    let .Some(field) = race.num_umas else { return copy_windows(windows) }
+    let place = match rule {
+        .OrderRate => (field.to_f64() * (arg.to_f64() / 100.0)).round()
+        .OrderInTop(rate) => (rate * field.to_f64()).round()
+        .OrderOutOfTop(rate) => (rate * field.to_f64()).round()
+        _ => arg.to_f64()
+    }
+    // `==1` on a top or out-of-top rule asks the same as a comparison against the cut-off place,
+    // except that one failing phase rules out every later one.
+    let cumulative = rule is .OrderInTop(_) || rule is .OrderOutOfTop(_)
+    let asked = if rule is .OrderInTop(_) { Cmp.Lte } else if rule is .OrderOutOfTop(_) { Cmp.Gte } else { cmp }
+    for r in ranges {
+        let valid = match asked {
+            .Eq => true
+            .Neq => true
+            .Lt => 1 <= r.0 && r.0 <= r.1
+            .Lte => 1 <= r.0 && r.0 <= r.1
+            .Gt => r.0 <= r.1 && r.1 <= field
+            .Gte => r.0 <= r.1 && r.1 <= field
+        }
+        need(valid, "Invalid order range")?
+    }
+    let kept: Vec<Window> = []
+    for phase in PHASES {
+        let lo = ranges[phase.index()].0.to_f64()
+        let hi = ranges[phase.index()].1.to_f64()
+        let possible = match asked {
+            .Eq => place >= lo && place <= hi
+            .Neq => lo != hi || lo != place
+            .Lt => lo < place
+            .Lte => lo <= place
+            .Gt => place < hi
+            .Gte => place <= hi
+        }
+        if !possible {
+            if cumulative { break }
+            continue
+        }
+        let w = Window { start: phase_start(course.distance, phase), end: phase_end(course.distance, phase) }
+        let joined = false
+        if !kept.is_empty() {
+            let last = kept.len() - 1
+            if kept[last].end >= w.start {
+                kept[last].end = w.end
+                joined = true
+            }
+        }
+        if !joined { kept.push(w) }
+    }
+    clip_each(windows, kept)
+}
+
+/// The stretch a `==` geometry rule allows.
+priv fn geometry(rule: Rule, arg: i64, course: CourseData) -> Vec<Window> fails { ConditionError } {
+    let length = course.distance
+    match rule {
+        .AllCorners => {
+            need(arg == 1, "must be all_corner_random==1")?
+            [corner_window(c) for c in course.corners]
+        }
+        .CornerRandom => {
+            need_sorted_corners(course)?
+            let at = course.corners.len().to_i64() + arg - 5
+            if at < 0 { return [] }
+            [corner_window(course.corners[at.to_u64()])]
+        }
+        .FinalCorner => {
+            need(arg == 0 || arg == 1, "must be is_finalcorner==0 or ==1")?
+            need_sorted_corners(course)?
+            if course.corners.is_empty() { return [] }
+            let start = course.corners[course.corners.len() - 1].start
+            [if arg == 1 { Window { start, end: length } } else { Window { start: 0.0, end: start } }]
+        }
+        .FinalCornerLaterHalf => {
+            need(arg == 1, "must be is_finalcorner_laterhalf==1")?
+            need_sorted_corners(course)?
+            if course.corners.is_empty() { return [] }
+            let c = course.corners[course.corners.len() - 1]
+            [Window { start: (c.start + c.start + c.length) / 2.0, end: c.start + c.length }]
+        }
+        .FinalCornerRandom => {
+            need(arg == 1, "must be is_finalcorner_random==1")?
+            need_sorted_corners(course)?
+            if course.corners.is_empty() { return [] }
+            [corner_window(course.corners[course.corners.len() - 1])]
+        }
+        .LastStraight => {
+            need(arg == 1, "must be is_last_straight==1")?
+            need_sorted_straights(course)?
+            if course.straights.is_empty() { return [] }
+            let s = course.straights[course.straights.len() - 1]
+            [Window { start: s.start, end: s.end }]
+        }
+        .LastStraightEntry => {
+            need(arg == 1, "must be is_last_straight_onetime==1")?
+            need_sorted_straights(course)?
+            if course.straights.is_empty() { return [] }
+            let s = course.straights[course.straights.len() - 1]
+            [Window { start: s.start, end: s.start + 10.0 }]
+        }
+        .LastStraightRandom => {
+            need(arg == 1, "must be last_straight_random==1")?
+            need_sorted_straights(course)?
+            straight_windows(course)
+        }
+        .StraightFront => {
+            need(arg == 1 || arg == 2, "frontType must be 1 or 2")?
+            [Window { start: s.start, end: s.end } for s in course.straights if s.front_type.to_i64() == arg]
+        }
+        .StraightRandom => {
+            need(arg == 1, "must be straight_random==1")?
+            straight_windows(course)
+        }
+        .Slope => {
+            need(arg >= 0 && arg <= 2, "slopeType must be 0, 1, or 2")?
+            need(course.slopes_sorted(), "course slopes must be sorted by slope start")?
+            slope_type_windows(arg, course)
+        }
+        .UpSlope => {
+            need(arg == 1, "must be up_slope_random==1")?
+            slope_windows(course, true)
+        }
+        .DownSlope => {
+            need(arg == 1, "must be down_slope_random==1")?
+            slope_windows(course, false)
+        }
+        .UpSlopeLaterHalf => {
+            need(arg == 1, "must be up_slope_random_later_half==1")?
+            clip(slope_windows(course, true), Window { start: length / 2.0, end: length })
+        }
+        .DistanceRateAfter => [Window { start: length * arg.to_f64() / 100.0, end: length }]
+        .Furlong => [Window { start: arg.to_f64() * 200.0, end: (arg.to_f64() + 1.0) * 200.0 }]
+        .PhaseCorner => {
+            let phase = phase_of(arg)?
+            let from = phase_start(length, phase)
+            let to = phase_end(length, phase)
+            let out: Vec<Window> = []
+            for c in course.corners {
+                let end = c.start + c.length
+                if (c.start >= from && c.start < to) || (end >= from && end < to) {
+                    out.push(Window { start: std.f64.max(c.start, from), end: std.f64.min(end, to) })
+                }
+            }
+            out
+        }
+        _ => {
+            // What is left takes part of a phase, sometimes only its straights.
+            let phase = phase_of(arg)?
+            let from = phase_start(length, phase)
+            let to = phase_end(length, phase)
+            match rule {
+                .PhaseFirst(parts) => [Window { start: from, end: from + (to - from) / parts }]
+                .PhaseLaterHalf => [Window { start: (from + to) / 2.0, end: to }]
+                .PhaseStraight => clip(straight_windows(course), Window { start: from, end: to })
+                .PhaseFirstHalfStraight => clip(straight_windows(course), Window { start: from, end: (from + to) / 2.0 })
+                .PhaseLaterHalfStraight => clip(straight_windows(course), Window { start: (from + to) / 2.0, end: to })
+                _ => [Window { start: from, end: to }]
+            }
+        }
+    }
+}
+
+/// The stretch `phase <cmp> arg` allows.
+priv fn phase_window(cmp: Cmp, arg: i64, course: CourseData, race: RaceParameters) -> Window fails { ConditionError } {
+    if cmp == .Neq { fail ConditionError.Unsupported }
+    let length = course.distance
+    let phase = phase_of(arg)?
+    match cmp {
+        .Lt => {
+            need(arg > 0, "phase == 0")?
+            Window { start: 0.0, end: phase_start(length, phase) }
+        }
+        .Lte => Window { start: 0.0, end: phase_end(length, phase) }
+        .Gt => {
+            need(arg < 3, "phase > 2")?
+            Window { start: phase_start(length, phase_of(arg + 1)?), end: length }
+        }
+        .Gte => Window { start: phase_start(length, phase), end: length }
+        _ => {
+            let overrun: f64 = 0.0
+            if race.skill_id is .Some(id) {
+                for special in PHASE_OVERRUN_SKILLS { if special == id { overrun = PHASE_OVERRUN_METERS } }
+            }
+            Window { start: phase_start(length, phase), end: phase_end(length, phase) + overrun }
+        }
+    }
+}
+
+/// Whether a yes-or-no rule about the race holds.
+priv fn race_check(
+    rule: Rule, cmp: Cmp, arg: i64, course: CourseData, who: EvalRunner, race: RaceParameters,
+) -> bool fails { ConditionError } {
+    let negate = cmp == .Neq
+    match rule {
+        .DistanceType => {
+            if cmp != .Eq && cmp != .Neq { fail ConditionError.Unsupported }
+            let .Some(want) = DistanceType.from_code(arg.to_i32()) else {
+                fail ConditionError.Invalid("invalid distance type")
+            }
+            (course.distance_type == want) != negate
+        }
+        .DirtGrade => {
+            if cmp != .Eq && cmp != .Neq { fail ConditionError.Unsupported }
+            need(arg == 1, if negate { "must be is_dirtgrade!=1" } else { "must be is_dirtgrade==1" })?
+            let listed = false
+            for track in DIRT_GRADE_TRACKS { if track == course.race_track_id { listed = true } }
+            listed != negate
+        }
+        .Abroad => {
+            if cmp != .Eq && cmp != .Neq { fail ConditionError.Unsupported }
+            need(arg == 0 || arg == 1, if negate { "must be is_abroad!=0 or !=1" } else { "must be is_abroad==0 or ==1" })?
+            (course.is_abroad == (arg == 1)) != negate
+        }
+        .BasisDistance => {
+            if cmp != .Eq { fail ConditionError.Unsupported }
+            need(arg == 0 || arg == 1, "must be is_basis_distance==0 or ==1")?
+            std.f64.min(course.distance % 400.0, 1.0) != arg.to_f64()
+        }
+        .RunningStyle => {
+            if cmp != .Eq { fail ConditionError.Unsupported }
+            need(arg >= 1 && arg <= 5, "invalid strategy")?
+            let .Some(want) = Strategy.from_code(arg.to_i32()) else { fail ConditionError.Invalid("invalid strategy") }
+            strategy_matches(who.strategy, want)
+        }
+        _ => {
+            if cmp != .Eq { fail ConditionError.Unsupported }
+            let .Some(owners) = race.owners_of("$arg") else { return true }
+            owners > 0
+        }
+    }
+}
+
+/// Applies `condition <cmp> arg` to `windows`.
+pub fn Condition.narrow(
+    c: Condition, cmp: Cmp, arg: i64, windows: [Window],
+    course: CourseData, who: EvalRunner, race: RaceParameters, resolution: Resolution,
+) -> Narrowed fails { ConditionError } {
+    if resolution == .Dynamic && c.live is .Some(metric) {
+        return Narrowed {
+            windows: copy_windows(windows)
+            live: .Some(.Check { metric, cmp, arg: arg.to_f64() })
+        }
+    }
+    let amount = arg.to_f64()
+    let length = course.distance
+    let eq = cmp == .Eq
+    match c.rule {
+        .Pass => Narrowed { windows: copy_windows(windows) }
+        .Fact(fact) => {
+            let ok = true
+            if fact_value(fact, course, who, race) is .Some(value) { ok = cmp.holds(value, amount) }
+            Narrowed { windows: if ok { copy_windows(windows) } else { [] } }
+        }
+        .Live { metric, allow, scale } => {
+            if !allows(allow, cmp) { fail ConditionError.Unsupported }
+            live_check(copy_windows(windows), metric, cmp, amount / scale)
+        }
+        .AccumulateTime => {
+            if cmp != .Gte { fail ConditionError.Unsupported }
+            live_check(after_seconds(windows, amount, course), .Time, .Gte, amount)
+        }
+        .AfterSeconds => {
+            if cmp != .Gte { fail ConditionError.Unsupported }
+            Narrowed { windows: after_seconds(windows, amount, course) }
+        }
+        .RandomLot => {
+            if !eq { fail ConditionError.Unsupported }
+            live_check(copy_windows(windows), .RandomLot, .Lt, amount)
+        }
+        .UsedSkill => {
+            if !eq { fail ConditionError.Unsupported }
+            Narrowed { windows: copy_windows(windows), live: .Some(.UsedSkill { id: "$arg" }) }
+        }
+        .UsedThisSkill => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be is_activate_other_skill_detail==1")?
+            let live: Live = if race.skill_id is .Some(id) { .UsedSkill { id: id.clone() } } else { .Never }
+            Narrowed { windows: copy_windows(windows), live: .Some(move live) }
+        }
+        .AnySkillUsed => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be is_activate_any_skill==1")?
+            live_check(copy_windows(windows), .SkillsUsed, .Gt, 0.0)
+        }
+        .HealUsed => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be is_activate_heal_skill==1")?
+            live_check(copy_windows(windows), .HealsUsed, .Gt, 0.0)
+        }
+        .HpEmpty => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be is_hp_empty_onetime==1")?
+            live_check(copy_windows(windows), .HasHp, .Eq, 0.0)
+        }
+        .BadStart => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 0 || arg == 1, "must be is_badstart==0 or ==1")?
+            live_check(copy_windows(windows), .StartDelay, if arg == 1 { .Gt } else { .Lte }, LATE_START_DELAY_SECONDS)
+        }
+        // A good start is the absence of a late one.
+        .GoodStart => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 0 || arg == 1, "must be is_goodstart==0 or ==1")?
+            live_check(copy_windows(windows), .StartDelay, if arg == 1 { .Lte } else { .Gt }, LATE_START_DELAY_SECONDS)
+        }
+        // Lanes are measured from the inner fence, so a runner is on the inner side while it sits in
+        // the inner half of the course. The half-width split is an assumption: no source pins the
+        // game's boundary, and the data only ever compares against 0.
+        .LaneType => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 0 || arg == 1, "must be lane_type==0 or ==1")?
+            live_check(copy_windows(windows), .Lane, if arg == 0 { .Lte } else { .Gt }, course.course_width / 2.0)
+        }
+        .LastSpurt => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be is_lastspurt==1")?
+            live_check(clip(windows, from_late_race(length)), .LastSpurt, .Eq, 1.0)
+        }
+        .LastSpurtCase => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg >= 1 && arg <= 3, "lastspurt case must be 1-3")?
+            let metric: Metric = if arg == 1 { .DelayedSpurt } else if arg == 2 { .FullSpurt } else { .LastSpurt }
+            live_check(clip(windows, from_late_race(length)), metric, .Eq, if arg == 3 { 0.0 } else { 1.0 })
+        }
+        .OrderPlace => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+        .OrderRate => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+        .OrderInTop(_) => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be order_rate_inXX_continue==1")?
+            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+        }
+        .OrderOutOfTop(_) => {
+            if !eq { fail ConditionError.Unsupported }
+            need(arg == 1, "must be order_rate_outXX_continue==1")?
+            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+        }
+        .RushSections => {
+            let section = length / 24.0
+            Narrowed { windows: clip(windows, Window { start: 2.0 * section, end: 9.0 * section }) }
+        }
+        .Corner => {
+            if cmp != .Eq && cmp != .Neq { fail ConditionError.Unsupported }
+            need_sorted_corners(course)?
+            let corners = numbered_corners(arg, course)
+            Narrowed { windows: if eq { clip_each(windows, corners) } else { subtract_windows(windows, corners) } }
+        }
+        .AfterFinalCorner => {
+            if cmp != .Gte { fail ConditionError.Unsupported }
+            need_sorted_corners(course)?
+            if course.corners.is_empty() { return Narrowed { windows: [] } }
+            let start = course.corners[course.corners.len() - 1].start
+            Narrowed { windows: clip(windows, Window { start, end: length }) }
+        }
+        .LastStraightBattle => {
+            if cmp != .Gt { fail ConditionError.Unsupported }
+            need_sorted_straights(course)?
+            if course.straights.is_empty() { return Narrowed { windows: [] } }
+            let s = course.straights[course.straights.len() - 1]
+            Narrowed { windows: clip(windows, Window { start: s.start, end: s.end }) }
+        }
+        .FromLateRace => {
+            if cmp != .Gte { fail ConditionError.Unsupported }
+            Narrowed { windows: clip(windows, from_late_race(length)) }
+        }
+        .WithinMidRace => {
+            if cmp != .Gte { fail ConditionError.Unsupported }
+            Narrowed { windows: clip(windows, Window { start: phase_start(length, .MidRace), end: phase_end(length, .MidRace) }) }
+        }
+        .DistanceRate => {
+            let at = length * amount / 100.0
+            match cmp {
+                .Lte => Narrowed { windows: clip(windows, Window { start: 0.0, end: at }) }
+                .Gte => Narrowed { windows: clip(windows, Window { start: at, end: length }) }
+                _ => fail ConditionError.Unsupported
+            }
+        }
+        .RemainDistance => {
+            let at = length - amount
+            match cmp {
+                .Eq => Narrowed { windows: clip(windows, Window { start: at, end: at + 1.0 }) }
+                .Lte => Narrowed { windows: clip(windows, Window { start: at, end: length }) }
+                .Gte => Narrowed { windows: clip(windows, Window { start: 0.0, end: at }) }
+                _ => fail ConditionError.Unsupported
+            }
+        }
+        .Phase => Narrowed { windows: clip(windows, phase_window(cmp, arg, course, race)?) }
+        .DistanceType => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        .BasisDistance => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        .DirtGrade => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        .RunningStyle => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        .Abroad => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        .ExistsSkill => yes_no(c.rule, cmp, arg, windows, course, who, race)?
+        _ => {
+            if !eq { fail ConditionError.Unsupported }
+            Narrowed { windows: clip_each(windows, geometry(c.rule, arg, course)?) }
+        }
+    }
+}
+
+priv fn from_late_race(length: f64) -> Window { Window { start: phase_start(length, .LateRace), end: length } }
+
+priv fn yes_no(
+    rule: Rule, cmp: Cmp, arg: i64, windows: [Window], course: CourseData, who: EvalRunner, race: RaceParameters,
+) -> Narrowed fails { ConditionError } {
+    Narrowed { windows: if race_check(rule, cmp, arg, course, who, race)? { copy_windows(windows) } else { [] } }
+}
+
+priv fn live_check(move windows: Vec<Window>, metric: Metric, cmp: Cmp, arg: f64) -> Narrowed {
+    Narrowed { windows, live: .Some(.Check { metric, cmp, arg }) }
+}

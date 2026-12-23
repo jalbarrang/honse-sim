@@ -1,0 +1,135 @@
+namespace honse_tasks
+
+const PACKAGES: [str; 5] = ["honse-sim", "honse-sim-wire", "honse-sim-wasm", "honse-sim-accuracy", "honse-sim-tasks"]
+const GIT_CLIFF_VERSION: str = "2.13.1"
+
+/// Finds the version in a `package.blood`: where it starts and ends.
+priv fn version_span(manifest: str) -> Option<(u64, u64)> {
+    let key = "\n    version: \""
+    let .Some(at) = position(manifest, key, 0) else { return .None }
+    let start = at + key.len()
+    let .Some(end) = position(manifest, "\"", start) else { return .None }
+    .Some((start, end))
+}
+
+priv fn manifest_of(name: str) -> str { "$name/package.blood" }
+
+priv fn package_version(name: str) -> str needs { std.sys.Fs } fails { TaskError } {
+    let manifest = read_file(manifest_of(name))?
+    let .Some(span) = version_span(manifest) else { fail TaskError { message: "$name has no version" } }
+    manifest[span.0..span.1].clone()
+}
+
+/// `1.2.3` or `1.2.3-beta.1`: no `v`, no build metadata, no leading zeros.
+priv fn is_release_version(text: str) -> bool {
+    let core: str = text.clone()
+    if position(text, "-", 0) is .Some(dash) {
+        let tail = text[dash + 1..text.len()]
+        if tail.is_empty() { return false }
+        for i in 0..tail.len() {
+            let b = tail.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return false }
+        }
+        core = text[0..dash].clone()
+    }
+    let parts = core.split(".")
+    parts.len() == 3 && parts.all() { p =>
+        !p.is_empty() && (p == "0" || p.byte(0) != '0') && std.bytes.of_str(p).all() { b => b >= '0' && b <= '9' }
+    }
+}
+
+/// The version every package carries. Fails when they differ.
+pub fn shared_version() -> str needs { std.sys.Fs } fails { TaskError } {
+    let version = package_version(PACKAGES[0])?
+    check_versions(version)?
+    version
+}
+
+priv fn check_versions(version: str) needs { std.sys.Fs } fails { TaskError } {
+    for name in PACKAGES {
+        let found = package_version(name)?
+        if found != version { fail TaskError { message: "$name has version $found, expected $version" } }
+    }
+}
+
+pub fn validate_version(version: str) needs { std.sys.Fs, std.sys.Stdio } fails { TaskError } {
+    if !is_release_version(version) {
+        fail TaskError { message: "a release version is SemVer without a v prefix or build metadata: $version" }
+    }
+    check_versions(version)?
+    say("Release version $version matches every package")?
+}
+
+pub fn bump_version() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    if output_of("git", ["status", "--porcelain"])?.stdout != "" {
+        fail TaskError { message: "the working tree must be clean before a version bump" }
+    }
+    if output_of("git-cliff", ["--version"])?.stdout.trim() != "git-cliff $GIT_CLIFF_VERSION" {
+        fail TaskError { message: "git-cliff $GIT_CLIFF_VERSION is required: https://git-cliff.org/docs/installation" }
+    }
+    let current = shared_version()?
+    let bumped = output_of("git-cliff", ["--bumped-version"])?
+    let tag = bumped.stdout.trim()
+    if !is_success(bumped) || !tag.starts_with("v") || !is_release_version(tag[1..tag.len()]) {
+        fail TaskError { message: "git-cliff could not compute the next version: $tag${bumped.stderr}" }
+    }
+    let next = tag[1..tag.len()].clone()
+    if next == current { return say("No version bump is required, this is $current")? }
+    for name in PACKAGES {
+        let manifest = read_file(manifest_of(name))?
+        write_file(manifest_of(name), with_version(manifest, next))?
+    }
+    check_versions(next)?
+    say("Bumped every package from $current to $next. Review the diff, then commit as chore(release): v$next.")?
+}
+
+priv fn with_version(manifest: str, version: str) -> str {
+    let .Some(span) = version_span(manifest) else { return manifest.clone() }
+    "${manifest[0..span.0]}$version${manifest[span.1..manifest.len()]}"
+}
+
+/// The checksum npm shows for a package file.
+priv fn npm_integrity(archive: [u8]) -> str {
+    let digest = std.crypto.sha512(archive)
+    let out: Vec<u8> = [0 for _ in 0..std.enc.base64_encoded_len(digest.len(), .Standard)]
+    let _ = std.enc.base64_encode_into(digest, .Standard, mut out)
+    "sha512-${std.text.from_utf8(out) ?? ""}"
+}
+
+/// Tells the release workflow whether to publish. npm versions never change, so a rerun must skip a
+/// version that is already there, and must stop when that version is a different file.
+pub fn report_npm_state(version: str, archive: str)
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    let bytes = std.sys.Fs.read(archive) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot read $archive" } }
+    let seen = output_of("npm", ["view", "honse-sim@$version", "dist.integrity"])?
+    let published = seen.stdout.trim()
+    let missing = published == "" && (is_success(seen) || seen.stderr.contains("E404"))
+    if !missing && !published.starts_with("sha512-") {
+        fail TaskError { message: "npm version lookup failed: ${seen.stderr}" }
+    }
+    if !missing && published != npm_integrity(bytes) {
+        fail TaskError { message: "npm already has $version, and it is a different file" }
+    }
+    let line = "npm_exists_exact=${!missing}"
+    say(line)?
+    if std.sys.Env.var("GITHUB_OUTPUT") is .Some(path) {
+        let before = if std.sys.Fs.exists(path) ?? false { read_file(path)? } else { "" }
+        write_file(path, "$before$line\n")?
+    }
+}
+
+test "release versions" {
+    for good in ["0.30.0", "1.2.3-beta.1", "10.0.0"] { assert is_release_version(good) }
+    for bad in ["v1.2.3", "1.2", "1.02.3", "1.2.3+build", "1.2.3-", "1..3", ""] { assert !is_release_version(bad) }
+}
+
+test "a bump changes only the version" {
+    let manifest = "Package {\n    name: \"a\"\n    version: \"1.2.3\"\n    src: \"blood\"\n}\n"
+    assert with_version(manifest, "2.0.0") == manifest.replace("1.2.3", "2.0.0")
+}
+
+test "integrity is what npm prints" {
+    // printf abc | openssl dgst -sha512 -binary | base64
+    assert npm_integrity(std.bytes.of_str("abc"))
+        == "sha512-3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
+}

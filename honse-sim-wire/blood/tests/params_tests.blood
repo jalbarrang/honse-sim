@@ -1,0 +1,141 @@
+namespace honse_wire
+
+const RUNNER: str = """
+{"outfitId":"100302","name":"Subject","mood":2,"strategy":1,
+ "aptitudes":{"distance":0,"strategy":1,"surface":1},
+ "stats":{"speed":1200,"stamina":900,"power":1000,"guts":500,"wit":900},
+ "skills":SKILLS}
+"""
+
+const PARAMS: str = """
+{"course":{"courseId":1,"raceTrackId":10101,"distance":2000,"distanceType":3,"surface":1,"turn":1,
+ "courseSetStatus":[],"corners":[],"straights":[],"slopes":[],"laneMax":10,"courseWidth":30,"horseLane":1.5,
+ "laneChangeAcceleration":0,"laneChangeAccelerationPerFrame":0,"maxLaneDistance":0,"moveLanePoint":0},
+ "parameters":{"ground":1,"weather":1,"season":1,"timeOfDay":2,"grade":100},
+ "nsamples":2,"masterSeed":7,"runners":[RUNNER,RUNNER]}
+"""
+
+const SKILL: str = """
+[{"skillId":"201601","rarity":1,"alternatives":[{"baseDuration":30000,"condition":"phase>=2",
+  "effects":[{"modifier":3500,"target":1,"type":27}]}]}]
+"""
+
+priv fn from_json(text: str) -> Value fails { std.json.Bad } { value_from_json(std.json.Cursor.new(std.bytes.of_str(text)))? }
+
+priv fn params_with(skills: str) -> str { PARAMS.replace("RUNNER", RUNNER.replace("SKILLS", skills)) }
+
+/// What the engine says about a request, or "" when it takes it.
+priv fn fault_of(text: str) -> str fails { std.json.Bad } {
+    let v = from_json(text)?
+    let result = try read_setup(v)
+    if result is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "a plain request gets the documented defaults" {
+    let v = from_json(params_with(SKILL))?
+    let setup = read_setup(v)?
+    assert setup.runners.len() == 2
+    assert setup.runners[0].skills[0].level == 1
+    assert setup.settings.position_keep_mode == 2
+    assert setup.settings.health_system && setup.settings.wit_checks
+    assert read_dueling_rates(v)?.runaway == 10.0
+    assert read_sampling(v)?.indices.is_none()
+    assert read_fill_to(v)?.is_none()
+}
+
+test "a code nobody knows is refused by name" {
+    let good = params_with(SKILL)
+    assert fault_of(good)? == ""
+    assert fault_of(good.replace("\"surface\":1,\"turn\"", "\"surface\":9,\"turn\""))? == "invalid surface code: 9"
+    assert fault_of(good.replace("\"ground\":1", "\"ground\":9"))? == "invalid ground code: 9"
+    assert fault_of(good.replace("\"mood\":2", "\"mood\":9"))? == "invalid mood code: 9"
+    assert fault_of(good.replace("\"rarity\":1", "\"rarity\":9"))? == "invalid rarity code: 9"
+    assert fault_of(good.replace("\"rarity\":1", "\"rarity\":1,\"level\":11"))? == "invalid skill level code: 11"
+    assert fault_of(good.replace("\"courseId\":1,", ""))? == "missing field `courseId`"
+}
+
+test "only a recovery can be random" {
+    let usage = params_with(SKILL.replace("\"type\":27", "\"type\":27,\"valueUsage\":8"))
+    assert fault_of(usage)? == "skill 201601 alternative 0 effect 0: value usage 8 is invalid for effect type 27"
+    assert fault_of(usage.replace("\"type\":27", "\"type\":9"))? == ""
+}
+
+test "an injected debuff cannot ask about its caster" {
+    let entry = "\"injectedDebuffs\":[{\"position\":500,\"skill\":${SKILL.trim()[1..SKILL.trim().len() - 1]}}],\"mood\""
+    let text = params_with("[]").replace("\"mood\"", entry)
+    assert fault_of(text)? == ""
+    let asks = text.replace("\"type\":27", "\"type\":27,\"valueUsage\":14")
+    assert fault_of(asks)? == "injected debuff 201601 alternative 0 effect 0: value usage 14 requires caster context and cannot be injected"
+}
+
+test "fillTo wins over the older fillMobs" {
+    assert read_fill_to(from_json("{\"fillMobs\":true}")?)? == .Some(9)
+    assert read_fill_to(from_json("{\"fillMobs\":true,\"fillTo\":12}")?)? == .Some(12)
+    assert read_fill_to(from_json("{\"fillMobs\":false}")?)?.is_none()
+}
+
+test "a budget needs real stats and a real distance" {
+    let good = """
+    {"distance":2400,"surface":1,"ground":1,"strategy":3,"mood":0,"distanceAptitude":1,"strategyAptitude":1,
+     "stats":{"speed":1200,"stamina":1200,"power":1000,"guts":600,"wit":1000}}
+    """
+    let input = read_budget(from_json(good)?)?
+    assert input.heal_basis_points == 0.0 && input.status_modifier == 1.0
+    let no_guts = try read_budget(from_json(good.replace("\"guts\":600", "\"guts\":0"))?)
+    assert if no_guts is .Err(e) { e.message == "guts must be at least 1, got 0" } else { false }
+    assert (try read_budget(from_json(good.replace("2400", "0"))?)).is_err()
+}
+
+/// Writes a value and reads it back, as the loader does.
+priv fn reread(o: Out) -> Value fails { CallError } {
+    let r = std.bytes.Reader.new(o.bytes.view_of())
+    read_value(mut r)?
+}
+
+test "a report names every lost effect by where it was sent" {
+    let pool = """
+    [{"skillId":"1","rarity":99,"level":0,"alternatives":[{"baseDuration":0,"condition":"","effects":[
+       {"modifier":1,"target":55,"type":27},{"modifier":1,"target":1,"type":999},{"modifier":1,"target":1,"type":27}]}]},
+     {"skillId":"2","rarity":1,"alternatives":[{"baseDuration":0,"condition":"","effects":[{"modifier":1,"target":1,"type":999}]}]},
+     {"skillId":"3","rarity":1,"alternatives":[{"baseDuration":0,"condition":"","effects":[{"modifier":1,"target":1,"type":27}]}]}]
+    """
+    let out = Out {}
+    write_support_report(mut out, read_skill_pool(from_json(pool)?)?)
+    let rows = reread(out)?.as_list() { x =>
+        let drops = x.list("droppedEffects") { d => "${d.field("effectIndex")?.as_i32()?} ${d.field("reason")?.as_text()?} ${d.field("value")?.as_i32()?}" }?
+        "${x.field("skillId")?.as_text()?}: ${std.text.join(drops, ", ")} ${x.field("fullyUnmodeled")?.as_bool()?}"
+    }?
+    assert rows == ["1: 0 unmodeledTarget 55, 1 unmodeledEffectType 999 false", "2: 0 unmodeledEffectType 999 true"]
+}
+
+test "numbers and seeds cross without losing a bit" {
+    let out = Out {}
+    out.list(3)
+    out.f64(0.1)
+    out.u64(12)
+    out.u64(18446744073709551615)
+    let back = reread(out)?.as_list() { x => x.clone() }?
+    assert back[0].as_f64()? == 0.1
+    assert back[1].as_u64()? == 12
+    assert back[2].as_u64()? == 18446744073709551615
+}
+
+test "bytes that stop early are refused" (seed: u64) {
+    let out = Out {}
+    write_budget(mut out, honse.stamina_budget(read_budget(from_json("""
+    {"distance":2400,"surface":1,"ground":1,"strategy":3,"mood":0,"distanceAptitude":1,"strategyAptitude":1,
+     "stats":{"speed":1200,"stamina":1200,"power":1000,"guts":600,"wit":1000}}
+    """)?)?))
+    let cut = seed * 37 % out.bytes.len()
+    let r = std.bytes.Reader.new(out.bytes.view_of()[0..cut])
+    assert (try read_value(mut r)).is_err()
+}
+
+test "a packed replay has the length its header says" {
+    let setup = read_setup(from_json(params_with("[]"))?)?
+    let replay = honse.run_race_replay(move setup, 7, 0)?
+    let bytes = encode_replay(replay)
+    let events: u64 = 0
+    for e in replay.events { events += 2 + 6 + 4 * e.params.len() }
+    assert bytes.len() == 36 + replay.frames.len() * (4 + 12 * 2) + 4 + 31 * 2 + 4 + 4 + events
+}

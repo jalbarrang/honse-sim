@@ -1,0 +1,87 @@
+namespace honse
+
+// Races and skills the tests share.
+
+/// A flat course with no corners, straights or slopes.
+pub fn plain_course(distance: f64) -> CourseData {
+    CourseData {
+        course_id: 1
+        race_track_id: 10101
+        distance
+        distance_type: if distance > 2400.0 { .Long } else if distance > 1800.0 { .Mid } else { .Mile }
+        surface: .Turf
+        turn: .Clockwise
+        course_set_status: []
+        corners: []
+        straights: []
+        slopes: []
+        lane_max: 10.0
+        course_width: 30.0
+        horse_lane: 1.5
+        lane_change_acceleration: 0.0
+        lane_change_acceleration_per_frame: 0.0
+        max_lane_distance: 0.0
+        move_lane_point: 0.0
+    }
+}
+
+/// 2400m with four corners, three straights, a climb and a descent.
+pub fn full_course() -> CourseData {
+    let c = plain_course(2400.0)
+    c.distance_type = .Long
+    c.corners = [Corner { start: s, length: 200.0 } for s in [600.0f64, 1000.0, 1700.0, 2000.0]]
+    c.straights = [
+        Straight { start: 0.0, end: 600.0, front_type: 1 },
+        Straight { start: 1200.0, end: 1700.0, front_type: 2 },
+        Straight { start: 2200.0, end: 2400.0, front_type: 1 },
+    ]
+    c.slopes = [
+        Slope { start: 300.0, length: 100.0, slope: 1.0 },
+        Slope { start: 1500.0, length: 100.0, slope: -1.0 },
+    ]
+    c
+}
+
+pub fn fair_weather(ground: GroundCondition, num_umas: Option<u32>) -> RaceParameters {
+    RaceParameters { ground, weather: .Sunny, season: .Spring, time_of_day: .Midday, grade: .G1, num_umas }
+}
+
+pub fn plain_runner(name: str, strategy: Strategy) -> CreateRunner {
+    CreateRunner {
+        outfit_id: "100302"
+        name: name.clone()
+        mood: .Great
+        strategy
+        aptitudes: RunnerAptitudes { distance: .A, strategy: .A, surface: .A }
+        stats: StatLine { speed: 1200, stamina: 900, power: 1000, guts: 500, wit: 900 }
+    }
+}
+
+pub fn simple_skill(id: str, condition: str, effect_type: i32, modifier: f64, target: SkillTarget) -> Skill {
+    Skill {
+        skill_id: id.clone()
+        rarity: .White
+        alternatives: [Alternative {
+            base_duration: 30000.0, condition: condition.clone(), effects: [RawEffect { modifier, target, effect_type }],
+        }]
+    }
+}
+
+pub fn field_of(styles: [Strategy]) -> Vec<CreateRunner> { [plain_runner("runner ${i + 1}", styles[i]) for i in 0..styles.len()] }
+
+pub fn setup_of(move course: CourseData, move runners: Vec<CreateRunner>) -> RaceSetup {
+    let n = runners.len().to_u32()
+    RaceSetup {
+        course: move course
+        parameters: fair_weather(.Firm, .Some(n))
+        settings: SimulationSettings {}
+        runners: move runners
+    }
+}
+
+pub fn run_round(mut race: Race, seed: u64) {
+    race.prepare_round(seed, 0)
+    while !race.is_over() { race.tick(TICK_SECONDS) }
+}
+
+pub fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }

@@ -1,0 +1,13 @@
+Package {
+    name: "honse_wasm"
+    version: "0.30.0"
+    src: "blood"
+    deps: [
+        Dep { name: "honse", source: .Path { path: "../honse-sim" } },
+        Dep { name: "honse_wire", source: .Path { path: "../honse-sim-wire" } },
+    ]
+    ffi: Ffi {
+        symbols: ["honse_call", "honse_reply", "honse_event"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

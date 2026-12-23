@@ -1,0 +1,262 @@
+namespace honse_wasm
+
+/// The loader's side of a call.
+extern service Host {
+    /// Hands over the result of the running call: a status byte (0 done, 1 failed), then a value.
+    fn reply(bytes: [u8]) = "honse_reply";
+    /// Tells the caller about a race while it runs.
+    fn event(kind: u32, bytes: [u8]) = "honse_event";
+}
+
+const DONE: u8 = 0
+const FAILED: u8 = 1
+
+// Kinds of event, and the bit that asks for each.
+const ROUND_START: u32 = 0
+const BEFORE_TICK: u32 = 1
+const AFTER_RUNNER_TICK: u32 = 2
+const RUNNER_FINISHED: u32 = 3
+const ROUND_END: u32 = 4
+
+/// The one entry point. `name` is a function of the npm package, `input` the list of its arguments.
+/// Nothing is kept between calls: a JavaScript object that has state holds it as bytes and sends it
+/// back.
+@export("honse_call")
+pub fn honse_call(name: [u8], input: [u8]) needs { Host } {
+    let out = honse_wire.Out {}
+    out.bytes.push_byte(DONE)
+    let result = try answer(std.text.from_utf8_lossy(name), input, mut out)
+    if result is .Err(e) {
+        out.bytes.clear()
+        out.bytes.push_byte(FAILED)
+        out.text(e.message)
+    }
+    Host.reply(out.bytes.view_of())
+}
+
+/// Turns an engine error into words.
+priv fn said<T>(move result: Result<T, honse.SimError>) -> T fails { honse_wire.CallError } {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => fail honse_wire.CallError { message: e.message() }
+    }
+}
+
+priv fn argument(args: [honse_wire.Value], at: u64) -> view honse_wire.Value from { args } fails { honse_wire.CallError } {
+    if at >= args.len() { fail honse_wire.CallError { message: "missing argument $at" } }
+    args[at]
+}
+
+priv fn answer(name: str, input: [u8], mut out: honse_wire.Out) needs { Host } fails { honse_wire.CallError } {
+    let reader = std.bytes.Reader.new(input)
+    let .List(args) = honse_wire.read_value(mut reader)? else { fail honse_wire.broken() }
+    match name {
+        "runRaceSim" => {
+            let p = argument(args, 0)?
+            let focus = p.list("focusRunnerIds") { x => x.as_u32()? }?
+            honse_wire.write_race_sim(mut out, said(try honse.run_race_sim(honse_wire.read_setup(p)?, honse_wire.read_sampling(p)?, focus))?)
+        }
+        "runRaceReplay" => {
+            let p = argument(args, 0)?
+            let round = p.field("roundIndex")?.as_u64()?
+            let seed = p.field("masterSeed")?.as_u64()?.wrapping_add(round)
+            out.raw(honse_wire.encode_replay(said(try honse.run_race_replay(honse_wire.read_setup(p)?, seed, round))?))
+        }
+        "runCompare" => {
+            let p = argument(args, 0)?
+            honse_wire.write_rounds(mut out, compare(p, honse_wire.read_sampling(p)?, .Full)?, .Full)
+        }
+        "runPlannerCompare" => {
+            let p = argument(args, 0)?
+            honse_wire.write_rounds(mut out, compare(p, whole_batch(p)?, .Positions)?, .Positions)
+        }
+        "runBasinCompare" => {
+            let p = argument(args, 0)?
+            honse_wire.write_rounds(mut out, compare(p, honse_wire.read_sampling(p)?, .Skills)?, .Skills)
+        }
+        "runContestedCompare" => {
+            let p = argument(args, 0)?
+            honse_wire.write_rounds(mut out, contested_compare(p, honse_wire.read_sampling(p)?)?, .Full)
+        }
+        "runSkillRank" => {
+            let p = argument(args, 0)?
+            let window = honse.EvaluationWindow {
+                start: p.field("windowStart")?.as_f64()?, end: p.field("windowEnd")?.as_f64()?,
+            }
+            let setup = honse_wire.read_rank_setup(p)?
+            let sampling = whole_batch(p)?
+            let rates = honse_wire.read_dueling_rates(p)?
+            let candidates = honse_wire.read_candidates(p)?
+            let ranking = said(try honse.rank_skills(setup, sampling, rates, candidates, window))?
+            honse_wire.write_ranking(mut out, ranking)
+        }
+        "tallyField" => {
+            let p = argument(args, 0)?
+            let summary = honse.CompareSummary.new()
+            said(try summary.observe_field(compare(p, whole_batch(p)?, .Full)?))?
+            out.raw(summary.pack_state())
+        }
+        "tallyContested" => {
+            let p = argument(args, 0)?
+            let summary = honse.CompareSummary.new()
+            said(try summary.observe_field(contested_compare(p, whole_batch(p)?)?))?
+            out.raw(summary.pack_state())
+        }
+        "tallyPaired" => {
+            let p = argument(args, 0)?
+            let summary = honse.CompareSummary.new()
+            tally_paired(p.field("first")?, p.field("second")?, mut summary)?
+            out.raw(summary.pack_state())
+        }
+        "finishTallies" => {
+            let total = honse.CompareSummary.new()
+            let blobs = argument(args, 0)?.as_list() { x => x.as_bytes()? }?
+            for blob in blobs {
+                let .Some(part) = honse.CompareSummary.unpack_state(blob) else { fail honse_wire.broken() }
+                total.merge(part)
+            }
+            honse_wire.write_compare_summary(mut out, total.finish())
+        }
+        "checkBaseline" => {
+            let rounds = honse_wire.read_baseline(argument(args, 0)?)?
+            out.int(rounds.len().to_i64())
+        }
+        "summarizeSkill" => summarize_skill(argument(args, 0)?, argument(args, 1)?, mut out)?
+        "skillPayloads" => skill_payloads(argument(args, 0)?, argument(args, 1)?, mut out)?
+        "summarizePositions" => {
+            let p = argument(args, 1)?
+            let candidate = compare(p, whole_batch(p)?, .Positions)?
+            honse_wire.write_bashin(mut out, said(try honse.bashin_between(honse_wire.read_baseline(argument(args, 0)?)?, candidate))?)
+        }
+        "watchRace" => watch_race(argument(args, 0)?, argument(args, 1)?.as_u32()?, mut out)?
+        "knownConditionTokens" => {
+            let tokens = honse.known_condition_tokens()
+            out.list(tokens.len())
+            for t in tokens { out.text(t) }
+        }
+        "skillSupportReport" => honse_wire.write_support_report(mut out, honse_wire.read_skill_pool(argument(args, 0)?)?)
+        "staminaBudget" => honse_wire.write_budget(mut out, honse.stamina_budget(honse_wire.read_budget(argument(args, 0)?)?))
+        "hpStrategyCoefficient" => out.f64(honse.hp_strategy_coefficient(style_by_id(argument(args, 0)?)?))
+        "maxHp" => {
+            let stamina = argument(args, 0)?.as_f64()?
+            let distance = argument(args, 2)?.as_f64()?
+            out.f64(honse.max_hp(stamina, style_by_id(argument(args, 1)?)?, distance))
+        }
+        "gutsHpBurnMultiplier" => out.f64(honse.guts_hp_burn_multiplier(argument(args, 0)?.as_f64()?))
+        "skillActivationPercent" => out.f64(honse.skill_activation_percent(argument(args, 0)?.as_f64()?))
+        "finishGapMeters" => out.f64(honse.finish_gap_meters(argument(args, 0)?.as_f64()?))
+        "finishMargin" => {
+            if honse.finish_margin(argument(args, 0)?.as_f64()?) is .Some(margin) { out.text(margin) } else { out.undefined() }
+        }
+        _ => fail honse_wire.CallError { message: "the engine has no function `$name`" }
+    }
+}
+
+priv fn style_by_id(v: honse_wire.Value) -> honse.Strategy fails { honse_wire.CallError } {
+    let id = v.as_i32()?
+    let .Some(style) = honse.Strategy.from_code(id) else {
+        fail honse_wire.CallError { message: "unknown strategy id $id; expected 1-5" }
+    }
+    style
+}
+
+/// Every round of the batch, for the calls that ignore `roundIndices`.
+priv fn whole_batch(p: honse_wire.Value) -> honse.Sampling fails { honse_wire.CallError } {
+    let sampling = honse_wire.read_sampling(p)?
+    sampling.indices = .None
+    sampling
+}
+
+priv fn compare(p: honse_wire.Value, sampling: honse.Sampling, detail: honse.Detail) -> Vec<honse.Round> fails { honse_wire.CallError } {
+    let focus = p.optional("focusCount") { x => x.as_u64()? }? ?? 1
+    said(try honse.run_compare(honse_wire.read_setup(p)?, sampling, honse_wire.read_dueling_rates(p)?, focus, detail))?
+}
+
+priv fn contested_compare(p: honse_wire.Value, sampling: honse.Sampling) -> Vec<honse.Round> fails { honse_wire.CallError } {
+    let mob_stat = p.optional("mobStats") { x => x.as_i32()? }?
+    said(try honse.run_contested_compare(honse_wire.read_setup(p)?, sampling, honse_wire.read_fill_to(p)?, mob_stat))?
+}
+
+priv fn tally_paired(first: honse_wire.Value, second: honse_wire.Value, mut summary: honse.CompareSummary) fails { honse_wire.CallError } {
+    let a = whole_batch(first)?
+    let b = whole_batch(second)?
+    if a.nsamples != b.nsamples {
+        fail honse_wire.CallError { message: "a paired compare needs one sample count, got ${a.nsamples} and ${b.nsamples}" }
+    }
+    if a.master_seed != b.master_seed {
+        fail honse_wire.CallError { message: "a paired compare needs one master seed, got ${a.master_seed} and ${b.master_seed}" }
+    }
+    said(try summary.observe_paired(compare(first, a, .Full)?, compare(second, b, .Full)?))?
+}
+
+/// Runs the tracked side of a skill comparison.
+priv fn tracked_rounds(p: honse_wire.Value, indices: Option<Vec<u64>>) -> Vec<honse.Round> fails { honse_wire.CallError } {
+    let inner = p.field("params")?
+    let sampling = whole_batch(inner)?
+    sampling.indices = indices.clone()
+    compare(inner, sampling, .Skills)?
+}
+
+priv fn summarize_skill(baseline: honse_wire.Value, p: honse_wire.Value, mut out: honse_wire.Out) fails { honse_wire.CallError } {
+    let tracking = honse_wire.read_tracking(p)?
+    let base = honse_wire.read_baseline(baseline)?
+    let tracked = tracked_rounds(p, .None)?
+    if base.len() != tracked.len() {
+        fail honse_wire.CallError { message:
+            "the baseline holds ${base.len()} rounds but the tracked run produced ${tracked.len()}",
+        }
+    }
+    let summary = honse.SkillCompareSummary {}
+    for i in 0..base.len() {
+        said(try summary.observe(base[i], tracked[i], tracking.skill_id, tracking.fallback, tracking.window))?
+    }
+    honse_wire.write_skill_summary(mut out, summary)
+}
+
+priv fn skill_payloads(baseline: honse_wire.Value, p: honse_wire.Value, mut out: honse_wire.Out) fails { honse_wire.CallError } {
+    let tracking = honse_wire.read_tracking(p)?
+    let base = honse_wire.read_baseline(baseline)?
+    let tracked = tracked_rounds(p, .Some(tracking.rounds.clone()))?
+    out.list(tracked.len())
+    for i in 0..tracked.len() {
+        let index = tracking.rounds[i]
+        if index >= base.len() {
+            fail honse_wire.CallError { message: "round $index is outside the ${base.len()}-round baseline" }
+        }
+        honse_wire.write_payload(mut out, said(try honse.skill_run_payload(base[index], tracked[i], tracking.skill_id, tracking.fallback))?)
+    }
+}
+
+/// Runs races and reports each step. `wanted` has a bit for every event someone listens to.
+priv fn watch_race(p: honse_wire.Value, wanted: u32, mut out: honse_wire.Out) needs { Host } fails { honse_wire.CallError } {
+    let sampling = whole_batch(p)?
+    let race = honse_wire.read_setup(p)?.build(.Contested)
+    let result = honse.RaceSimResult {}
+    for round in 0..sampling.nsamples {
+        race.prepare_round(sampling.seed(round), round)
+        if listens(wanted, ROUND_START) { tell(ROUND_START, race.seed.to_f64()) }
+        while !race.is_over() {
+            if listens(wanted, BEFORE_TICK) { tell(BEFORE_TICK, honse.TICK_SECONDS) }
+            race.tick(honse.TICK_SECONDS)
+            if listens(wanted, AFTER_RUNNER_TICK) {
+                for id in race.ticked {
+                    let o = honse_wire.Out {}
+                    honse_wire.write_runner_tick(mut o, race.runners[id.to_u64()])
+                    Host.event(AFTER_RUNNER_TICK, o.bytes.view_of())
+                }
+            }
+            if listens(wanted, RUNNER_FINISHED) { for id in race.just_finished { tell(RUNNER_FINISHED, id.to_f64()) } }
+        }
+        if listens(wanted, ROUND_END) { tell(ROUND_END, 0.0) }
+        result.finish_orders.push(race.finish_order())
+    }
+    honse_wire.write_race_sim(mut out, result)
+}
+
+priv fn listens(wanted: u32, kind: u32) -> bool { wanted & (1u32 << kind) != 0 }
+
+priv fn tell(kind: u32, value: f64) needs { Host } {
+    let o = honse_wire.Out {}
+    o.f64(value)
+    Host.event(kind, o.bytes.view_of())
+}

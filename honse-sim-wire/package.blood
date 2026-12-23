@@ -1,0 +1,6 @@
+Package {
+    name: "honse_wire"
+    version: "0.30.0"
+    src: "blood"
+    deps: [Dep { name: "honse", source: .Path { path: "../honse-sim" } }]
+}

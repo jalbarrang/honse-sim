@@ -1,0 +1,276 @@
+namespace honse
+
+pub const TICK_SECONDS: f64 = 1.0 / 15.0
+
+/// Which mechanics run, and how skills are sampled. A `*_runners` list overrides its switch for the
+/// runners it covers, by id.
+@derive(Eq)
+pub struct SimulationSettings {
+    pub health_system: bool = true
+    pub rushed: bool = true
+    pub rushed_runners: Vec<bool> = []
+    pub downhill: bool = true
+    pub downhill_runners: Vec<bool> = []
+    pub conserve_power: bool = true
+    pub conserve_power_runners: Vec<bool> = []
+    pub spot_struggle: bool = true
+    pub dueling: bool = true
+    pub dueling_runners: Vec<bool> = []
+    pub wit_checks: bool = true
+    pub wit_checks_runners: Vec<bool> = []
+    /// Runners that share one set of random streams, so a compared pair sees the same luck.
+    pub sync_rng_runners: Vec<bool> = []
+    pub position_keep_mode: i32 = 2
+    pub skill_samples: u64 = 1
+    pub isolate_skill_rng: bool = false
+    pub stamina_drain_overrides: Map<str, f64> = Map.new()
+}
+
+/// Where a runner's surroundings come from.
+@derive(Copy, Eq)
+pub enum Engine {
+    /// A real field: neighbours block, overtake and duel each other.
+    Contested,
+    /// A comparison without a field: chance stands in for neighbours, and `rates` for duels.
+    Vacuum { rates: Option<DuelingRates> },
+}
+
+const VACUUM_GATES: u64 = 9
+const POSITION_KEEP_SECTIONS: f64 = 10.0
+
+/// A debuff that went from one runner to another this tick.
+@derive(Eq)
+pub struct RoutedDebuff { pub source: u32, pub target: u32, pub skill_id: str }
+
+pub struct Race {
+    pub course: CourseData
+    pub ground: GroundCondition
+    pub settings: SimulationSettings
+    pub parameters: RaceParameters
+    pub engine: Engine
+    pub runners: Vec<Runner> = []
+    /// Runners home, in order.
+    pub finished: Vec<u32> = []
+    pub field: Field = Field {}
+    pub time: f64 = 0.0
+    pub seed: u64 = 0
+    pub round: u64 = 0
+    pub struggles: SpotStruggles = SpotStruggles {}
+    // What the last tick did, for whoever is watching.
+    pub ticked: Vec<u32> = []
+    pub just_finished: Vec<u32> = []
+    pub routed: Vec<RoutedDebuff> = []
+}
+
+pub fn Race.add_runner(mut race: Race, move props: CreateRunner) -> u32 {
+    let id = race.runners.len().to_u32()
+    race.runners.push(Runner.create(id, race.course, race.ground, move props))
+    id
+}
+
+priv fn switch_for(runners: [bool], slot: u64, fallback: bool) -> bool {
+    if slot < runners.len() { runners[slot] } else { fallback }
+}
+
+/// Draws a gate for every runner that does not have a fixed one.
+priv fn assign_gates(fixed: Vec<Option<i64>>, count: u64, mut rng: Rng) -> Vec<i64> {
+    let free: Vec<i64> = []
+    for gate in 0..count.to_i64() { if !fixed.contains(.Some(gate)) { free.push(gate) } }
+    let i = free.len()
+    while i > 1 {
+        i -= 1
+        free.swap(i, rng.uniform(i.to_u32() + 1).to_u64())
+    }
+    let next: u64 = 0
+    let out: Vec<i64> = []
+    for slot in fixed {
+        if slot is .Some(gate) {
+            out.push(gate)
+        } else {
+            out.push(if next < free.len() { free[next] } else { 0 })
+            next += 1
+        }
+    }
+    out
+}
+
+/// Counts the field, for conditions that ask how many runners share a style or a skill.
+priv fn count_field(mut race: Race) {
+    let field = race.runners.len().to_u32()
+    if race.engine is .Vacuum { .. } {
+        race.parameters.num_umas = .Some(race.parameters.num_umas ?? field)
+        race.parameters.strategy_counts = .None
+        race.parameters.common_skills = .None
+        return
+    }
+    let strategies: Vec<(Strategy, u32)> = []
+    let skills: Map<str, u32> = Map.new()
+    for r in race.runners {
+        let known = false
+        for i in 0..strategies.len() {
+            if strategies[i].0 == r.strategy {
+                strategies[i] = (r.strategy, strategies[i].1 + 1)
+                known = true
+            }
+        }
+        if !known { strategies.push((r.strategy, 1)) }
+        for s in r.skills { skills.insert(s.skill_id.clone(), (skills.lookup(s.skill_id) ?? 0) + 1) }
+    }
+    let common: Vec<(str, u32)> = []
+    skills.for_each { id, count => common.push((id.clone(), count)) }
+    race.parameters.num_umas = .Some(field)
+    race.parameters.strategy_counts = .Some(move strategies)
+    race.parameters.common_skills = .Some(move common)
+}
+
+/// Sets up round `round`. The result depends only on the race and the seed.
+pub fn Race.prepare_round(mut race: Race, seed: u64, round: u64) {
+    race.round = round
+    race.time = 0.0
+    race.seed = seed
+    race.finished.clear()
+    race.ticked.clear()
+    race.just_finished.clear()
+    race.routed.clear()
+    race.field = Field {}
+    race.struggles = SpotStruggles {}
+    count_field(mut race)
+
+    let vacuum = race.engine is .Vacuum { .. }
+    let rng = Rng.from_seed(seed)
+    let fixed = [r.fixed_gate for r in race.runners]
+    let gates = assign_gates(fixed, if vacuum { VACUUM_GATES } else { race.runners.len() }, mut rng)
+    let plan = RoundPlan {
+        base_speed: base_speed_of(race.course.distance)
+        resolution: if vacuum { .Static } else { .Dynamic }
+        position_keep_sections: POSITION_KEEP_SECTIONS
+        skill_samples: race.settings.skill_samples
+        round
+    }
+    let shared_seed: Option<u32> = .None
+    let shared_hp_seed: Option<u32> = .None
+    for i in 0..race.runners.len() {
+        let synced = vacuum && switch_for(race.settings.sync_rng_runners, i, false)
+        let runner_seed = draw_seed(mut rng, synced, mut shared_seed)
+        if race.settings.health_system {
+            let hp_seed = draw_seed(mut rng, synced, mut shared_hp_seed)
+            race.runners[i].stamina = Stamina.new(race.course, race.ground, Rng.from_seed(hp_seed.to_u64()))
+        } else {
+            race.runners[i].stamina = Stamina {}
+        }
+        race.runners[i].gate = gates[i]
+        race.runners[i].isolate_skill_rng = race.settings.isolate_skill_rng
+        race.runners[i].spot_struggle_enabled = race.settings.spot_struggle
+        race.runners[i].wit_checks_enabled = switch_for(race.settings.wit_checks_runners, i, race.settings.wit_checks)
+        race.runners[i].rushed_enabled = switch_for(race.settings.rushed_runners, i, race.settings.rushed)
+        race.runners[i].dueling_enabled = switch_for(race.settings.dueling_runners, i, race.settings.dueling)
+        race.runners[i].downhill_enabled = switch_for(race.settings.downhill_runners, i, race.settings.downhill)
+        race.runners[i].conserve_power_enabled =
+            switch_for(race.settings.conserve_power_runners, i, race.settings.conserve_power)
+        race.runners[i].stamina_drain_overrides = race.settings.stamina_drain_overrides.clone()
+        race.runners[i].prepare(runner_seed, race.course, race.parameters, plan)
+    }
+}
+
+/// Draws a seed. Synced runners all get the first one drawn for them.
+priv fn draw_seed(mut rng: Rng, synced: bool, mut shared: Option<u32>) -> u32 {
+    if !synced { return rng.int32() }
+    if shared is .Some(seed) { return seed }
+    let seed = rng.int32()
+    shared = .Some(seed)
+    seed
+}
+
+pub fn Race.is_over(race: Race) -> bool { race.finished.len() >= race.runners.len() }
+
+/// What a runner's surroundings look like this tick. This is the only place the two engines differ
+/// while a race runs.
+priv fn surroundings(race: Race, r: Runner) -> FieldInputs {
+    let position_keep = PositionKeepInput {
+        mode: race.settings.position_keep_mode
+        active_runners: race.field.runners.len()
+        field_size: race.field.num_total.to_u64()
+        pacer_position: race.field.pacer_position
+        pacer_strategy: race.field.pacer_strategy
+        pacer_is_self: race.field.pacer == .Some(r.id)
+        second_place_position: race.field.second_place_position
+        outrun_by_later_style: race.field.is_outrun(r)
+        only_front_runner: race.field.only_front_runner
+    }
+    let base_speed = base_speed_of(race.course.distance)
+    match race.engine {
+        .Contested => {
+            let block = race.field.front_block(r)
+            FieldInputs {
+                side_blocked: race.field.is_side_blocked(r)
+                overtaking: block.is_some() || race.field.is_overtaking(r)
+                front_block: block
+                live_lanes: true
+                dueling: .Coordinated
+                position_keep
+                base_speed
+                race_time: race.time
+            }
+        }
+        .Vacuum { rates } => FieldInputs {
+            side_blocked: r.guessed_side_block
+            overtaking: r.guessed_overtake
+            dueling: .Artificial(rates)
+            position_keep
+            base_speed
+            race_time: race.time
+        }
+    }
+}
+
+/// Advances the race by one tick.
+pub fn Race.tick(mut race: Race, dt: f64) {
+    race.time += dt
+    race.ticked.clear()
+    race.just_finished.clear()
+    race.routed.clear()
+    race.field.observe(mut race.runners, race.finished)
+    for i in 0..race.runners.len() {
+        if race.runners[i].finished { continue }
+        race.ticked.push(race.runners[i].id)
+        race.runners[i].update_position_keep_speed()
+        let inputs = surroundings(race, race.runners[i])
+        race.runners[i].step(dt, inputs, race.field, race.course)
+    }
+    route_debuffs(mut race)
+    if race.engine is .Contested && race.settings.dueling { run_duels(mut race.runners, race.field, race.course) }
+    if race.settings.spot_struggle {
+        race.struggles.start(mut race.runners, race.course.course_width)
+        end_lost_struggles(mut race.runners, race.course.course_width)
+    }
+    mark_late_race_leader(mut race.runners, race.course.distance)
+
+    for id in race.ticked { if race.runners[id.to_u64()].finished { race.just_finished.push(id) } }
+    // Order by when each runner crossed the line, not by id.
+    let times = [r.finish_time for r in race.runners]
+    race.just_finished.sort_by { a, b => cmp_f64(times[a.to_u64()], times[b.to_u64()]) }
+    for id in race.just_finished { race.finished.push(id) }
+}
+
+/// Delivers the debuffs runners cast this tick, aimed with the picture everyone acted on.
+priv fn route_debuffs(mut race: Race) {
+    // Read every outbox first, so a delivered effect cannot change who the next one hits.
+    let routes: Vec<(u32, u32, EmittedDebuff)> = []
+    for i in 0..race.runners.len() {
+        if race.runners[i].emitted_debuffs.is_empty() { continue }
+        let source = race.runners[i].id
+        for debuff in std.mem.take(mut race.runners[i].emitted_debuffs) {
+            for target in race.field.targets_of(source, debuff.effect.target, debuff.target_strategy) {
+                routes.push((source, target, debuff.clone()))
+            }
+        }
+    }
+    for route in routes {
+        let target = route.1.to_u64()
+        // A teammate counts as a target but takes no effect.
+        let team = race.runners[route.0.to_u64()].team
+        if team.is_some() && team == race.runners[target].team { continue }
+        race.runners[target].receive_effect(route.2.skill_id, route.2.effect)
+        race.routed.push(RoutedDebuff { source: route.0, target: route.1, skill_id: route.2.skill_id.clone() })
+    }
+}

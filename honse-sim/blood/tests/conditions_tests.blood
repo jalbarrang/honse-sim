@@ -1,0 +1,127 @@
+namespace honse
+
+priv fn judge() -> EvalRunner {
+    EvalRunner {
+        base_stats: StatLine { speed: 1200, stamina: 900, power: 800, guts: 600, wit: 700 }
+        strategy: .PaceChaser
+        mood: .Great
+        popularity: 0
+    }
+}
+
+priv fn banded(bands: Option<[(u32, u32); 4]>) -> RaceParameters {
+    let p = fair_weather(.Firm, .Some(9))
+    p.order_ranges = bands
+    p
+}
+
+priv fn where_holds(condition: str, who: EvalRunner, race: RaceParameters, resolution: Resolution) -> Narrowed
+fails { ParseError, ConditionError } {
+    parse_condition(condition)?.narrow([Window.new(0.0, 2400.0)], full_course(), who, race, resolution)?
+}
+
+priv fn windows_of(condition: str) -> Vec<Window> fails { ParseError, ConditionError } {
+    where_holds(condition, judge(), banded(.Some([(1, 9), (1, 9), (1, 9), (1, 9)])), .Dynamic)?.windows.clone()
+}
+
+const WHOLE: Window = Window { start: 0.0, end: 2400.0 }
+
+test "phase and distance conditions cut the course" {
+    assert windows_of("phase>=2")? == [Window.new(1600.0, 2400.0)]
+    assert windows_of("distance_rate<=50")? == [Window.new(0.0, 1200.0)]
+    assert windows_of("phase>=2&distance_rate<=90")? == [Window.new(1600.0, 2160.0)]
+}
+
+test "conditions on the build keep everything or nothing" {
+    assert windows_of("running_style==2")? == [WHOLE]
+    assert windows_of("running_style==1")?.is_empty()
+    assert windows_of("distance_type==4")? == [WHOLE]
+    assert windows_of("distance_type==1")?.is_empty()
+    assert windows_of("is_dirtgrade==1")? == [WHOLE]
+}
+
+test "an unknown popularity never blocks a skill" {
+    let race = banded(.None)
+    for resolution in [Resolution.Static, Resolution.Dynamic] {
+        assert where_holds("popularity==1", judge(), race, resolution)?.windows == [WHOLE]
+        let outsider = judge()
+        outsider.popularity = 7
+        assert where_holds("popularity<=3", outsider, race, resolution)?.windows.is_empty()
+        assert where_holds("popularity>=6", outsider, race, resolution)?.windows == [WHOLE]
+    }
+}
+
+test "a place condition holds only in the phases whose range reaches it" {
+    let late_only = banded(.Some([(1, 1), (1, 1), (3, 4), (1, 1)]))
+    let found = where_holds("order>=3", judge(), late_only, .Static)?.windows.clone()
+    assert found.len() > 0
+    for w in found { assert w.start >= phase_start(2400.0, .LateRace) && w.end <= phase_end(2400.0, .LateRace) }
+    let never = banded(.Some([(1, 1), (1, 1), (1, 1), (1, 1)]))
+    assert where_holds("order>=3", judge(), never, .Static)?.windows.is_empty()
+    assert where_holds("order>=3", judge(), banded(.None), .Static)?.windows == [WHOLE]
+}
+
+test "a kept place stops counting at the first phase that breaks it" {
+    let broken = banded(.Some([(6, 6), (1, 1), (1, 1), (1, 1)]))
+    assert where_holds("order_rate_in40_continue==1", judge(), broken, .Static)?.windows.is_empty()
+}
+
+test "a condition only a race can answer stays open until then" {
+    assert where_holds("accumulatetime>=20", judge(), banded(.None), .Dynamic)?.live.is_some()
+    assert where_holds("order_rate<=50", judge(), banded(.Some([(1, 9), (1, 9), (1, 9), (1, 9)])), .Static)?.live.is_none()
+}
+
+priv fn parse_fault(condition: str) -> str {
+    let result = try parse_condition(condition)
+    if result is .Err(e) { e.message() } else { "" }
+}
+
+test "a broken condition says what is wrong" {
+    assert parse_condition("phase>=2&order_rate<=50@phase==1")?.policy() == .Immediate
+    assert parse_condition("corner_random==1@corner_random==2")?.policy() == .CornerRandom
+    assert parse_fault("phase>=-1") == ""
+    assert parse_fault("foobar==1").contains("foobar")
+    for bad in ["phase>=", "2>=2", "phase>=phase", "phase>=1&order_rate", "phase#1", "phase>=-", "phase"] {
+        assert parse_fault(bad) != ""
+    }
+}
+
+test "every known token parses" {
+    let tokens = known_condition_tokens()
+    assert tokens.len() == 139
+    for t in tokens { let _ = parse_condition("$t==1")? }
+}
+
+test "one sampling rule wins over another" {
+    assert SamplePolicy.Immediate.reconcile(.Random) == .Some(.Random)
+    assert SamplePolicy.Uniform.reconcile(.Immediate) == .Some(.Uniform)
+    assert SamplePolicy.Random.reconcile(.StraightRandom) == .Some(.StraightRandom)
+    assert SamplePolicy.StraightRandom.reconcile(.Fixed(5.0)) == .Some(.Fixed(5.0))
+    assert SamplePolicy.StraightRandom.reconcile(.AllCornerRandom).is_none()
+}
+
+test "random windows are 10m long and inside their region" (seed: u64) {
+    let regions = [Window.new(0.0, 500.0), Window.new(800.0, 1200.0)]
+    let rng = Rng.from_seed(seed)
+    for drawn in SamplePolicy.Random.sample(regions, 200, mut rng) {
+        assert drawn.len() == 1
+        assert near(drawn[0].length(), 10.0, 1e-9)
+        assert regions[0].contains(drawn[0]) || regions[1].contains(drawn[0])
+    }
+}
+
+test "every corner draw is sorted" (seed: u64) {
+    let rng = Rng.from_seed(seed)
+    let corners = [Window.new(0.0, 100.0), Window.new(300.0, 400.0), Window.new(700.0, 850.0)]
+    for drawn in SamplePolicy.AllCornerRandom.sample(corners, 50, mut rng) {
+        assert drawn.len() >= 1 && drawn.len() <= 4
+        for i in 1..drawn.len() { assert drawn[i].start > drawn[i - 1].start }
+    }
+}
+
+test "no region gives no window" {
+    let rng = Rng.from_seed(3)
+    for p in [SamplePolicy.Random, SamplePolicy.Uniform, SamplePolicy.StraightRandom] {
+        assert p.sample([], 4, mut rng).is_empty()
+    }
+}

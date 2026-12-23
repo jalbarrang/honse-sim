@@ -2,7 +2,7 @@
 
 ## Repository boundary
 
-This repository contains the Rust simulation engine and its WebAssembly adapter.
+This repository contains the Blood simulation engine and its WebAssembly adapter.
 
 Keep application tooling out of this workspace. Coordinate WASM DTO and exported-function changes with downstream consumers.
 
@@ -14,36 +14,27 @@ External code contributions require a project-approved contributor agreement tha
 
 | Path | Purpose |
 |---|---|
-| `honse-sim/src/primitives/` | Field-independent values, formulas, runner state, skills, stamina, and observers. |
-| `honse-sim/src/contested/` | Live-field orchestration and race telemetry. |
-| `honse-sim/src/vacuum/` | Synthetic comparison orchestration. |
-| `honse-sim-wasm/` | Serde and `wasm-bindgen` boundary. |
+| `honse-sim/` | The engine: mechanics, race loop, comparisons, observers. |
+| `honse-sim-wire/` | Value format, input validation and result encoding. |
+| `honse-sim-wasm/` | WebAssembly export, JavaScript loader and types. |
+| `honse-sim-accuracy/` | Scores against captured races. |
 | `docs/race-mechanics/` | Mechanics reference: chapters, Global distillation, archive. |
-| `scripts/` | Quality, package, release-validation, and Git hook scripts. |
+| `honse-sim-tasks/` | Gates, npm package, releases, Git hook and docs split. |
 
-The `honse-sim` package is the only crates.io package. Keep its shared kernel independent of engine orchestration. Keep `honse-sim-wasm` configured with `publish = false`.
+Keep the runner step independent of the kind of race. [`docs/simulation/patterns.md`](docs/simulation/patterns.md) explains why.
 
 ## Development workflow
 
-Format and validate the workspace.
+See [`README.md`](README.md) for what to install. While you edit:
 
 ```bash
-cargo fmt
-cargo lint
-cargo test --workspace
-cargo qa
-```
-
-Build the WebAssembly target.
-
-```bash
-cargo wasm
+blood test
 ```
 
 Run the full local gate before you push.
 
 ```bash
-./scripts/quality-gates.sh
+blood run honse-sim-tasks -- gates
 ```
 
 ## Mechanics changes
@@ -52,18 +43,20 @@ Read [`docs/race-mechanics/`](docs/race-mechanics/) and [`docs/race-mechanics/GL
 
 Add or update tests for each mechanics change. Use deterministic seeds and assert the domain result, not incidental log text.
 
+Run `blood run honse-sim-accuracy` before and after the change. If the scores move on purpose, update the baseline in the same change and say why.
+
 Update the mechanics documentation in the same change when new evidence changes a formula or rule. Cite the source and mark assumptions explicitly.
 
-The contested engine must build inputs from one immutable field snapshot per tick. Each round must depend only on its inputs and seed. Reset reusable state in `prepare_round`.
+The contested engine must build inputs from one immutable field snapshot per tick. Each round must depend only on its inputs and seed. Reset state in `Race.prepare_round`.
 
 ## WASM boundary changes
 
-Keep external DTO conversion in `honse-sim-wasm/`. Use `Option<T>` for optional DTO fields because a present JavaScript key with an `undefined` value is not an absent serde field.
+Keep reading and validation of outside values in `honse-sim-wire/`. The value format has two halves, `honse-sim-wire/blood/value.blood` and `honse-sim-wasm/js/uma_sim_wasm.js`. Change them together, and update `uma_sim_wasm.d.ts` when the exports change.
 
 Build and inspect the npm package after each boundary change.
 
 ```bash
-./scripts/package-npm.sh
+blood run honse-sim-tasks -- package
 cd honse-sim-wasm/pkg && npm pack --dry-run
 ```
 
@@ -71,26 +64,17 @@ The package script preserves the existing JavaScript entry point and WASM asset 
 
 ## Version and release process
 
-The workspace version in `Cargo.toml` is the only version source. The Rust crate, WASM adapter, npm package, Git tag, and GitHub Release use that value.
+Every `package.blood`, the npm package, the Git tag, and the GitHub Release use one version.
 
-Prepare a release as follows:
+1. Run `blood run honse-sim-tasks -- bump`.
+2. Run `blood run honse-sim-tasks -- gates`.
+3. Commit and merge the version change to `main`.
+4. Dispatch the `Release` workflow.
 
-1. Update `workspace.package.version` in `Cargo.toml`.
-2. Run `cargo check --workspace` to update `Cargo.lock`.
-3. Run `./scripts/validate-release-version.sh <version>`.
-4. Run `./scripts/quality-gates.sh`.
-5. Commit and merge the version change to `main`.
-6. Dispatch the `Release` workflow with the exact version and no `v` prefix.
-
-The workflow creates the immutable `v<version>` tag after verification and before registry publication. It publishes only `honse-sim` to crates.io. It builds `honse-sim-wasm` and publishes the generated package as `honse-sim` on npm. It creates a GitHub Release with generated notes after registry publication succeeds.
-
-The first crates.io publication must use the `CRATES_IO_BOOTSTRAP_TOKEN` repository secret. Remove that secret after you configure crates.io trusted publishing for `.github/workflows/release.yml` and the `release` environment. Configure npm trusted publishing for the same workflow and environment.
+The workflow verifies the version, creates the immutable `v<version>` tag, publishes `honse-sim` to npm, and then creates a GitHub Release with generated notes. npm trusted publishing must be configured for `.github/workflows/release.yml` and the `release` environment.
 
 ## Pull request checklist
 
-- Run `cargo fmt --check`.
-- Run `cargo lint`.
-- Run `cargo test --workspace`.
-- Run `cargo qa`.
+- Run `blood run honse-sim-tasks -- gates`.
 - Update mechanics documentation for behavior changes.
-- Describe WASM contract changes and the required downstream consumer changes.
+- Describe changes to the exported functions and what downstream consumers must do.

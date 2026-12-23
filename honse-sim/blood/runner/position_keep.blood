@@ -1,0 +1,178 @@
+namespace honse
+
+/// What position keeping reads about the field this tick.
+@derive(Copy, Eq)
+pub struct PositionKeepInput {
+    pub mode: i32
+    pub active_runners: u64
+    pub field_size: u64
+    pub pacer_position: Option<f64> = .None
+    pub pacer_strategy: Option<Strategy> = .None
+    pub pacer_is_self: bool = false
+    pub second_place_position: Option<f64> = .None
+    /// Someone whose style belongs further back is running ahead.
+    pub outrun_by_later_style: bool = false
+    pub only_front_runner: bool = false
+}
+
+/// The mode that runs these rules. Any other turns position keeping off.
+const VIRTUAL_MODE: i32 = 2
+const FORCED_RANK_FIELD_SIZE: f64 = 9.0
+
+/// Sets this tick's speed factor from the state the last tick ended in.
+pub fn Runner.update_position_keep_speed(mut r: Runner) {
+    r.position_keep_speed = match r.position_keep_state {
+        .SpeedUp => 1.04
+        .Overtake => 1.05
+        .PaceUp => 1.04
+        // Slowing down is milder in the mid race.
+        .PaceDown => if r.phase == .MidRace { 0.945 } else { 0.915 }
+        .PaceUpEx => 2.0
+        .Idle => 1.0
+    }
+}
+
+pub fn Runner.reset_position_keep(mut r: Runner, sections: f64) {
+    r.position_keep_state = .Idle
+    r.position_keep_next = Timer {}
+    r.position_keep_speed = 1.0
+    r.position_keep_exit_distance = 0.0
+    r.position_keep_exit_position = 0.0
+    r.position_keep_min = position_keep_min_threshold(r.strategy, r.course_distance)
+    r.position_keep_max = position_keep_max_threshold(r.strategy, r.course_distance)
+    r.position_keep_spans.clear()
+    r.position_keep_end = r.section_length * sections
+}
+
+priv fn wit_roll(mut r: Runner, scale: f64) -> bool {
+    if r.is_rushed { return true }
+    r.position_keep_rng.random() < scale * log10(0.1 * r.adjusted_stats.wit)
+}
+
+/// Leaves the current state. `wait` is how long, negative, until the next check.
+priv fn leave_state(mut r: Runner, wait: Option<f64>) {
+    if r.position_keep_state != .Idle && !r.position_keep_spans.is_empty() {
+        r.position_keep_spans[r.position_keep_spans.len() - 1].end = r.position
+    }
+    r.position_keep_state = .Idle
+    if wait is .Some(t) { r.position_keep_next.t = t }
+}
+
+priv fn enter_state(mut r: Runner, state: PositionKeepState) {
+    r.position_keep_spans.push(PositionKeepSpan { start: r.position, end: 0.0, state })
+    r.position_keep_state = state
+}
+
+/// How far behind the pacer a pinned rank puts the runner.
+priv fn forced_gap(r: Runner, input: PositionKeepInput) -> Option<f64> {
+    for span in r.forced_rank {
+        if r.position >= span.start && r.position < span.end {
+            let max_gap = r.position_keep_max + r.section_length
+            let field = std.f64.max(input.field_size.to_f64(), FORCED_RANK_FIELD_SIZE)
+            return .Some((span.rank - 1).to_f64() / (field - 1.0) * max_gap)
+        }
+    }
+    .None
+}
+
+/// The lead a front runner wants before it stops speeding up.
+priv fn wanted_lead(r: Runner, input: PositionKeepInput) -> f64 {
+    if r.position_keep_strategy == .Runaway { 17.5 } else if input.only_front_runner { 12.5 } else { 4.5 }
+}
+
+priv fn roll_exit_distance(mut r: Runner) -> f64 {
+    // Mid-race Pace Down only rolls through the first half of its range.
+    let max = if r.position_keep_state == .PaceDown && r.phase == .MidRace {
+        r.position_keep_min + (r.position_keep_max - r.position_keep_min) * 0.5
+    } else {
+        r.position_keep_max
+    }
+    r.position_keep_rng.random() * (max - r.position_keep_min) + r.position_keep_min
+}
+
+priv fn has_speed_skill(r: Runner) -> bool {
+    !r.own_effects.target_speed.is_empty() || !r.own_effects.current_speed.is_empty()
+}
+
+priv fn front_runner_enters(mut r: Runner, input: PositionKeepInput) {
+    if !input.pacer_is_self {
+        if wit_roll(mut r, 0.2) { enter_state(mut r, .Overtake) }
+        return
+    }
+    let .Some(second) = input.second_place_position else { return }
+    if r.position - second < wanted_lead(r, input) && wit_roll(mut r, 0.2) { enter_state(mut r, .SpeedUp) }
+}
+
+priv fn chaser_enters(mut r: Runner, behind: f64) {
+    if behind > r.position_keep_max {
+        if wit_roll(mut r, 0.15) {
+            enter_state(mut r, .PaceUp)
+            r.position_keep_exit_distance = roll_exit_distance(mut r)
+        }
+    } else if behind < r.position_keep_min && !has_speed_skill(r) {
+        enter_state(mut r, .PaceDown)
+        r.position_keep_exit_distance = roll_exit_distance(mut r)
+    }
+}
+
+/// Whether someone of a later style leads, which forces the runner forward.
+priv fn must_pace_up(r: Runner, input: PositionKeepInput) -> bool {
+    if strategy_matches(r.position_keep_strategy, .FrontRunner) { return input.outrun_by_later_style }
+    let .Some(pacer) = input.pacer_strategy else { return false }
+    pacer.order_rank() > r.position_keep_strategy.order_rank()
+}
+
+pub fn Runner.keep_position(mut r: Runner, input: PositionKeepInput) {
+    if input.mode != VIRTUAL_MODE || r.position >= r.position_keep_end {
+        leave_state(mut r, .None)
+        return
+    }
+    if must_pace_up(r, input) {
+        if r.position_keep_state != .PaceUpEx {
+            leave_state(mut r, .None)
+            enter_state(mut r, .PaceUpEx)
+        }
+        return
+    }
+    if r.position_keep_state == .PaceUpEx {
+        leave_state(mut r, .Some(-3.0))
+        return
+    }
+    let forced = forced_gap(r, input)
+    if forced.is_none() && (input.pacer_position.is_none() || input.active_runners < 2) { return }
+    let behind = forced ?? ((input.pacer_position ?? r.position) - r.position)
+
+    if r.position_keep_state == .Idle {
+        if r.position_keep_next.t < 0.0 { return }
+        if strategy_matches(r.position_keep_strategy, .FrontRunner) {
+            front_runner_enters(mut r, input)
+        } else {
+            chaser_enters(mut r, behind)
+        }
+        if r.position_keep_state == .Idle {
+            r.position_keep_next.t = -2.0
+        } else {
+            let sections: f64 = if r.position_keep_strategy == .Runaway { 3.0 } else { 1.0 }
+            r.position_keep_exit_position = r.position + r.section_length.floor() * sections
+        }
+        return
+    }
+
+    let done = r.position >= r.position_keep_exit_position
+    if !done {
+        done = match r.position_keep_state {
+            .SpeedUp => leads_by(r, input, wanted_lead(r, input))
+            .Overtake => leads_by(r, input, if r.position_keep_strategy == .Runaway { 27.5 } else { 10.0 })
+            .PaceUp => behind < r.position_keep_exit_distance
+            .PaceDown => behind > r.position_keep_exit_distance || has_speed_skill(r)
+            _ => false
+        }
+    }
+    if done { leave_state(mut r, .Some(-3.0)) }
+}
+
+priv fn leads_by(r: Runner, input: PositionKeepInput, lead: f64) -> bool {
+    if !input.pacer_is_self { return false }
+    let .Some(second) = input.second_place_position else { return false }
+    r.position - second >= lead
+}

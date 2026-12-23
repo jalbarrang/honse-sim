@@ -1,0 +1,499 @@
+namespace honse
+
+/// Places every usable alternative of a skill on the course.
+priv fn build_triggers(
+    skill: Skill, who: EvalRunner, course: CourseData, race: RaceParameters, resolution: Resolution,
+) -> Vec<SkillTrigger> {
+    // `skill_id` lets a condition ask about the skill it belongs to.
+    let own = race.clone()
+    own.skill_id = .Some(skill.skill_id.clone())
+    let out: Vec<SkillTrigger> = []
+    for alt in skill.alternatives {
+        if alt.condition.is_empty() { continue }
+        let whole: Vec<Window> = [Window { start: 0.0, end: course.distance }]
+        if alt.precondition is .Some(text) {
+            // Some data carries an empty precondition, which means none.
+            if !text.is_empty() {
+                // A condition the engine cannot place drops the whole skill.
+                let .Ok(before) = place(text, whole, course, who, own, resolution) else { return [] }
+                if before.windows.is_empty() { continue }
+                whole = clip(whole, Window { start: before.windows[0].start, end: course.distance })
+            }
+        }
+        let .Ok(placed) = place(alt.condition, whole, course, who, own, resolution) else { return [] }
+        if placed.windows.is_empty() { continue }
+        if !out.is_empty() && !allows_second_trigger(alt.condition) { continue }
+        let effects = build_effects(alt, skill.level)
+        if effects.is_empty() { continue }
+        out.push(SkillTrigger {
+            skill_id: skill.skill_id.clone()
+            rarity: skill.rarity
+            tags: skill.tags.clone()
+            activate_lot: skill.activate_lot
+            policy: placed.policy
+            windows: move placed.windows
+            effects: move effects
+            live: move placed.live
+            target_strategy: named_strategy(alt.condition)
+            cooldown: alt.cooldown()
+        })
+    }
+    if !out.is_empty() || skill.alternatives.is_empty() { return out }
+    // Nothing fits this course. Keep the first alternative on the list, past the finish and never
+    // true, so a random gold effect can still pick the skill.
+    let effects = build_effects(skill.alternatives[0], skill.level)
+    if effects.is_empty() { return out }
+    out.push(SkillTrigger {
+        skill_id: skill.skill_id.clone()
+        rarity: skill.rarity
+        tags: skill.tags.clone()
+        activate_lot: skill.activate_lot
+        policy: .Immediate
+        windows: [Window { start: 9999.0, end: 9999.0 }]
+        effects: move effects
+        live: .Some(.Never)
+        target_strategy: .None
+        cooldown: skill.alternatives[0].cooldown()
+    })
+    out
+}
+
+priv struct Placed { windows: Vec<Window>, live: Option<Live>, policy: SamplePolicy }
+
+/// Parses and applies a condition. The error carries no detail: callers only drop the skill.
+priv fn place(
+    text: str, windows: [Window], course: CourseData, who: EvalRunner, race: RaceParameters, resolution: Resolution,
+) -> Result<Placed, ()> {
+    let .Ok(op) = try parse_condition(text) else { return .Err(()) }
+    let .Ok(narrowed) = try op.narrow(windows, course, who, race, resolution) else { return .Err(()) }
+    .Ok(Placed { windows: move narrowed.windows, live: move narrowed.live, policy: op.policy() })
+}
+
+priv fn allows_second_trigger(condition: str) -> bool {
+    condition.contains("is_activate_other_skill_detail") || condition.contains("is_used_skill_id")
+}
+
+/// The style a debuff's condition names, which is also the style it hits.
+priv fn named_strategy(condition: str) -> Option<Strategy> {
+    if names_style(condition, "nige") { return .Some(.FrontRunner) }
+    if names_style(condition, "senko") { return .Some(.PaceChaser) }
+    if names_style(condition, "sashi") { return .Some(.LateSurger) }
+    if names_style(condition, "oikomi") { return .Some(.EndCloser) }
+    .None
+}
+
+priv fn names_style(condition: str, style: str) -> bool {
+    condition.contains("running_style_count_${style}_otherself")
+        || condition.contains("running_style_temptation_opponent_count_$style")
+}
+
+/// A seed that depends on the runner and the skill only (FNV-1a).
+priv fn isolated_seed(runner_seed: u32, skill_id: str) -> u32 {
+    let hash = 2166136261u32 ^ runner_seed
+    for i in 0..skill_id.len() {
+        hash ^= skill_id.byte(i).to_u32()
+        hash = hash.wrapping_mul(16777619)
+    }
+    hash
+}
+
+priv fn clear_effects(mut e: ActiveEffects) {
+    e.target_speed.clear()
+    e.current_speed.clear()
+    e.accel.clear()
+    e.lane_speed.clear()
+    e.change_lane.clear()
+}
+
+/// Draws where every skill can fire this round.
+pub fn Runner.reset_skills(mut r: Runner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
+    clear_effects(mut r.own_effects)
+    clear_effects(mut r.received_effects)
+    r.skills_activated_count = 0
+    r.skills_activated_phase_map = [0, 0, 0, 0]
+    r.skills_activated_half_race_map = [0, 0]
+    r.heals_activated_count = 0
+    r.used_skills.clear()
+    r.green_skills_used = Set.new()
+    r.activated_advantage_effect_types = 0
+    r.landed_debuffs.clear()
+    r.emitted_debuffs.clear()
+    r.pending_removal = Set.new()
+    r.pending_skills.clear()
+    r.pending_debuffs.clear()
+    r.skill_cooldown_until = Map.new()
+    r.skill_wit_passes = Map.new()
+
+    let who = EvalRunner {
+        base_stats: StatLine {
+            speed: r.base_stats.speed.round().to_i32()
+            stamina: r.base_stats.stamina.round().to_i32()
+            power: r.base_stats.power.round().to_i32()
+            guts: r.base_stats.guts.round().to_i32()
+            wit: r.base_stats.wit.round().to_i32()
+        }
+        strategy: r.strategy
+        mood: r.mood
+        popularity: r.popularity
+    }
+    if !r.triggers_built {
+        for skill in r.skills {
+            for t in build_triggers(skill, who, course, race, plan.resolution) { r.triggers.push(t.clone()) }
+        }
+        r.triggers_built = true
+    }
+
+    let pinned: Set<str> = Set.new()
+    let triggers = std.mem.take(mut r.triggers)
+    for t in triggers { arm_trigger(mut r, t, mut pinned, plan) }
+    r.triggers = move triggers
+    arm_unplaced(mut r, mut pinned)
+    arm_injected(mut r, who, course, race, plan)
+}
+
+priv fn arm_trigger(mut r: Runner, t: SkillTrigger, mut pinned: Set<str>, plan: RoundPlan) {
+    let base = base_skill_id(t.skill_id)
+    let at = r.forced_positions.lookup(base)
+    // Only a pinned skill's first alternative skips its conditions, so two alternatives that exclude
+    // each other cannot both fire.
+    let forced = at.is_some() && pinned.insert(base.clone())
+    let policy = if at is .Some(position) { SamplePolicy.Fixed(position) } else { t.policy }
+    let draws = policy.sample(t.windows, plan.skill_samples, mut r.skill_rng)
+    if r.isolate_skill_rng {
+        // The shared stream above still advances, because value rolls during the race read it.
+        let own = Rng.from_seed(isolated_seed(r.runner_seed, t.skill_id).to_u64())
+        draws = policy.sample(t.windows, plan.skill_samples, mut own)
+    }
+    if draws.is_empty() { return }
+    for w in draws[plan.round % draws.len()] {
+        if !w.is_valid() { continue }
+        r.pending_skills.push(PendingSkill {
+            skill_id: t.skill_id.clone()
+            rarity: t.rarity
+            tags: t.tags.clone()
+            activate_lot: t.activate_lot
+            trigger: w
+            effects: t.effects.clone()
+            live: if forced { .None } else { t.live.clone() }
+            target_strategy: t.target_strategy
+            forced
+            cooldown: t.cooldown
+        })
+        // Extra corner triggers exist so a skill with a cooldown can fire again.
+        if t.cooldown.is_none() { break }
+    }
+}
+
+/// A pinned skill fires even when no alternative fits this course.
+priv fn arm_unplaced(mut r: Runner, mut pinned: Set<str>) {
+    for i in 0..r.skills.len() {
+        let base = base_skill_id(r.skills[i].skill_id)
+        let .Some(at) = r.forced_positions.lookup(base) else { continue }
+        if pinned.contains(base) { continue }
+        for a in 0..r.skills[i].alternatives.len() {
+            let effects = build_effects(r.skills[i].alternatives[a], r.skills[i].level)
+            if effects.is_empty() { continue }
+            pinned.insert(base.clone())
+            let pending = PendingSkill {
+                skill_id: r.skills[i].skill_id.clone()
+                rarity: r.skills[i].rarity
+                tags: r.skills[i].tags.clone()
+                activate_lot: r.skills[i].activate_lot
+                trigger: Window { start: at, end: at + 10.0 }
+                effects: move effects
+                live: .None
+                target_strategy: named_strategy(r.skills[i].alternatives[a].condition)
+                forced: true
+                cooldown: r.skills[i].alternatives[a].cooldown()
+            }
+            r.pending_skills.push(move pending)
+            break
+        }
+    }
+}
+
+/// Queues the debuffs the caller scripted. They are pinned, so placing them draws nothing.
+priv fn arm_injected(mut r: Runner, who: EvalRunner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
+    if plan.skill_samples == 0 { return }
+    for i in 0..r.injected_debuffs.len() {
+        let at = r.injected_debuffs[i].position
+        for t in build_triggers(r.injected_debuffs[i].skill, who, course, race, plan.resolution) {
+            let hostile = [e for e in t.effects if is_external_debuff(e.effect_type.code(), e.target, e.modifier)]
+            if hostile.is_empty() || at <= -1.0 { continue }
+            r.pending_debuffs.push(PendingDebuff {
+                skill_id: t.skill_id.clone()
+                trigger: Window { start: at, end: at + 10.0 }
+                effects: move hostile
+            })
+        }
+    }
+}
+
+/// Remembers the best and worst place held since the grace period.
+pub fn Runner.observe_order(mut r: Runner, order: Option<i64>) {
+    if r.accumulate_time.t <= CONTINUE_GRACE_PERIOD_SECONDS { return }
+    let .Some(place) = order else { return }
+    r.order_min_since_grace = .Some(std.num.min(r.order_min_since_grace ?? place, place))
+    r.order_max_since_grace = .Some(std.num.max(r.order_max_since_grace ?? place, place))
+}
+
+/// Fires every pending skill whose window, condition, cooldown and Wit roll allow it.
+pub fn Runner.process_skills(mut r: Runner, field: Field) {
+    expire_effects(mut r.own_effects, mut r.modifiers)
+    // Backwards, because the list shrinks while it is walked.
+    let i = r.pending_skills.len()
+    while i > 0 {
+        i -= 1
+        if r.position >= r.pending_skills[i].trigger.end || r.pending_removal.contains(r.pending_skills[i].skill_id) {
+            r.pending_skills.remove(i) ?? continue
+            continue
+        }
+        if r.position < r.pending_skills[i].trigger.start { continue }
+        let forced = r.pending_skills[i].forced
+        let base = base_skill_id(r.pending_skills[i].skill_id).clone()
+        if !forced {
+            if (r.skill_cooldown_until.lookup(base) ?? std.f64.NEG_INFINITY) > r.accumulate_time.t { continue }
+            if !live_condition_holds(r, i, field) { continue }
+        }
+        let skill = r.pending_skills[i].clone()
+        if forced || passes_wit(mut r, skill, base) { activate_skill(mut r, skill) }
+        // A skill with a cooldown stays armed for as long as its window lasts.
+        let stays = !forced && skill.cooldown.is_some() && !r.pending_removal.contains(skill.skill_id)
+        if !stays { r.pending_skills.remove(i) ?? continue }
+    }
+}
+
+priv fn live_condition_holds(r: Runner, i: u64, field: Field) -> bool {
+    match r.pending_skills[i].live {
+        .Some(live) => live.holds(r, field)
+        .None => true
+    }
+}
+
+/// Rolls Wit once per skill per race and remembers the answer.
+priv fn passes_wit(mut r: Runner, skill: PendingSkill, base: str) -> bool {
+    if r.skill_wit_passes.lookup(base) is .Some(known) { return known }
+    let passed = skips_wit(r, skill) || r.wit_rng.random() <= skill_activation_percent(r.base_stats.wit) * 0.01
+    r.skill_wit_passes.insert(base.clone(), passed)
+    passed
+}
+
+priv fn skips_wit(r: Runner, skill: PendingSkill) -> bool {
+    if !r.wit_checks_enabled { return true }
+    if skill.activate_lot is .Some(lot) { return lot == 0 }
+    // Skills the game's master data does not describe: greens and uniques never roll.
+    if !skill.effects.is_empty() {
+        let kind = skill.effects[0].effect_type
+        if kind.is_green() || kind == .ChangeStrategy { return true }
+    }
+    skill.rarity == .Unique
+}
+
+/// Ends effects whose timer ran out and takes back what they added.
+priv fn expire_effects(mut effects: ActiveEffects, mut modifiers: SpeedModifiers) {
+    for e in take_expired(mut effects.target_speed) { modifiers.target_speed.add(-e.modifier) }
+    let braking: f64 = 0.0
+    for e in take_expired(mut effects.current_speed) {
+        modifiers.current_speed.add(-e.modifier)
+        if e.effect_type == .CurrentSpeedWithNaturalDeceleration { braking += e.modifier }
+    }
+    modifiers.one_frame_accel += braking
+    for e in take_expired(mut effects.accel) { modifiers.accel.add(-e.modifier) }
+    let _ = take_expired(mut effects.lane_speed)
+    let _ = take_expired(mut effects.change_lane)
+}
+
+priv fn take_expired(mut active: Vec<ActiveSkill>) -> Vec<ActiveSkill> {
+    let expired: Vec<ActiveSkill> = []
+    let any = false
+    for e in active { if e.timer.t >= 0.0 { any = true } }
+    if !any { return expired }
+    let kept: Vec<ActiveSkill> = []
+    for e in std.mem.take(mut active) {
+        if e.timer.t >= 0.0 { expired.push(e.clone()) } else { kept.push(e.clone()) }
+    }
+    active = move kept
+    expired
+}
+
+/// Effects in the order they apply: an evolved-duration bonus goes last.
+priv fn application_order(effects: [EffectSpec]) -> Vec<EffectSpec> {
+    let out = [e for e in effects if e.effect_type != .ExtendEvolvedDuration]
+    for e in effects { if e.effect_type == .ExtendEvolvedDuration { out.push(e) } }
+    out
+}
+
+priv fn resolve_effect(mut r: Runner, base: str, spec: EffectSpec) -> ResolvedEffect {
+    let drain = r.stamina_drain_overrides.lookup(base)
+    let greens = r.green_skills_used.len()
+    ResolvedEffect {
+        target: spec.target
+        effect_type: spec.effect_type
+        base_duration: spec.base_duration
+        modifier: resolve_modifier(spec, mut r.skill_rng, drain, greens)
+    }
+}
+
+priv fn activate_skill(mut r: Runner, skill: PendingSkill) {
+    let base = base_skill_id(skill.skill_id)
+    let distance = r.course_distance
+    for spec in application_order(skill.effects) {
+        let effect = resolve_effect(mut r, base, spec)
+        // An effect on someone else never touches the caster. The race routes it after the tick.
+        if effect.is_emitted() {
+            r.emitted_debuffs.push(EmittedDebuff {
+                skill_id: skill.skill_id.clone(), effect, target_strategy: skill.target_strategy,
+            })
+            continue
+        }
+        if effect.modifier > 0.0 {
+            r.activated_advantage_effect_types |= 1u64 << effect.effect_type.code().to_u64()
+        }
+        let scale = if skill.rarity == .Evolution { r.modifiers.evolved_duration_scale } else { 1.0 }
+        apply_own_effect(mut r, skill.skill_id, effect, effect.base_duration * (distance / 1000.0) * scale)
+    }
+    let half: u64 = if r.position >= distance / 2.0 { 1 } else { 0 }
+    r.skills_activated_half_race_map[half] += 1
+    r.skills_activated_phase_map[r.phase.index()] += 1
+    r.skills_activated_count += 1
+    r.used_skills.push(skill.skill_id.clone())
+    if skill.cooldown is .Some(cooldown) {
+        r.skill_cooldown_until.insert(base.clone(), r.accumulate_time.t + cooldown * (distance / 1000.0))
+    }
+    // After the effects, so a skill that counts greens does not count itself.
+    for tag in skill.tags {
+        if tag >= 601 && tag <= 615 {
+            r.green_skills_used.insert(base.clone())
+            break
+        }
+    }
+}
+
+/// Raises a stat, never below 1.
+priv fn raise(stat: f64, by: f64) -> f64 { std.f64.max(stat + by, 1.0) }
+
+/// The effects that work the same on their caster and on a target. Returns whether it applied one.
+priv fn apply_shared_effect(
+    mut r: Runner, mut active: ActiveEffects, skill_id: str, effect: ResolvedEffect, duration: f64,
+) -> bool {
+    let running = ActiveSkill {
+        skill_id: skill_id.clone()
+        timer: Timer { t: -duration }
+        modifier: effect.modifier
+        target: effect.target
+        effect_type: effect.effect_type
+    }
+    match effect.effect_type {
+        .SpeedUp => { r.adjusted_stats.speed = raise(r.adjusted_stats.speed, effect.modifier) }
+        .StaminaUp => {
+            r.adjusted_stats.stamina = raise(r.adjusted_stats.stamina, effect.modifier)
+            r.base_stats.stamina = raise(r.base_stats.stamina, effect.modifier)
+        }
+        .PowerUp => {
+            r.adjusted_stats.power = raise(r.adjusted_stats.power, effect.modifier)
+            r.power_skill_modifier += effect.modifier
+        }
+        .GutsUp => { r.adjusted_stats.guts = raise(r.adjusted_stats.guts, effect.modifier) }
+        .WisdomUp => { r.adjusted_stats.wit = raise(r.adjusted_stats.wit, effect.modifier) }
+        .MultiplyStartDelay => { r.start_delay *= effect.modifier }
+        .SetStartDelay => { r.start_delay = effect.modifier }
+        .TargetSpeed => {
+            r.modifiers.target_speed.add(effect.modifier)
+            active.target_speed.push(move running)
+        }
+        .Accel => {
+            r.modifiers.accel.add(effect.modifier)
+            active.accel.push(move running)
+        }
+        .CurrentSpeed => {
+            r.modifiers.current_speed.add(effect.modifier)
+            active.current_speed.push(move running)
+        }
+        .CurrentSpeedWithNaturalDeceleration => {
+            r.modifiers.current_speed.add(effect.modifier)
+            active.current_speed.push(move running)
+        }
+        .LaneMovementSpeed => active.lane_speed.push(move running)
+        .ChangeLane => active.change_lane.push(move running)
+        .Recovery => {
+            r.stamina.recover(effect.modifier)
+            if r.phase.index() >= 2 && !r.is_last_spurt { r.update_last_spurt(true) }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn apply_own_effect(mut r: Runner, skill_id: str, effect: ResolvedEffect, duration: f64) {
+    if effect.effect_type == .Recovery && effect.modifier > 0.0 { r.heals_activated_count += 1 }
+    let active = std.mem.take(mut r.own_effects)
+    let done = apply_shared_effect(mut r, mut active, skill_id, effect, duration)
+    r.own_effects = move active
+    if done { return }
+    match effect.effect_type {
+        .ChangeStrategy => { r.position_keep_strategy = .Runaway }
+        .ExtendEvolvedDuration => { r.modifiers.evolved_duration_scale = effect.modifier }
+        .ActivateRandomGold => activate_random_golds(mut r, effect.modifier.to_u64())
+        // The rushed roll already read RushedChance off the pending list, and RushedDuration only
+        // ever hits opponents.
+        _ => {}
+    }
+}
+
+/// Fires up to `count` gold skills the runner has not used, picked at random.
+priv fn activate_random_golds(mut r: Runner, count: u64) {
+    let seen: Set<str> = Set.new()
+    let golds: Vec<u64> = []
+    for i in 0..r.pending_skills.len() {
+        let rarity = r.pending_skills[i].rarity
+        if rarity != .Gold && rarity != .Evolution { continue }
+        let stat_only = false
+        for e in r.pending_skills[i].effects { if e.effect_type.code() <= 5 { stat_only = true } }
+        if !stat_only && seen.insert(base_skill_id(r.pending_skills[i].skill_id).clone()) { golds.push(i) }
+    }
+    let i = golds.len()
+    while i > 0 {
+        i -= 1
+        golds.swap(i, r.random_gold_rng.uniform(i.to_u32() + 1).to_u64())
+    }
+    for k in 0..std.num.min(count, golds.len()) {
+        let skill = r.pending_skills[golds[k]].clone()
+        activate_skill(mut r, skill)
+        r.pending_removal.insert(skill.skill_id.clone())
+    }
+}
+
+/// Fires the debuffs the caller scripted onto this runner.
+pub fn Runner.process_debuffs(mut r: Runner) {
+    expire_effects(mut r.received_effects, mut r.modifiers)
+    let i = r.pending_debuffs.len()
+    while i > 0 {
+        i -= 1
+        let trigger = r.pending_debuffs[i].trigger
+        if r.position < trigger.start { continue }
+        let debuff = r.pending_debuffs.remove(i) ?? continue
+        if r.position >= trigger.end { continue }
+        let base = base_skill_id(debuff.skill_id)
+        for spec in application_order(debuff.effects) {
+            let effect = resolve_effect(mut r, base, spec)
+            r.receive_effect(debuff.skill_id, effect)
+        }
+    }
+}
+
+/// Applies an effect that came from outside.
+pub fn Runner.receive_effect(mut r: Runner, skill_id: str, effect: ResolvedEffect) {
+    r.landed_debuffs.push(LandedDebuff {
+        skill_id: skill_id.clone(), position: r.position, effect_type: effect.effect_type, target: effect.target,
+    })
+    let duration = effect.base_duration * (r.course_distance / 1000.0)
+    let active = std.mem.take(mut r.received_effects)
+    apply_shared_effect(mut r, mut active, skill_id, effect, duration)
+    r.received_effects = move active
+    // A Frenzied debuff restarts a rush with a fixed length. It does not extend it and does not stack.
+    if effect.effect_type == .RushedDuration && r.is_rushed {
+        r.rushed_timer.t = 0.0
+        r.rushed_max_duration = std.f64.max(effect.modifier, 0.0)
+        r.rushed_timer_locked = true
+    }
+}

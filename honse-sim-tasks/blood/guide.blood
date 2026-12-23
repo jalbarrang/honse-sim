@@ -1,0 +1,517 @@
+namespace honse_tasks
+
+// Splits `archive/race-mechanics.md` into the chapters and the README of docs/race-mechanics.
+//
+// The source is one long Google Docs export: a hand-written table of contents, `{#anchor}` marks on
+// headings, and links to those marks. The split drops the contents (the README has new ones), points
+// every link at a chapter file and heading, repairs heading levels, collects six short sections in one
+// chapter and removes needless backslashes. The words stay the author's, and `check_split` proves it.
+
+const GUIDE_DIR: str = "docs/race-mechanics"
+/// The hand-written contents, by line. Lines count from 1 everywhere here, as in an editor.
+const CONTENTS: (u64, u64) = (13, 266)
+const SOURCE_LINES: u64 = 1600
+/// Backslashes the export put before these do nothing. Markdown's own marks and LaTeX keep theirs.
+const NEEDLESS_ESCAPES: str = "!.:-+=~&()\\"
+
+const PARTS: [str; 5] = [
+    "Part I — Foundations",
+    "Part II — Movement & stamina",
+    "Part III — Skills",
+    "Part IV — Track behaviour",
+    "Part V — Reference",
+]
+
+priv enum Title {
+    /// The first heading of the source.
+    Kept,
+    /// Ours, in place of the first heading of the source.
+    Replaced(str),
+    /// Ours, above sections that keep their headings one level lower.
+    Added(str),
+}
+
+priv struct Chapter {
+    file: str
+    label: str
+    blurb: str
+    part: u64
+    /// First and last source line of each piece.
+    blocks: Vec<(u64, u64)>
+    title: Title = .Kept
+}
+
+priv fn Chapter.holds(c: Chapter, line: u64) -> bool { c.blocks.any() { b => line >= b.0 && line <= b.1 } }
+
+priv fn chapters() -> Vec<Chapter> {
+    [
+        Chapter {
+            file: "00-introduction.md"
+            label: "Introduction"
+            blurb: "Who wrote this, where the race-mechanics data comes from and how to read the document."
+            part: 0
+            blocks: [(1, 12)]
+            title: .Replaced("Introduction")
+        },
+        Chapter {
+            file: "01-concepts.md"
+            label: "Concepts"
+            blurb: "Frame rate, sections, phases and bashin — the units the rest of the guide is built on."
+            part: 0
+            blocks: [(267, 295)]
+        },
+        Chapter {
+            file: "02-stats.md"
+            label: "Stats"
+            blurb: "Raw, base and adjusted stats, and every modifier that turns one into the next."
+            part: 0
+            blocks: [(296, 364)]
+        },
+        Chapter {
+            file: "03-speed.md"
+            label: "Speed"
+            blurb: "Target speed, base speed, last spurt, blocking and minimum speed."
+            part: 1
+            blocks: [(365, 473)]
+        },
+        Chapter {
+            file: "04-acceleration.md"
+            label: "Acceleration"
+            blurb: "Base acceleration, start dash and natural deceleration."
+            part: 1
+            blocks: [(474, 528)]
+        },
+        Chapter {
+            file: "05-hp.md"
+            label: "HP"
+            blurb: "Stamina, HP consumption, recovery skills and what happens when a uma runs out."
+            part: 1
+            blocks: [(529, 582)]
+        },
+        Chapter {
+            file: "06-skills.md"
+            label: "Skills"
+            blurb: "Activation chance, ability/time/duration scaling and every skill condition the engine checks."
+            part: 2
+            blocks: [(583, 898)]
+        },
+        Chapter {
+            file: "07-lane.md"
+            label: "Lane"
+            blurb: "Lane-change speed, target lane, blocking, overlapping and vision."
+            part: 3
+            blocks: [(899, 1032)]
+        },
+        Chapter {
+            file: "08-position-keeping.md"
+            label: "Position Keeping"
+            blurb: "Pacemaker, front-runner and non-front-runner modes, pace-up-ex and the rushed state."
+            part: 3
+            blocks: [(1052, 1142)]
+        },
+        Chapter {
+            file: "09-spot-struggle.md"
+            label: "Spot Struggle"
+            blurb: "The lead competition that starts when runners fight for the same position."
+            part: 3
+            blocks: [(1143, 1168)]
+        },
+        Chapter {
+            file: "10-charge-up.md"
+            label: "Charge Up"
+            blurb: "Charge up / fully charged and conserve power / release, with their trigger conditions."
+            part: 3
+            blocks: [(1199, 1259)]
+        },
+        Chapter {
+            file: "11-compete-before-spurt.md"
+            label: "Compete Before Spurt"
+            blurb: "Position adjustment before the last spurt, and the stamina-keep variant."
+            part: 3
+            blocks: [(1260, 1324)]
+        },
+        Chapter {
+            file: "12-secure-lead.md"
+            label: "Secure Lead"
+            blurb: "The condition for holding the front and what it grants."
+            part: 3
+            blocks: [(1325, 1377)]
+        },
+        Chapter {
+            file: "13-wiz-limit-break-buff.md"
+            label: "Wiz Limit Break Buff"
+            blurb: "The wisdom limit-break buff: triggers, values and stacking."
+            part: 3
+            blocks: [(1417, 1497)]
+        },
+        Chapter {
+            file: "14-race-courses.md"
+            label: "Race Courses"
+            blurb: "Position and world transform, slope, course events and lane geometry."
+            part: 4
+            blocks: [(1513, 1559)]
+        },
+        Chapter {
+            file: "15-short-mechanics.md"
+            label: "Short Mechanics"
+            blurb: "Start delay, dueling, stamina limit break, zenkai spurt, finish time and misc frame notes."
+            part: 4
+            blocks: [(1033, 1051), (1169, 1198), (1378, 1401), (1402, 1416), (1498, 1512), (1560, 1600)]
+            title: .Added("Short Mechanics")
+        },
+    ]
+}
+
+const README_HEAD: [str; 7] = [
+    "# Uma Musume Race Mechanics",
+    "",
+    "by **KuromiAK**",
+    "",
+    "A book-style edition of KuromiAK's reverse-engineered reference for how _Umamusume: Pretty Derby_ actually simulates a race — speed, acceleration, HP, skills, lane logic and the position-keeping modes. Formulas are kept as inline LaTeX (`$$...$$`).",
+    "",
+    "## Contents",
+]
+
+const README_TAIL: [str; 14] = [
+    "## Global edition",
+    "",
+    "For the short version scoped to what is live on the **Global** release — formulas, constants and thresholds, with JP-only mechanics flagged — start with [`GLOBAL.md`](./GLOBAL.md). It is maintained by hand; these chapters are its source.",
+    "",
+    "## About this edition",
+    "",
+    "- The prose is split, verbatim, from the single-file source into 15 chapters. Nothing was rewritten; heading levels, anchors and internal links were normalised for the book layout.",
+    "- The source's hand-written 127-entry table of contents is replaced by the contents above; all 172 internal links (contents entries plus in-prose cross-references) were rewritten to the new chapter files and GitHub-style anchors.",
+    "- The six shortest sections — Start delay, Dueling, Stamina limit break, Zenkai spurt, Finish time and Misc notes — are collected into [Short Mechanics](./chapters/15-short-mechanics.md).",
+    "- A cross-reference bug in the source is corrected here: the position-keeping bullet in [Charge Up](./chapters/10-charge-up.md) linked Lane's Normal Mode instead of Position Keeping's.",
+    "- The untouched original is kept at [`archive/race-mechanics.md`](./archive/race-mechanics.md) as the source of truth.",
+    "- The transformation is reproducible: run `blood run honse-sim-tasks -- split-guide` from the repository root; it checks every word, link and heading before it writes.",
+    "",
+    "> Content credit: **KuromiAK**. Mechanics derived from reverse engineering by [@umamusu_reveng](https://twitter.com/umamusu_reveng) and [@kak_eng](https://twitter.com/kak_eng) — see the introduction for the full credits.",
+]
+
+/// Three headings whose level does not fit the ones around them in the source.
+priv fn heading_level(line: u64, level: u64) -> u64 {
+    match line {
+        604 => 3
+        612 => 3
+        1056 => 2
+        _ => level
+    }
+}
+
+// Line 1214 links "position keep [normal mode]" to the Lane chapter. Its list is about position
+// keeping, so the chapter links to the heading the text means.
+const MENDED_LINE: u64 = 1214
+const MENDED_ANCHOR: str = "normal-mode"
+const STALE_LINK: str = "./07-lane.md#normal-mode"
+const MENDED_LINK: str = "./08-position-keeping.md#normal-mode"
+
+priv struct Heading {
+    line: u64
+    level: u64
+    text: str
+    anchor: str
+    file: str = ""
+    slug: str = ""
+}
+
+priv struct Page { file: str, text: str }
+
+priv fn char_text(c: u32) -> str {
+    let out = ""
+    std.text.push_char(mut out, std.text.Char(c))
+    out
+}
+
+priv fn is_word_char(c: u32) -> bool { c == '_' || std.text.is_alphanumeric(std.text.Char(c)) }
+
+/// The anchor GitHub gives a heading.
+priv fn slug_of(heading: str) -> str {
+    let out = ""
+    for c in std.text.lower(heading.trim()).chars() {
+        if c == ' ' || c == '\t' { out.push("-") } else if c == '-' || is_word_char(c) { out.push(char_text(c)) }
+    }
+    out
+}
+
+priv fn unescape(line: str) -> str {
+    let out = ""
+    let chars = [c for c in line.chars()]
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = char_text(chars[i + 1])
+            if !NEEDLESS_ESCAPES.contains(next) { out.push("\\") }
+            out.push(next)
+            i += 2
+        } else {
+            out.push(char_text(chars[i]))
+            i += 1
+        }
+    }
+    out
+}
+
+/// How many `#` open the line. 0 when it is not a heading.
+priv fn level_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '#' { n += 1 }
+    if n > 0 && n <= 6 && n < line.len() && line.byte(n) == ' ' { n } else { 0 }
+}
+
+priv fn read_headings(source: [str]) -> Vec<Heading> {
+    let out: Vec<Heading> = []
+    for i in 0..source.len() {
+        let level = level_of(source[i])
+        if level == 0 { continue }
+        let text = source[i][level..source[i].len()].trim()
+        let anchor = ""
+        if text.ends_with("}") {
+            if position(text, "{#", 0) is .Some(at) {
+                anchor = text[at + 2..text.len() - 1].clone()
+                text = text[0..at].trim()
+            }
+        }
+        out.push(Heading { line: i + 1, level, text: move text, anchor: move anchor })
+    }
+    out
+}
+
+/// Gives every heading its chapter, its final level and its anchor.
+priv fn place_headings(mut headings: Vec<Heading>, book: [Chapter]) {
+    for c in book {
+        let used: Map<str, u64> = Map.new()
+        let first = true
+        for i in 0..headings.len() {
+            let line = headings[i].line
+            if !c.holds(line) { continue }
+            headings[i].level = heading_level(line, headings[i].level)
+            match c.title {
+                .Kept => {}
+                .Added(_) => { headings[i].level += 1 }
+                .Replaced(title) => {
+                    if first {
+                        headings[i].text = title.clone()
+                        headings[i].level = 1
+                    }
+                }
+            }
+            first = false
+            let slug = slug_of(unescape(headings[i].text))
+            let seen = used.lookup(slug) ?? 0
+            used.insert(slug.clone(), seen + 1)
+            headings[i].file = c.file.clone()
+            headings[i].slug = if seen == 0 { move slug } else { "$slug-$seen" }
+        }
+    }
+}
+
+/// Where the target of a link that starts at `from` ends: at the first `)` without a backslash.
+priv fn link_end(text: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ')' { return .Some(i) }
+        if b == '(' { return .None }
+        i += if b == '\\' { 2 } else { 1 }
+    }
+    .None
+}
+
+/// Points every `](#anchor)` at its chapter file.
+priv fn relink(text: str, line: u64, headings: [Heading]) -> str fails { TaskError } {
+    let out = ""
+    let done: u64 = 0
+    while position(text, "](#", done) is .Some(at) {
+        let .Some(end) = link_end(text, at + 3) else {
+            out.push(text[done..at + 3])
+            done = at + 3
+            continue
+        }
+        let anchor = text[at + 3..end].clone().replace("\\", "")
+        out.push(text[done..at])
+        if line == MENDED_LINE && anchor == MENDED_ANCHOR {
+            out.push("]($MENDED_LINK)")
+        } else {
+            // The export repeats some anchors. The last one wins, as the archive's reader had it.
+            let target: Option<u64> = .None
+            for i in 0..headings.len() { if headings[i].anchor == anchor { target = .Some(i) } }
+            let .Some(t) = target else { fail TaskError { message: "line $line links to a heading that does not exist: $anchor" } }
+            out.push("](./${headings[t].file}#${headings[t].slug})")
+        }
+        done = end + 1
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// Drops blank lines at both ends and runs of them inside. Two spaces at a line end are Markdown's
+/// line break, so other lines keep theirs.
+priv fn tidy(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        let blank = line.trim() == ""
+        if blank && (out.is_empty() || out[out.len() - 1] == "") { continue }
+        out.push(if blank { "" } else { line.clone() })
+    }
+    while !out.is_empty() && out[out.len() - 1] == "" { let _ = out.pop() ?? "" }
+    out
+}
+
+priv fn footer(book: [Chapter], at: u64) -> str {
+    let links: Vec<str> = []
+    if at > 0 { links.push("[← ${book[at - 1].label}](./${book[at - 1].file})") }
+    links.push("[Contents](../README.md)")
+    if at + 1 < book.len() { links.push("[${book[at + 1].label} →](./${book[at + 1].file})") }
+    "\n---\n\n*${std.text.join(links, " · ")}*\n"
+}
+
+/// The chapter texts without their footers.
+priv fn split(source: [str], book: [Chapter]) -> Vec<Page> fails { TaskError } {
+    let headings = read_headings(source)
+    place_headings(mut headings, book)
+    let out: Vec<Page> = []
+    for c in book {
+        let lines: Vec<str> = []
+        if c.title is .Added(title) {
+            lines.push("# $title")
+            lines.push("")
+        }
+        for b in c.blocks {
+            for line in b.0..=b.1 {
+                let text = source[line - 1].clone()
+                for h in headings {
+                    if h.line == line {
+                        let marks = ""
+                        for _ in 0..h.level { marks.push("#") }
+                        text = "$marks ${h.text}"
+                    }
+                }
+                lines.push(unescape(relink(text, line, headings)?))
+            }
+        }
+        out.push(Page { file: c.file.clone(), text: "${std.text.join(tidy(lines), "\n")}\n" })
+    }
+    out
+}
+
+priv fn readme(book: [Chapter]) -> str {
+    let out = "${std.text.join(README_HEAD.to_vec(), "\n")}\n"
+    for part in 0..PARTS.len() {
+        out.push("\n### ${PARTS[part]}\n\n")
+        for c in book { if c.part == part { out.push("- **[${c.label}](./chapters/${c.file})** — ${c.blurb}\n") } }
+    }
+    "$out\n${std.text.join(README_TAIL.to_vec(), "\n")}\n"
+}
+
+/// Counts the words of a text without its markup and link targets.
+priv fn count_words(text: str, step: i64, mut counts: Map<str, i64>) -> u64 {
+    let total: u64 = 0
+    let word = ""
+    let chars = [c for c in "$text\n".chars()]
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        let pair: u32 = if i + 1 < chars.len() { chars[i + 1] } else { 0 }
+        let skip_to: u32 = if c == ']' && pair == '(' { ')' } else if c == '{' && pair == '#' { '}' } else { 0 }
+        if c == '\'' || is_word_char(c) {
+            word.push(char_text(c))
+        } else if word != "" {
+            let key = std.text.lower(word)
+            counts.insert(key.clone(), (counts.lookup(key) ?? 0) + step)
+            word = ""
+            total += 1
+        }
+        if skip_to != 0 { while i < chars.len() && chars[i] != skip_to { i += 1 } }
+        i += 1
+    }
+    total
+}
+
+/// What is wrong with a split. Empty when it is good.
+priv fn check_split(source: [str], book: [Chapter], pages: [Page]) -> Vec<str> {
+    let problems: Vec<str> = []
+
+    // Every line is in one chapter, in the old contents, or blank.
+    for i in 0..source.len() {
+        let line = i + 1
+        let owners: u64 = if line >= CONTENTS.0 && line <= CONTENTS.1 { 1 } else { 0 }
+        for c in book { if c.holds(line) { owners += 1 } }
+        if owners > 1 { problems.push("line $line is used $owners times") }
+        if owners == 0 && source[i].trim() != "" { problems.push("line $line is in no chapter") }
+    }
+
+    // The chapters hold the author's words and only those.
+    let counts: Map<str, i64> = Map.new()
+    for i in 0..source.len() {
+        let line = i + 1
+        if line >= CONTENTS.0 && line <= CONTENTS.1 { continue }
+        let _ = count_words(if line == 1 { "Introduction" } else { source[i].clone() }, 1, mut counts)
+    }
+    for i in 0..pages.len() {
+        let _ = count_words(pages[i].text, -1, mut counts)
+        if book[i].title is .Added(title) { let _ = count_words(title, 1, mut counts) }
+    }
+    counts.for_each { word, n => if n != 0 { problems.push("the word \"$word\" is off by $n") } }
+
+    let anchors: Set<str> = Set.new()
+    for p in pages {
+        let used: Map<str, u64> = Map.new()
+        let before: u64 = 0
+        let titles: u64 = 0
+        for line in p.text.lines() {
+            let level = level_of(line)
+            if level == 0 { continue }
+            if level == 1 { titles += 1 }
+            if level > before + 1 { problems.push("${p.file} skips a heading level at: $line") }
+            before = level
+            let slug = slug_of(line[level..line.len()])
+            let seen = used.lookup(slug) ?? 0
+            used.insert(slug.clone(), seen + 1)
+            let _ = anchors.insert(if seen == 0 { "./${p.file}#$slug" } else { "./${p.file}#$slug-$seen" })
+        }
+        if titles != 1 { problems.push("${p.file} has $titles titles") }
+        if p.text.contains("{#") || p.text.contains("](#") { problems.push("${p.file} still has an old anchor") }
+    }
+    for i in 0..pages.len() {
+        let p = pages[i]
+        let at: u64 = 0
+        while position(p.text, "](./", at) is .Some(start) {
+            let end = p.text.find_from(")", start) ?? p.text.len()
+            let target = p.text[start + 2..end]
+            if !anchors.contains(target) { problems.push("${p.file} links to $target, which does not exist") }
+            at = end
+        }
+        if book[i].holds(MENDED_LINE) && p.text.contains(STALE_LINK) {
+            problems.push("${p.file} still links to $STALE_LINK")
+        }
+    }
+    problems
+}
+
+/// Every file of the split, footers included.
+priv fn split_files() -> Vec<Page> needs { std.sys.Fs } fails { TaskError } {
+    let source = read_file("$GUIDE_DIR/archive/race-mechanics.md")?.split("\n").slice(0, SOURCE_LINES)
+    let book = chapters()
+    let pages = split(source, book)?
+    let problems = check_split(source, book, pages)
+    if !problems.is_empty() { fail TaskError { message: "the split is wrong:\n${std.text.join(problems, "\n")}" } }
+    let out: Vec<Page> = [Page { file: "README.md", text: readme(book) }]
+    for i in 0..pages.len() {
+        out.push(Page { file: "chapters/${pages[i].file}", text: "${pages[i].text}${footer(book, i)}" })
+    }
+    out
+}
+
+pub fn split_guide() needs { std.sys.Fs, std.sys.Stdio } fails { TaskError } {
+    let files = split_files()?
+    make_dir("$GUIDE_DIR/chapters")?
+    for f in files { write_file("$GUIDE_DIR/${f.file}", f.text)? }
+    say("Wrote the README and ${files.len() - 1} chapters. Every word, link and heading checks out.")?
+}
+
+test "the guide on disk is what the archive makes" {
+    provide { std.sys.Host } {
+        for f in split_files()? { assert read_file("$GUIDE_DIR/${f.file}")? == f.text }
+    }
+}

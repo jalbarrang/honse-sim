@@ -1,0 +1,146 @@
+namespace honse_tasks
+
+/// Blood changes between versions, so everything is built and checked with this one. The workflows in
+/// `.github` install it.
+const BLOOD_VERSION: str = "0.0.19"
+const PACKAGE_DIR: str = "honse-sim-wasm/pkg"
+const LOADER_DIR: str = "honse-sim-wasm/js"
+
+/// Runs a program and shows its output as it comes. Answers whether it succeeded.
+priv fn succeeds(program: str, args: [str], env: Option<Vec<str>>) -> bool needs { std.sys.Process } fails { TaskError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd.env = env.clone()
+    let done = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail TaskError { message: "cannot run $program. Is it installed and in PATH?" }
+    }
+    is_success(done)
+}
+
+pub fn is_success(done: std.sys.Output) -> bool { done.status is .Code { code: 0 } }
+
+/// Runs a program and keeps its output.
+pub fn output_of(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { TaskError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail TaskError { message: "cannot run $program. Is it installed and in PATH?" }
+    }
+}
+
+priv fn require_blood() needs { std.sys.Process } fails { TaskError } {
+    let found = output_of("blood", ["--version"])?.stdout.trim()
+    if !found.starts_with("blood $BLOOD_VERSION ") {
+        fail TaskError { message: "Blood $BLOOD_VERSION is required, found: $found" }
+    }
+}
+
+pub fn run_gates(quick: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    require_blood()?
+    let failed: Vec<str> = []
+    for gate in ["check", "lint", "test"] {
+        say("== blood $gate")?
+        if !succeeds("blood", [gate.clone()], .None)? { failed.push("blood $gate") }
+    }
+    if !quick {
+        say("== npm package")?
+        // Report a broken package next to the other gates.
+        let built = try build_package()
+        if built is .Err(e) {
+            say(e.message)?
+            failed.push("npm package")
+        }
+    }
+    if !failed.is_empty() { fail TaskError { message: "failed: ${std.text.join(failed, ", ")}" } }
+    say("All gates passed.")?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn child_dirs(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) ?? []
+    [std.path.join(path, e.name) for e in entries]
+}
+
+/// Blood does not ship a WebAssembly linker. Looks at `$BLOOD_WASM_LD`, then for LLVM's lld, then for
+/// the copy that a Rust toolchain carries.
+priv fn find_wasm_linker() -> str needs { std.sys.Fs, std.sys.Env } fails { TaskError } {
+    let places: Vec<str> = [std.sys.Env.var("BLOOD_WASM_LD") ?? ""]
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { places.push(std.path.join(dir, "wasm-ld")) }
+    places.push("/opt/homebrew/opt/lld/bin/wasm-ld")
+    for dir in child_dirs("/usr/lib") { if dir.contains("/llvm-") { places.push(std.path.join(dir, "bin/wasm-ld")) } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for toolchain in child_dirs(std.path.join(home, ".rustup/toolchains")) {
+        for target in child_dirs(std.path.join(toolchain, "lib/rustlib")) {
+            places.push(std.path.join(target, "bin/gcc-ld/wasm-ld"))
+        }
+    }
+    for place in places { if place != "" && is_file(place) { return place.clone() } }
+    fail TaskError { message: "wasm-ld is required. Install it with: brew install lld (macOS) or apt-get install lld (Linux)" }
+}
+
+priv fn npm_manifest(version: str) -> str {
+    """
+    {
+      "name": "honse-sim",
+      "type": "module",
+      "description": "WebAssembly adapter for the honse-sim race simulation engine.",
+      "version": "$version",
+      "license": "GPL-3.0-only",
+      "repository": {
+        "type": "git",
+        "url": "https://github.com/jalbarrang/honse-sim"
+      },
+      "files": [
+        "uma_sim_wasm_bg.wasm",
+        "uma_sim_wasm.js",
+        "uma_sim_wasm.d.ts"
+      ],
+      "main": "uma_sim_wasm.js",
+      "types": "uma_sim_wasm.d.ts",
+      "sideEffects": false
+    }
+    """
+}
+
+pub fn build_package() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    require_blood()?
+    let version = shared_version()?
+    let linker = find_wasm_linker()?
+    std.sys.Fs.remove_tree(PACKAGE_DIR) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot empty $PACKAGE_DIR" } }
+    make_dir(PACKAGE_DIR)?
+
+    let env: Vec<str> = ["BLOOD_WASM_LD=$linker"]
+    for pair in std.sys.Env.vars() { if pair.0 != "BLOOD_WASM_LD" { env.push("${pair.0}=${pair.1}") } }
+    let args: Vec<str> = [
+        "build", "honse-sim-wasm", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"
+        "-o", "$PACKAGE_DIR/uma_sim_wasm_bg.wasm"
+    ]
+    if !succeeds("blood", args, .Some(move env))? { fail TaskError { message: "the WebAssembly build failed" } }
+    for name in ["uma_sim_wasm.js", "uma_sim_wasm.d.ts"] { write_file("$PACKAGE_DIR/$name", read_file("$LOADER_DIR/$name")?)? }
+    write_file("$PACKAGE_DIR/LICENSE", read_file("LICENSE")?)?
+    write_file("$PACKAGE_DIR/package.json", npm_manifest(version))?
+
+    // The compiler cannot see the loader, so prove that the two halves still fit.
+    if !succeeds("node", ["$LOADER_DIR/check-package.mjs", PACKAGE_DIR], .None)? {
+        fail TaskError { message: "the built package does not work" }
+    }
+    say("Built honse-sim@$version in $PACKAGE_DIR")?
+}
+
+/// Installs a pre-commit hook. Git starts hooks as programs, so the file itself is two lines of shell.
+pub fn install_hook() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    let found = output_of("git", ["rev-parse", "--git-path", "hooks"])?
+    if !is_success(found) { fail TaskError { message: "this is not a Git repository" } }
+    let dir = found.stdout.trim()
+    let path = std.path.join(dir, "pre-commit")
+    if is_file(path) && !read_file(path)?.contains("honse-sim-tasks") {
+        fail TaskError { message: "$path already exists and is not ours. Remove it first" }
+    }
+    make_dir(dir)?
+    write_file(path, "#!/bin/sh\nexec blood run honse-sim-tasks -- gates --quick\n")?
+    if !succeeds("chmod", ["+x", path.clone()], .None)? { fail TaskError { message: "cannot make $path executable" } }
+    say("Pre-commit hook installed at $path")?
+}

@@ -1,0 +1,67 @@
+namespace honse
+
+test "the same seed gives the same numbers and another seed does not" {
+    let a = Rng.from_seed(42)
+    let b = Rng.from_seed(42)
+    let c = Rng.from_seed(43)
+    let first = [a.int32() for _ in 0..8]
+    assert first == [b.int32() for _ in 0..8]
+    assert first != [c.int32() for _ in 0..8]
+}
+
+test "a child stream differs from its parent" {
+    let parent = Rng.from_seed(9)
+    let child = parent.spawn_child()
+    assert [child.int32() for _ in 0..4] != [parent.int32() for _ in 0..4]
+}
+
+test "random numbers stay in range" (seed: u64) {
+    let rng = Rng.from_seed(seed)
+    for _ in 0..1000 {
+        let x = rng.random()
+        assert x >= 0.0 && x < 1.0
+        assert rng.uniform(7) < 7
+    }
+}
+
+test "the accumulator loses less than a plain sum" {
+    let exact = Accumulator {}
+    let plain: f64 = 0.0
+    exact.add(1.0e16)
+    plain += 1.0e16
+    for _ in 0..1000 {
+        exact.add(1.0)
+        plain += 1.0
+    }
+    exact.add(-1.0e16)
+    plain -= 1.0e16
+    assert (exact.total() - 1000.0).abs() <= (plain - 1000.0).abs()
+    assert near(exact.total(), 1000.0, 1.0)
+}
+
+test "windows clip, join and split" {
+    let a = Window.new(0.0, 10.0)
+    assert a.intersect(Window.new(5.0, 20.0)) == Window.new(5.0, 10.0)
+    assert !a.intersect(Window.new(10.0, 20.0)).is_valid()
+    assert clip([a, Window.new(20.0, 30.0)], Window.new(5.0, 25.0)) == [Window.new(5.0, 10.0), Window.new(20.0, 25.0)]
+    assert union_windows([a, Window.new(5.0, 15.0)], [Window.new(20.0, 25.0)]) == [Window.new(0.0, 15.0), Window.new(20.0, 25.0)]
+    let holes = subtract_windows([Window.new(0.0, 100.0)], [Window.new(10.0, 20.0), Window.new(50.0, 60.0)])
+    assert holes == [Window.new(0.0, 10.0), Window.new(20.0, 50.0), Window.new(60.0, 100.0)]
+}
+
+test "a runaway is a front runner for matching" {
+    assert Strategy.Runaway.base() == .FrontRunner
+    assert strategy_matches(.Runaway, .FrontRunner)
+    assert strategy_matches(.FrontRunner, .Runaway)
+    assert !strategy_matches(.PaceChaser, .LateSurger)
+}
+
+// The values Rust's libm gives, so races stay the same on every machine.
+test "the math functions match the reference bits" {
+    assert pow(2.0, 0.5).to_bits() == (2.0f64).sqrt().to_bits()
+    assert exp(0.0) == 1.0
+    assert ln(1.0) == 0.0
+    assert log10(1000.0) == 3.0
+    assert pow(10.0, 3.0) == 1000.0
+    assert near(pow(200.0 * 500.0, 0.708) * 0.0001, 0.34754, 0.001)
+}

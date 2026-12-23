@@ -1,0 +1,144 @@
+namespace honse_accuracy
+
+// Where random skills fire, compared with two other simulators (see each file's `source`). Neither
+// is the game, so this checks a shape: even inside a phase or a straight, and an equal chance for
+// every corner whatever its length.
+//
+// A bucket may differ by 6% or by three standard errors of the reference, whichever is more. A big
+// reference makes a strict test, and a small one cannot fail on its own noise.
+
+const PLACEMENT_DIR: str = "honse-sim/tests/fixtures/placement"
+const DRAWS: u64 = 1000000
+const BATCH: u64 = 4000
+const SEED: u64 = 203497510
+/// How much of ours a bucket may hold when the reference has nothing there.
+const MISSING_SHARE: f64 = 0.002
+const TOLERANCE: f64 = 0.06
+const CORNER_RATIO_TOLERANCE: f64 = 0.01
+const SIGMA: f64 = 3.0
+
+priv struct PlacementCase {
+    skill_id: str
+    policy: honse.SamplePolicy
+    regions: Vec<honse.Window>
+    /// How often the reference first fired in each bucket.
+    seen: Vec<f64>
+    total: f64
+}
+
+priv fn policy_named(name: str) -> honse.SamplePolicy fails { honse_wire.CallError } {
+    match name {
+        "allCornerRandom" => .AllCornerRandom
+        "cornerRandom" => .CornerRandom
+        "straightRandom" => .StraightRandom
+        "random" => .Random
+        _ => fail honse_wire.CallError { message: "unknown placement policy $name" }
+    }
+}
+
+priv fn read_case(v: honse_wire.Value, buckets: u64) -> PlacementCase fails { honse_wire.CallError } {
+    let seen: Vec<f64> = [0.0 for _ in 0..buckets]
+    let sum: f64 = 0.0
+    if v.field("firstActivations")? is .Object(counts) {
+        for c in counts {
+            let n = c.1.as_f64()?
+            sum += n
+            let at = std.num.parse_u64(c.0) ?? buckets
+            if at < buckets { seen[at] = n }
+        }
+    }
+    let total = v.optional("totalFirstActivations") { x => x.as_f64()? }? ?? 0.0
+    PlacementCase {
+        skill_id: v.field("skillId")?.as_text()?
+        policy: policy_named(v.field("policy")?.as_text()?)?
+        regions: v.list("regions") { r =>
+            let ends = r.as_series()?
+            honse.Window { start: ends[0], end: ends[1] }
+        }?
+        seen: move seen
+        total: if total > 0.0 { total } else { sum }
+    }
+}
+
+priv fn first_draws(c: PlacementCase, bucket: f64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0 for _ in 0..c.seen.len()]
+    let rng = honse.Rng.from_seed(SEED)
+    for _ in 0..DRAWS / BATCH {
+        for drawn in c.policy.sample(c.regions, BATCH, mut rng) {
+            if !drawn.is_empty() { out[(drawn[0].start / bucket).to_u64()] += 1.0 }
+        }
+    }
+    out
+}
+
+/// A region's first bucket and its last 10m read low in the reference, which writes the position one
+/// tick after a skill fires.
+priv fn is_comparable(regions: [honse.Window], low: f64, bucket: f64) -> bool {
+    regions.any() { r => low >= r.start + bucket - 1e-9 && low + bucket <= r.end - 10.0 + 1e-9 }
+}
+
+/// The average count of the buckets well inside a region, and their sum.
+priv fn density(counts: [f64], r: honse.Window, bucket: f64) -> (f64, f64) {
+    let from = ((r.start + bucket) / bucket).ceil().to_u64()
+    let to = ((r.end - bucket) / bucket).floor().to_u64()
+    let sum: f64 = 0.0
+    for i in from..to { sum += counts[i] }
+    (sum / (to - from).to_f64(), sum)
+}
+
+priv fn drift(c: PlacementCase, bucket: f64) -> Vec<str> {
+    let ours = first_draws(c, bucket)
+    let out: Vec<str> = []
+    for i in 0..ours.len() {
+        let low = i.to_f64() * bucket
+        if !is_comparable(c.regions, low, bucket) { continue }
+        let share = ours[i] / DRAWS.to_f64()
+        if c.seen[i] == 0.0 {
+            if share > MISSING_SHARE { out.push("${c.skill_id}: ${fixed(low, 0)}m has ${fixed(share, 4)} of ours, the reference none") }
+            continue
+        }
+        let theirs = c.seen[i] / c.total
+        let allowed = std.f64.max(TOLERANCE, SIGMA * (theirs * (1.0 - theirs) / c.total).sqrt() / theirs)
+        if (share / theirs - 1.0).abs() > allowed {
+            out.push("${c.skill_id}: ${fixed(low, 0)}m share ${fixed(share, 5)}, reference ${fixed(theirs, 5)}")
+        }
+    }
+    // Per bucket, an equal chance per corner looks almost the same as a chance by length. The ratio
+    // between two corners tells them apart.
+    if c.policy == .AllCornerRandom && c.regions.len() == 2 {
+        let mine = density(ours, c.regions[1], bucket).0 / density(ours, c.regions[0], bucket).0
+        let left = density(c.seen, c.regions[0], bucket)
+        let right = density(c.seen, c.regions[1], bucket)
+        let allowed = std.f64.max(CORNER_RATIO_TOLERANCE, SIGMA * (1.0 / left.1 + 1.0 / right.1).sqrt())
+        if (mine / (right.0 / left.0) - 1.0).abs() > allowed {
+            out.push("${c.skill_id}: corner ratio ${fixed(mine, 4)}, reference ${fixed(right.0 / left.0, 4)}")
+        }
+    }
+    out
+}
+
+test "random skills land where the reference simulators put them" {
+    provide { std.sys.Host } {
+        let problems: Vec<str> = []
+        let cases: u64 = 0
+        for entry in std.sys.Fs.list(PLACEMENT_DIR)? {
+            if !entry.name.ends_with(".json") { continue }
+            let text = std.sys.Fs.read_text(std.path.join(PLACEMENT_DIR, entry.name))?
+            let root = honse_wire.value_from_json(std.json.Cursor.new(std.bytes.of_str(text)))?
+            let bucket = root.field("bucketMetres")?.as_f64()?
+            let buckets = (root.field("courseDistance")?.as_f64()? / bucket).ceil().to_u64()
+            let skills = root.list("skills") { v => read_case(v, buckets)? }?
+            for c in skills {
+                cases += 1
+                for p in drift(c, bucket) { problems.push(p.clone()) }
+            }
+        }
+        assert cases > 0
+        assert std.text.join(problems, "\n") == ""
+    }
+}
+
+test "an order compared with itself is 1 and reversed is -1" {
+    assert spearman([0, 1, 2, 3], [0, 1, 2, 3]) == 1.0
+    assert spearman([0, 1, 2, 3], [3, 2, 1, 0]) == -1.0
+}

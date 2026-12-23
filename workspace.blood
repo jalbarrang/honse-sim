@@ -1,0 +1,1 @@
+Workspace { members: ["honse-sim", "honse-sim-wire", "honse-sim-wasm", "honse-sim-accuracy", "honse-sim-tasks"] }

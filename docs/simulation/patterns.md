@@ -1,112 +1,42 @@
 # Simulation patterns
 
-## Shared runner kernel
+One race loop, `Race.tick` in `honse-sim/blood/race/race.blood`, runs both kinds of race. `Engine.Contested` is a live field. `Engine.Vacuum` is a synthetic one with configured dueling rates. The runner step (`honse-sim/blood/runner/step.blood`) never asks which one it is in: `surroundings` resolves a `FieldInputs` value for each runner, and the step reads only that.
 
-The `honse-sim` crate contains shared primitives and two engine modules. Each engine resolves `FieldInputs`, then calls the same runner step kernel. The kernel does not inspect the engine or ask if a live field exists.
+Each tick is 1/15 second. Each round uses its own seed (`master_seed + round`) and `Race.prepare_round` resets everything, so a round can be run again on its own and come out the same.
 
-Each tick uses a fixed duration of 1/15 second. Each round uses a deterministic seed and resets reusable state before the first tick.
+## A tick
 
-### Per-tick allocation discipline
+1. `Field.observe` takes one picture of the field: positions, order, pacer. Every runner reads this same picture, so it does not matter who moves first.
+2. Each runner that is still racing gets its `FieldInputs` and takes one step.
+3. Debuffs cast this tick are delivered, aimed with the same picture.
+4. Dueling (contested only) and spot struggle run over the whole field.
+5. Finishers are ordered by the time they crossed the line.
 
-The tick is the hot path: a 100-sample run is roughly 100 x 1200 ticks x field-size runner steps, so anything allocated per runner per tick is allocated hundreds of thousands of times. Both engines therefore reuse engine-owned state instead of allocating in the loop.
+After the tick, the recorders in `honse-sim/blood/observe/` read the race. They never change it. `Race` keeps what the last tick did (`ticked`, `just_finished`, `routed`) for them.
 
-- `Race::field_views` holds one `FieldView` per runner, refilled in place each tick by `race_support::refill_field_view`. A view carries two series projected from the frozen snapshot (`other_snapshots`, `active_runners`); rebuilding them per runner per tick was O(n^2) allocations per tick.
-- `FieldOrderTracker::runner_order` is a dense `OrderMap` indexed by `RunnerId`, not a `HashMap`. Ids are assigned densely from zero and runners are never removed, so a lookup is an array index; the tick rebuilds the map and clones it once instead of hashing it and cloning twice.
-- Finished membership is a `u64` bitmask (`Race::finished_mask`) over those same dense ids, so "has this runner finished?" is O(1) rather than a scan of `finished_runners` per runner.
-- `RunnerView::other_snapshots` and `active_runners` return `&[T]` borrowed from the view. Conditions read them many times per tick (once per pending skill per runner), so returning an owned `Vec` allocated on every evaluation.
-- Field ordering uses `sort_unstable_by` with an explicit ascending-`RunnerId` tiebreak. That reproduces the previous stable sort's tie order (entries are built in id order) without the merge sort's temporary allocation, so it is not a behaviour change.
+## Order is part of the result
 
-Measured on the 53 captured races in `honse-sim-wasm/tests/fixtures/captures/`
-(real builds, median 18 skills per runner, 9 runners per race), 8 rounds each:
-the contested engine went from 39.2 to 20.7 ms/round (-47%).
+Anything that feeds the random stream or an ordered output must have an explicit order. An earlier version numbered effects while it walked a hash map, so two runs of one seed gave different telemetry. Blood's `Map` keeps insertion order until something is removed. Do not depend on it after a removal: sort, or use a list.
 
-That is two separate wins, and the second one is much larger than the first. The
-kernel work above is worth about -8% on its own; everything else came from the
-read-model collectors. Per round, before and after:
+## Speed
 
-| Stage | before | after |
-|---|---|---|
-| engine kernel, no observers | 7.0 | 7.1 |
-| `RaceSimDataCollector`, every runner focused | +21.7 | +4.7 |
-| `RaceEventLogCollector` | +8.2 | +10.0 |
-| site-shaped run (both collectors, focus = full field) | 37.5 | 22.3 |
+The tick is the hot path. A 100-sample run is about 100 x 1200 ticks x field size runner steps, so an allocation per runner per tick happens hundreds of thousands of times. Keep per-tick state in the race and reuse it.
 
-So the projections, not the kernel, dominate a real simulation, and the kernel is
-now only about a third of one. The site always pays the telemetry cost:
-`raceSimParamsToWasm` forces `focusRunnerIds` to the whole field so the result
-adapter can rebuild every runner's position and lane traces.
-
-What made `RaceSimDataCollector` cheap:
-
-- The focus set is a dense runner-id-to-trace-slot table built once, not a
-  `contains` scan plus a `find` per runner per tick.
-- The instant-effect log is gated on the runner's activation counter. It used to
-  call `skill_static_effects`, which materialises every effect of every carried
-  skill with a `String` clone each (~72 entries for 18 skills), on every tick for
-every focused runner, when only a tick that actually activated something can
-consume it.
-- `reconcile_effects` closes logs with `retain` instead of cloning every open key
-  into a scratch `Vec` each tick.
-
-The event log is now the largest single component and is the next thing to
-attack.
-
-A flat-mob field measures very differently (7.6 ms/round at nine runners),
-because mobs carry no skills and the snapshot machinery is then a large share of
-a much smaller total. Benchmark against the captured races, not a synthetic
-field.
-
-### Telemetry must not depend on hash order
-
-`count_effects` returns a `BTreeMap`, not a `HashMap`, and that is load-bearing.
-`reconcile_effects` opens logs by iterating that map and hands each one the next
-`execution_id`, so hash iteration order decided which activation got which id and
-the order of logs sharing a skill id. Two runs of the same seed produced
-different telemetry. Sorted iteration makes the read model reproducible; the
-keys are small and few, so the ordered map costs nothing measurable.
-
-This is the same class of bug the approximate-condition tick documents: anywhere
-a `HashMap` is iterated into an ordered output or an RNG stream, the order is
-part of the result. Make it explicit or make it sorted.
+Measure with the captured races in `honse-sim-wasm/tests/fixtures/captures/`, not with a flat mob field. Mobs carry no skills, and skills are most of the work. Telemetry costs more than the race itself when every runner is watched.
 
 ## Contested engine
 
-`honse_sim::contested` models runners in one live field. Use it when runner interactions must affect the result.
-
-The engine does these steps for each tick:
-
-1. Build one immutable field snapshot.
-2. Derive order, pacer, proximity, and field views from the snapshot.
-3. Resolve one `FieldInputs` value for each runner.
-4. Update all runners against the same snapshot.
-5. Route targeted effects.
-6. Coordinate dueling and spot struggle.
-7. Send lifecycle events to observers.
-
-The standard race and contested comparison use cases accept 2 to 12 runners. The default standard field has nine runners, and contested comparison can add generated mob runners.
-
-Primary code:
-
-- `honse-sim/src/contested/race.rs`
-- `honse-sim/src/contested/simulation.rs`
-- `honse-sim/src/contested/collectors.rs`
+Use it when what runners do to each other must affect the result. The standard race and the contested comparison accept 2 to 12 runners. The comparison can add generated mob runners.
 
 ### Lane movement
 
-Over a live field the runner step resolves its target lane with the documented rules (`honse-sim/src/primitives/runner/lane.rs`): vision cone, overtake targets, candidate lanes around each target's crowd scored by distance with the early-race outside penalty, the six normal-mode rules, the extra move lane from the final corner, a 1.5 s overtake linger, the overlap bump, and side blocking as the test for whether a move is possible. Front blocking caps speed at 0.988 to 1.0 times the blocker's speed. The doc measures lanes in course widths; the engine keeps meters and scales the doc's constants (lane change speed, the inward drift, the final-corner lane) by the course width where it reads them. Two numbers are named as assumptions in that module: the longitudinal reach of the "inside uma" in normal-mode rule 5 (3 m, the crowd distance) and the pace-down target lane 0.18 read as meters against the doc's unit, because the captures score worse with it in widths (`honse-sim-wasm/tests/capture_accuracy.rs`). The vacuum engine keeps its approximate lane path; `FieldInputs::lane_neighbors` is `None` there.
+Over a live field the runner step resolves its target lane with the documented rules (`honse-sim/blood/runner/lane.blood`): vision cone, overtake targets, candidate lanes around each target's crowd scored by distance with the early-race outside penalty, the six normal-mode rules, the extra move lane from the final corner, a 1.5 s overtake linger, the overlap bump, and side blocking as the test for whether a move is possible. Front blocking caps speed at 0.988 to 1.0 times the blocker's speed. The doc measures lanes in course widths; the engine keeps meters and scales the doc's constants (lane change speed, the inward drift, the final-corner lane) by the course width where it reads them. Two numbers are named as assumptions in that module: the longitudinal reach of the "inside uma" in normal-mode rule 5 (3 m, the crowd distance) and the pace-down target lane 0.18 read as meters against the doc's unit, because the captures score worse with it in widths (`honse-sim-accuracy/`). The vacuum engine keeps its approximate lane path; `FieldInputs.live_lanes` is false there.
 
 ## Vacuum engine
 
-`honse_sim::vacuum` models a primary runner with synthetic field conditions. Use it for isolated comparisons where emergent field interaction is not necessary.
+It models one runner, or a compared pair, with an approximate field. Use it for isolated comparisons.
 
-The engine uses approximate condition policies and configured dueling rates. Dueling stays synthetic; spot struggle runs the shared coordinator (`honse-sim/src/primitives/spot_struggle.rs`) over the runners who are actually present, so the mechanic behaves the same in both engines and simply sees a smaller field. It collects telemetry for the first `focus_count` runners only (default 1). A same-race vacuum compare passes 2 so both contestants pace off each other in one field. Context runners can affect race setup and do not increase the result payload.
-
-Primary code:
-
-- `honse-sim/src/vacuum/race.rs`
-- `honse-sim/src/vacuum/simulation.rs`
-- `honse-sim/src/vacuum/collectors.rs`
-- `honse-sim/src/primitives/spot_struggle.rs` (shared with the contested engine)
+Conditions about the field are approximated, and dueling uses configured rates. Spot struggle runs the shared rule (`honse-sim/blood/race/spot_struggle.blood`) over the runners who are actually present, so the mechanic is the same in both engines and simply sees a smaller field. Telemetry covers the first `focus_count` runners only (default 1). A same-race comparison passes 2 so both contestants pace off each other in one field.
 
 ### Synced RNG
 
@@ -130,15 +60,15 @@ Keep simulation state separate from output projections. Add a collector when a c
 
 ### On-demand replay projection
 
-The replay projection (`honse-sim/src/contested/replay.rs`) records every gate on every tick, which makes it the heaviest read model: on a nine-runner field it is roughly 40% of a 100-round run's engine time. The batch use case therefore takes `RaceSimParams::include_replays`, and the WASM `runRaceSim` leaves it `false`. A caller that wants frames asks for one round through `run_race_replay`, which regenerates that round on its own.
+The replay projection (`honse-sim/blood/observe/replay.blood`) records every gate on every tick, which makes it the heaviest read model: on a nine-runner field it is roughly 40% of a 100-round run's engine time. So the batch entry point, `runRaceSim`, never records one. A caller that wants frames asks for one round through `run_race_replay`, which regenerates that round on its own.
 
-`run_race_replay` reproduces the batch run's own round rather than merely a race of the same seed. `Race::prepare_round_at` pins the round counter that selects the sampled skill-trigger window (`realizations[round_iteration % len]`), which otherwise depends on how many rounds ran before it.
+`run_race_replay` reproduces the batch run's own round rather than merely a race of the same seed. `Race.prepare_round` takes the round number, which selects the sampled skill-trigger window.
 
-The WASM adapter packs the round into the capture's packed little-endian bytes (`honse-sim-wasm/src/replay_bytes.rs`) and returns one `Uint8Array`, so a round never becomes one JavaScript object per gate per frame. The site decodes it with `decodeRaceSimData`, the same reader a captured race goes through. `replay_bytes.rs` and the site's `encodeRaceScenarioBytes` (`src/modules/race-sim/share/race-scenario.ts`) must agree byte for byte; a golden-bytes test on each side pins the layout.
+`honse-sim-wire/blood/replay_bytes.blood` packs the round into the capture's little-endian bytes and returns one `Uint8Array`, so a round never becomes one JavaScript object per gate per frame. The site decodes it with `decodeRaceSimData`, the same reader a captured race goes through. That file and the site's `encodeRaceScenarioBytes` (`src/modules/race-sim/share/race-scenario.ts`) must agree byte for byte.
 
 ### Read-model series cross as typed arrays
 
-Every bulk per-tick series crosses the WASM boundary as a `Float32Array` (and integer channels as `Int32Array`) instead of letting serde build one JS array per channel. This covers the compare read models (`runCompare`, `runContestedCompare`, `runPlannerCompare`, `runBasinCompare` — `compare_data_to_js`, `position_data_to_js`, `basin_data_to_js`) and the race-sim focus telemetry (`collected_to_js`, `race_sim_result_to_js`).
+Every bulk per-tick series crosses the WASM boundary as a `Float32Array` (and integer channels as `Int32Array`). This covers the compare read models (`runCompare`, `runContestedCompare`, `runPlannerCompare`, `runBasinCompare`) and the race-sim focus telemetry. `honse-sim-wire/blood/results.blood` writes them.
 
 The consumers hold these payloads for every sampled round — the compare worker accumulates them before reducing, and the race-sim result keeps every round for the track view and the charts — so the series dominate memory. Measured:
 
@@ -147,19 +77,19 @@ The consumers hold these payloads for every sampled round — the compare worker
 | compare, one runner | 500 | 3.0M numbers | 12.0 MB external + ~1 MB heap | ~35 MB on the JS heap |
 | race-sim focus, nine runners | 100 | 3.9M numbers | 15.4 MB external + ~4 MB heap | one object per sample per tick |
 
-The compare call is also about 20% faster. The engine still computes in `f64` — only these read models narrow, and the largest quantisation error measured over 100 compare rounds is 6.1e-5 m on position, 9.5e-7 m/s on velocity, and 1.8e-6 s on time. A regression back to `number[]` or per-sample objects would still typecheck, so `tests/typed-read-model-series.test.ts` pins the contract at runtime.
+The compare call is also about 20% faster. The engine still computes in `f64` — only these read models narrow, and the largest quantisation error measured over 100 compare rounds is 6.1e-5 m on position, 9.5e-7 m/s on velocity, and 1.8e-6 s on time. A regression back to `number[]` or per-sample objects would still typecheck, so the consumer's `tests/typed-read-model-series.test.ts` pins the contract at runtime.
 
 ### Compare reduces in the engine
 
 A comparison is read as a summary plus four races per panel, so `runCompare`
 returning every round made the boundary carry a batch to compute a dozen
-numbers. `primitives/compare_summary.rs` owns that reduction now: the bashin
+numbers. `honse-sim/blood/compare/summary.blood` owns that reduction now: the bashin
 deltas, mechanic spans, stamina spreads, ledger means, and per-skill activation
 profiles.
 
 `WasmCompareAccumulator` is a mergeable accumulator. Each `run*` call races its
 chunk inside the engine and folds it in, so nothing crosses per chunk; `merge`
-combines chunks in Rust; `finish` returns the summary. The summary names the
+combines chunks in the engine; `finish` returns the summary. The summary names the
 sample behind each statistic, and the consumer re-runs those rounds through
 `roundIndices` — the same index-pinned entry point `runRaceReplay` uses. Twelve
 rounds instead of 500, and one implementation for every consumer of the engine.
@@ -177,57 +107,51 @@ Two invariants hold the numbers still:
 
 The skill/unique basin and the skill planner ask narrower questions and get
 leaner read models for it (`runBasinCompare`, `runPlannerCompare`). Their
-reductions live in `primitives/skill_bashin.rs`: the bashin delta (whole race or
+reductions live in `honse-sim/blood/compare/skill.blood`: the bashin delta (whole race or
 a window of it), the tracked skill's activation metadata, and the confidence
 summary. Both entry points reuse a baseline the caller would otherwise re-run
-per candidate, so the baseline arrives as a read model and is wrapped in an
-engine handle (`WasmSkillBaseline`, `WasmPositionBaseline`): `summarize` races
+per candidate, so the baseline arrives as a read model and is held by a
+JavaScript object (`WasmSkillBaseline`, `WasmPositionBaseline`): `summarize` races
 the candidate inside the engine and returns statistics, and `payloads` rebuilds
 only the four races a chart draws, by index.
 
-The window delta is the same one `vacuum/ranking.rs` measures, so the ranker,
-the basin, and the planner can no longer disagree about what a skill was worth.
-
-Shared observer and projection code:
-
-- `honse-sim/src/primitives/events.rs`
-- `honse-sim/src/primitives/compare.rs`
-- `honse-sim/src/primitives/projection.rs`
+The ranker uses the same window delta, so the ranker,
+the basin, and the planner cannot disagree about what a skill was worth.
 
 ## Capture accuracy harness
 
-`honse-sim-wasm/tests/capture_accuracy.rs` replays real game races through the contested engine and scores the result against the game's own replay. It is the feedback loop for reducing model error: every fixture is one race the game actually ran.
+`honse-sim-accuracy` replays real game races through the contested engine and scores the result against the game's own replay. It is the feedback loop for reducing model error: every fixture is one race the game actually ran.
 
 A fixture holds two things:
 
-- The `WasmRaceSimParams` a downstream would send for that race, with every runner pinned to its recorded gate and start delay through `CreateRunner::gate` and `CreateRunner::forced_start_delay`.
+- The `runRaceSim` parameters a downstream would send for that race, with every runner pinned to its recorded gate and start delay through `CreateRunner.gate` and `CreateRunner.forced_start_delay`.
 - The decoded `RaceSimulateData` payload: per-frame distance, speed, and HP, per-runner results, and every skill activation with its time.
 
-torena-hub's `pnpm run race:fixture <horseACT capture> --out honse-sim-wasm/tests/fixtures/captures` writes them. The Rust side only reads JSON, so the game data decoder and skill resolution stay outside this workspace.
+torena-hub's `pnpm run race:fixture <horseACT capture> --out honse-sim-wasm/tests/fixtures/captures` writes them. This side only reads JSON, so the game data decoder and skill resolution stay outside this workspace.
 
-Each fixture runs twice over `ACCURACY_SAMPLES` seeds (default 8, deterministic). The harness sets `RaceSimParams::include_replays` (the batch app endpoint leaves it off) because it scores the per-frame trajectory. `ACCURACY_FIXTURE=<substring>` narrows a run to matching files, and a higher sample count is the right tool when digging into one race. The engine packages build with `opt-level = 3` under the test profile so the suite stays under a minute.
+Each fixture runs twice over `ACCURACY_SAMPLES` seeds (default 8, deterministic). `ACCURACY_FIXTURE=<substring>` narrows a run to matching files, and a higher sample count is the right tool when digging into one race.
 
 - **free**: the engine rolls skill activations itself. This scores the whole model, randomness included, against one drawn outcome, so it is noisy by construction.
-- **pinned**: skills the game fired are forced at the recorded distance with `forced_positions`, skills it never fired are removed, the last spurt starts at the recorded distance through `CreateRunner::forced_last_spurt_distance`, rushed spells run where the game recorded them through `forced_rushed_regions` with the engine's own rushed roll disabled, and downhill mode runs where the recorded HP drain shows its 0.4 factor through `forced_downhill_regions` with the per-second roll disabled. What remains is deterministic (speed, acceleration, HP) plus the rolls the replay never records, so a pinned residual is either a formula error, one of those rolls, or a field interaction such as blocking.
+- **pinned**: skills the game fired are forced at the recorded distance with `forced_positions`, skills it never fired are removed, the last spurt starts at the recorded distance through `CreateRunner.forced_last_spurt_distance`, rushed spells run where the game recorded them through `forced_rushed` with the engine's own rushed roll disabled, and downhill mode runs where the recorded HP drain shows its 0.4 factor through `forced_downhill` with the per-second roll disabled. What remains is deterministic (speed, acceleration, HP) plus the rolls the replay never records, so a pinned residual is either a formula error, one of those rolls, or a field interaction such as blocking.
 
 Scores per run: finish time MAE and bias, winner hit rate, Spearman rank correlation of the finish order, spurt start MAE, skill activation error, and, over the recorded frames, trajectory MAE, speed and HP MAE and bias, and lane MAE. Lane is in meters from the rail; the replay's `lane_position` is 10000 units per course width, as in the game's capture. Frames are matched by time, not index: the engine's replay starts at the first tick while the game records a frame at 0. A per-runner breakdown prints under each pinned run with speed and HP bias per race phase, so an aggregate points at a runner and a phase.
 
-The harness runs locally only: the test is `#[ignore]`d and runs with `cargo test -p honse-sim-wasm --test capture_accuracy -- --ignored --nocapture`. `baseline.json` stores the last accepted scores. The test fails when finish time MAE or trajectory MAE regress past a small tolerance. Accept a new baseline with `UPDATE_ACCURACY_BASELINE=1` only in the change that moves the mechanics, and say why in that change.
+The harness runs locally only, from the repository root: `blood run honse-sim-accuracy`. `baseline.json` stores the last accepted scores. It exits with an error when finish time MAE or trajectory MAE regress past a small tolerance. Accept a new baseline with `UPDATE_ACCURACY_BASELINE=1` only in the change that moves the mechanics, and say why in that change.
 
 Outcomes the replay does not record and the engine still rolls in pinned mode: per-section wit variance and dueling. Lane position and the blocking runner are recorded but have no seam; the per-runner report prints the blocked share per phase for the game and the engine side by side, which is where the closers' late-race speed excess shows up as overtaking time. The recorded spurt distance pins the transition only; the spurt speed follows from the HP formula for that transition.
 
-The engine's replay records a frame at time 0, the prepared field standing in the gates, and then one per tick, the same shape as the game's capture. Collectors receive it through `RaceObserver::on_runner_prepared`.
+The engine's replay records a frame at time 0, the prepared field standing in the gates, and then one per tick, the same shape as the game's capture.
 
 ## Add a simulation use case
 
 1. Choose the contested engine or the vacuum engine.
-2. Define a Rust parameter type and result type in that engine.
+2. Define a parameter type and a result type in `honse-sim/blood/race/simulate.blood` or `honse-sim/blood/compare/`.
 3. Validate field size, sample count, and engine-specific settings before setup.
-4. Construct one reusable race aggregate.
-5. Attach observers before the sample loop.
+4. Build one race with `RaceSetup.build` and reuse it for every round.
+5. Give the recorders the race after each tick.
 6. Use `master_seed + round_index` for each round.
-7. Call `prepare_round` before each run.
+7. Call `Race.prepare_round` before each run.
 8. Add deterministic tests for equal seeds and seed-offset batches.
-9. Add DTO conversion in `honse-sim-wasm` only for use cases that external consumers request.
+9. Add input reading and result writing in `honse-sim-wire`, and a case in `honse-sim-wasm/blood/exports.blood`, only for use cases that external consumers request.
 
 Do not add consumer-side statistics or UI shaping to an engine. Return domain telemetry and let the consumer derive presentation-specific summaries.

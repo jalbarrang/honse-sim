@@ -1,0 +1,24 @@
+namespace honse
+
+const MOB_STRATEGIES: [Strategy; 9] = [
+    .Runaway, .FrontRunner, .FrontRunner, .PaceChaser, .PaceChaser, .PaceChaser, .LateSurger, .LateSurger, .EndCloser,
+]
+
+/// The stat every mob gets when a compared field is filled up.
+pub const CONTESTED_FILL_MOB_STATS: i32 = 600
+
+/// Runners with flat stats and no skills, to fill a field.
+pub fn generate_mob_runners(count: u64, stat: i32) -> Vec<CreateRunner> {
+    let out: Vec<CreateRunner> = []
+    for i in 0..count {
+        out.push(CreateRunner {
+            outfit_id: "100101"
+            name: "Mob $i"
+            mood: .Normal
+            strategy: MOB_STRATEGIES[i % 9]
+            aptitudes: RunnerAptitudes { distance: .A, strategy: .A, surface: .A }
+            stats: StatLine { speed: stat, stamina: stat, power: stat, guts: stat, wit: stat }
+        })
+    }
+    out
+}

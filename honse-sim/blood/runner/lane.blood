@@ -1,0 +1,216 @@
+namespace honse
+
+/// The runner whose lane is being decided.
+@derive(Copy, Eq)
+pub struct LaneSelf {
+    pub id: u32
+    pub position: f64
+    pub current_lane: f64
+    pub current_speed: f64
+    pub target_speed: f64
+    pub phase_index: u64
+    pub extra_move_lane: f64
+    pub out_of_hp: bool
+    pub pace_down: bool
+    pub on_final_straight: bool
+    pub front_blocker: Option<u32>
+}
+
+@derive(Copy, Eq)
+pub struct LaneCourse {
+    pub course_width: f64
+    pub horse_lane: f64
+    pub max_lane_distance: f64
+}
+
+const VISIBLE_DISTANCE: f64 = 20.0
+const CROWD_DISTANCE: f64 = 3.0
+const CANDIDATE_HALF_WIDTH_LANES: f64 = 0.8
+const SIDE_SPACE_DISTANCE: f64 = 1.05
+const PACE_DOWN_LANE: f64 = 0.18
+const OVERLAP_BUMP_LANES: f64 = 0.4
+
+/// How far a runner drifts in per decision, in course widths.
+pub const INWARD_DRIFT_WIDTHS: f64 = 0.05
+/// Overtake mode outlives its last target by this long.
+pub const OVERTAKE_LINGER_SECONDS: f64 = 1.5
+
+/// Whether `other` is inside the cone ahead, which widens with distance.
+priv fn is_visible(me: LaneSelf, other: Rival, course: LaneCourse) -> bool {
+    let gap = other.position - me.position
+    if !(gap >= 0.0 && gap <= VISIBLE_DISTANCE) { return false }
+    let half_width = ((gap / VISIBLE_DISTANCE) * 11.5 * course.horse_lane + 2.0 * course.horse_lane) / 2.0
+    (other.current_lane - me.current_lane).abs() <= half_width
+}
+
+/// Slower runners ahead that this one can catch within 15 seconds.
+pub fn overtake_targets(me: LaneSelf, others: [Rival], course: LaneCourse) -> Vec<Rival> {
+    let out: Vec<Rival> = []
+    for other in others {
+        if other.id == me.id { continue }
+        if me.front_blocker == .Some(other.id) {
+            out.push(other)
+            continue
+        }
+        let gap = other.position - me.position
+        if !(gap >= 1.0 && gap <= VISIBLE_DISTANCE) || !is_visible(me, other, course) { continue }
+        let closing = me.current_speed - other.current_speed
+        let catchable = closing > 0.0 && gap / closing < 15.0
+        let slower = other.target_speed < me.target_speed
+            || (other.is_front_blocked && other.current_speed < me.target_speed)
+        if catchable && slower { out.push(other) }
+    }
+    out
+}
+
+/// Whether nobody alongside stands between the runner and `lane`.
+pub fn side_space_free(me: LaneSelf, others: [Rival], lane: f64, course: LaneCourse) -> bool {
+    let margin = CANDIDATE_HALF_WIDTH_LANES * course.horse_lane
+    let outward = lane >= me.current_lane
+    let low = if outward { me.current_lane } else { lane - margin }
+    let high = if outward { lane + margin } else { me.current_lane }
+    for other in others {
+        if other.id != me.id
+            && (other.position - me.position).abs() < SIDE_SPACE_DISTANCE
+            && other.current_lane > low
+            && other.current_lane < high
+            && (other.current_lane - me.current_lane).abs() > std.f64.EPSILON { return false }
+    }
+    true
+}
+
+/// Whether someone visible holds `lane` before position `until`.
+priv fn lane_occupied(me: LaneSelf, others: [Rival], lane: f64, until: f64, course: LaneCourse) -> bool {
+    let half_width = CANDIDATE_HALF_WIDTH_LANES * course.horse_lane
+    for other in others {
+        if other.id != me.id
+            && is_visible(me, other, course)
+            && other.position >= me.position
+            && other.position <= until
+            && (other.current_lane - lane).abs() <= half_width { return true }
+    }
+    false
+}
+
+/// The target and everyone packed next to it, found by spreading from runner to runner.
+priv fn crowd_around(me: u32, target: Rival, others: [Rival], course: LaneCourse) -> Vec<Rival> {
+    let crowd: Vec<Rival> = [target]
+    let frontier: Vec<Rival> = [target]
+    while !frontier.is_empty() {
+        let member = frontier[frontier.len() - 1]
+        frontier.truncate(frontier.len() - 1)
+        for other in others {
+            if other.id == me { continue }
+            let known = false
+            for c in crowd { if c.id == other.id { known = true } }
+            if known { continue }
+            let lane_gap = (other.current_lane - member.current_lane).abs()
+            if (other.position - member.position).abs() <= CROWD_DISTANCE
+                && lane_gap > 0.0
+                && lane_gap < 2.0 * course.horse_lane {
+                crowd.push(other)
+                frontier.push(other)
+            }
+        }
+    }
+    crowd
+}
+
+/// How far a lane is. Moving out costs more early in the race and a little more late.
+priv fn lane_cost(me: LaneSelf, lane: f64) -> f64 {
+    let outside = lane > me.current_lane
+    let coefficient: f64 = if !outside || me.phase_index == 1 { 1.0 } else if me.phase_index == 0 { 100.0 } else { 1.15 }
+    (lane - me.current_lane).abs() * coefficient
+}
+
+/// The closest free lane that passes the targets: either side of their crowd, or straight on.
+priv fn overtake_lane(me: LaneSelf, targets: [Rival], others: [Rival], course: LaneCourse) -> f64 {
+    let candidates: Vec<f64> = []
+    let furthest = me.position
+    for target in targets {
+        furthest = std.f64.max(furthest, target.position)
+        let crowd = crowd_around(me.id, target, others, course)
+        let inner = crowd[0]
+        let outer = crowd[0]
+        for c in crowd {
+            if c.current_lane < inner.current_lane { inner = c }
+            if c.current_lane >= outer.current_lane { outer = c }
+        }
+        let inside = std.f64.clamp(inner.current_lane - course.horse_lane, 0.0, course.max_lane_distance)
+        if !lane_occupied(me, others, inside, inner.position + 0.5, course) { candidates.push(inside) }
+        let outside = std.f64.clamp(outer.current_lane + course.horse_lane, 0.0, course.max_lane_distance)
+        if !lane_occupied(me, others, outside, outer.position + 0.5, course) { candidates.push(outside) }
+    }
+    let ahead = if me.phase_index <= 1 && me.current_lane >= course.horse_lane {
+        me.current_lane - course.horse_lane
+    } else {
+        me.current_lane
+    }
+    if !lane_occupied(me, others, ahead, furthest + CROWD_DISTANCE, course) { candidates.push(ahead) }
+
+    let accepted = me.current_lane
+    let best = std.f64.INFINITY
+    for lane in candidates {
+        if !side_space_free(me, others, lane, course) { continue }
+        let cost = lane_cost(me, lane)
+        if cost < best {
+            best = cost
+            accepted = lane
+        }
+    }
+    if me.extra_move_lane >= 0.0 && accepted < me.extra_move_lane
+        && side_space_free(me, others, me.extra_move_lane, course) {
+        me.extra_move_lane
+    } else {
+        accepted
+    }
+}
+
+/// The lane a runner with nobody to pass heads for.
+priv fn cruising_lane(me: LaneSelf, others: [Rival], course: LaneCourse) -> f64 {
+    if me.out_of_hp { return me.current_lane }
+    if me.pace_down { return PACE_DOWN_LANE }
+    if me.on_final_straight && me.extra_move_lane > me.current_lane
+        && side_space_free(me, others, me.extra_move_lane, course) { return me.extra_move_lane }
+    if me.phase_index <= 1 {
+        let inward = std.f64.max(me.current_lane - INWARD_DRIFT_WIDTHS * course.course_width, 0.0)
+        if side_space_free(me, others, inward, course) { return inward }
+    }
+    if me.phase_index == 1 {
+        // The inside is taken: keep two lanes off the nearest runner there. How far along the course
+        // "inside" reaches is an assumption, the crowd distance.
+        let inside: Option<f64> = .None
+        for other in others {
+            if other.id == me.id || other.current_lane >= me.current_lane { continue }
+            if (other.position - me.position).abs() > CROWD_DISTANCE { continue }
+            inside = .Some(std.f64.max(inside ?? other.current_lane, other.current_lane))
+        }
+        if inside is .Some(lane) {
+            if me.current_lane - lane < 1.75 * course.horse_lane {
+                return std.f64.min(lane + 2.0 * course.horse_lane, course.max_lane_distance)
+            }
+        }
+    }
+    me.current_lane
+}
+
+/// Picks the mode and the lane to head for.
+pub fn choose_lane(me: LaneSelf, others: [Rival], course: LaneCourse, lingering: bool) -> (LaneMode, f64) {
+    let targets = overtake_targets(me, others, course)
+    if targets.is_empty() && !lingering { return (.Normal, cruising_lane(me, others, course)) }
+    (.Overtake, overtake_lane(me, targets, others, course))
+}
+
+/// The lane that separates two runners standing in the same spot. Only the outer one moves.
+pub fn overlap_bump(me: LaneSelf, others: [Rival], course: LaneCourse) -> Option<f64> {
+    let bump = OVERLAP_BUMP_LANES * course.horse_lane
+    for other in others {
+        if other.id != me.id
+            && (other.position - me.position).abs() < 0.4
+            && (other.current_lane - me.current_lane).abs() < bump
+            && (other.current_lane < me.current_lane || (other.current_lane == me.current_lane && other.id < me.id)) {
+            return .Some(std.f64.min(me.current_lane + bump, course.max_lane_distance))
+        }
+    }
+    .None
+}

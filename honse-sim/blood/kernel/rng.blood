@@ -1,0 +1,73 @@
+namespace honse
+
+/// xoshiro256**, seeded through SplitMix64.
+///
+/// A runner owns several of these (rushed, wit, downhill, ...), each seeded from its parent's next
+/// 32-bit draw, so one mechanic drawing more numbers cannot disturb another.
+@derive(Copy, Eq)
+pub struct Rng {
+    priv s0: u64
+    priv s1: u64
+    priv s2: u64
+    priv s3: u64
+}
+
+@overflow(wrap)
+priv fn split_mix(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+pub fn Rng.from_seed(seed: u64) -> Rng {
+    let state = seed
+    let s0 = split_mix(mut state)
+    let s1 = split_mix(mut state)
+    let s2 = split_mix(mut state)
+    let s3 = split_mix(mut state)
+    Rng { s0, s1, s2, s3 }
+}
+
+@overflow(wrap)
+priv fn next_u64(mut rng: Rng) -> u64 {
+    let result = (rng.s1 * 5).rotate_left(7) * 9
+    let t = rng.s1 << 17
+    rng.s2 ^= rng.s0
+    rng.s3 ^= rng.s1
+    rng.s1 ^= rng.s2
+    rng.s0 ^= rng.s3
+    rng.s2 ^= t
+    rng.s3 = rng.s3.rotate_left(45)
+    result
+}
+
+/// A uniform 32-bit value.
+pub fn Rng.int32(mut rng: Rng) -> u32 { (next_u64(mut rng) >> 32).to_u32() }
+
+/// A uniform value in `[0, 1)` with 53 bits of precision.
+pub fn Rng.random(mut rng: Rng) -> f64 {
+    (next_u64(mut rng) >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// A uniform integer in `[0, upper)` by Lemire's method, or `0` when `upper` is `0`.
+pub fn Rng.uniform(mut rng: Rng, upper: u32) -> u32 {
+    if upper == 0 { return 0 }
+    let span = upper.to_u64()
+    let m = rng.int32().to_u64() * span
+    if (m & 0xffffffff) < span {
+        // Reject the few low results that would bias the distribution.
+        let threshold = 0u64.wrapping_sub(span) % span
+        while (m & 0xffffffff) < threshold {
+            m = rng.int32().to_u64() * span
+        }
+    }
+    (m >> 32).to_u32()
+}
+
+/// An independent stream seeded from this one's next draw.
+pub fn Rng.spawn_child(mut rng: Rng) -> Rng { Rng.from_seed(rng.int32().to_u64()) }
+
+/// A placeholder stream for a field that is seeded before use.
+pub fn Rng.zeroed() -> Rng { Rng { s0: 0, s1: 0, s2: 0, s3: 0 } }

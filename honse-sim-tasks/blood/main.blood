@@ -1,0 +1,72 @@
+namespace honse_tasks
+
+// Repository chores. Run them from the repository root: `blood run honse-sim-tasks -- <task>`.
+
+const USAGE: str = "usage: blood run honse-sim-tasks -- <task>
+
+  gates [--quick]              check, lint, test and build the npm package (--quick: no package)
+  package                      build the npm package in honse-sim-wasm/pkg
+  version                      print the version every package carries
+  validate <version>           check that every package carries this version
+  bump                         write the next version, from the Conventional Commits since the last tag
+  npm-state <version> <file>   check whether npm already has this version, and that it is the same file
+  hooks                        install the Git pre-commit hook
+  split-guide                  rebuild docs/race-mechanics/chapters from the archive"
+
+/// A task that could not finish, in words for the person who ran it.
+pub struct TaskError { pub message: str }
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { TaskError } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => fail TaskError { message: "cannot write to the terminal" } }
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { TaskError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail TaskError { message: "cannot read $path. Run this from the repository root" }
+        std.Malformed { .. } => fail TaskError { message: "$path is not text" }
+    }
+}
+
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { TaskError } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot write $path" } }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { TaskError } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot create $path" } }
+}
+
+/// Where `needle` first is, at or after byte `from`.
+pub fn position(text: str, needle: str, from: u64) -> Option<u64> {
+    let found = try text.find_from(needle, from)
+    found.ok()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            run_task(args)?
+            0
+        } catch {
+            TaskError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn run_task(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { TaskError } {
+    let task = if args.is_empty() { "" } else { args[0].clone() }
+    match task {
+        "gates" => run_gates(args.len() > 1 && args[1] == "--quick")?
+        "package" => build_package()?
+        "version" => say(shared_version()?)?
+        "validate" if args.len() == 2 => validate_version(args[1])?
+        "bump" => bump_version()?
+        "npm-state" if args.len() == 3 => report_npm_state(args[1], args[2])?
+        "hooks" => install_hook()?
+        "split-guide" => split_guide()?
+        _ => fail TaskError { message: USAGE }
+    }
+}

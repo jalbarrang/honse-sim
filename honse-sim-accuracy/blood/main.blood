@@ -1,0 +1,203 @@
+namespace honse_accuracy
+
+// Replays captured races through the engine and scores them against the game's own replay.
+//
+// Each capture runs two ways, over `ACCURACY_SAMPLES` seeds (8 by default):
+//
+// - free: the engine rolls everything. This scores the whole model against one drawn outcome.
+// - pinned: skills, last spurts, rushed and downhill stretches happen where the game recorded them.
+//   What is left is speed, HP, and the rolls a replay does not record.
+//
+// `ACCURACY_FIXTURE=<text>` picks captures by name. `ACCURACY_TRACE=<gate>` prints one runner frame
+// by frame, and `ACCURACY_TRACE=field` every runner. `ACCURACY_NO_DUELING=1` shows how much dueling
+// matters, and the run then fails on purpose. `UPDATE_ACCURACY_BASELINE=1` accepts the new scores.
+//
+// Run `dueling` as the first argument for a report on how often duels happen.
+
+const DEFAULT_SAMPLES: u64 = 8
+/// A pinned race that fires other skills than the game did scores nothing useful.
+const MAX_PINNED_SKILL_ERROR: f64 = 0.05
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+pub fn sample_count() -> u64 needs { std.sys.Env } { std.num.parse_u64(env_text("ACCURACY_SAMPLES")) ?? DEFAULT_SAMPLES }
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let ok = try {
+            if args.len() > 0 && args[0] == "dueling" {
+                report_dueling()?
+                true
+            } else {
+                check_accuracy()?
+            }
+        } catch {
+            std.sys.IoError { .. } => explain("cannot read the captures or write the report. Run this from the repository root")
+            std.Malformed { .. } => explain("a capture is not text")
+            std.json.Bad { .. } => explain("a capture is not valid JSON")
+            honse_wire.CallError { message } => explain(message)
+        }
+        if ok { 0 } else { 1 }
+    }
+}
+
+priv fn explain(message: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+    false
+}
+
+priv fn replays_of(setup: honse.RaceSetup, seed: u64, count: u64) -> Vec<honse.RaceReplay> fails { honse_wire.CallError } {
+    let out: Vec<honse.RaceReplay> = []
+    for i in 0..count {
+        let result = try honse.run_race_replay(setup.clone(), seed.wrapping_add(i), i)
+        if result is .Err(e) { fail honse_wire.CallError { message: e.message() } }
+        if move result is .Ok(replay) { out.push(replay.clone()) }
+    }
+    out
+}
+
+priv fn check_accuracy() -> bool
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, honse_wire.CallError } {
+    let samples = sample_count()
+    let no_dueling = env_text("ACCURACY_NO_DUELING") != ""
+    let update = env_text("UPDATE_ACCURACY_BASELINE") != ""
+    if update && no_dueling { return explain("a run without dueling must not become the baseline") }
+    let files = capture_files(env_text("ACCURACY_FIXTURE"))?
+    if files.is_empty() { return explain("no captures match") }
+    let baseline = read_baseline()?
+    let next = Baseline {}
+    let problems: Vec<str> = []
+    say("capture accuracy over $samples seeds per run")?
+    for name in files {
+        let c = read_capture(name)?
+        say("${c.file} (course ${c.course_id}, ${c.horses.len()} runners, ${c.dropped_skills} skills dropped by the exporter)")?
+        let setup = honse_wire.read_setup(c.params)?
+        let seed = c.params.field("masterSeed")?.as_u64()?
+        if no_dueling { setup.settings.dueling = false }
+        if setup.runners.len() != c.results.len() { return explain("${c.file}: the replay has another number of runners") }
+        for i in 0..setup.runners.len() {
+            if setup.runners[i].gate != .Some(i.to_i64()) { return explain("${c.file}: every runner needs its own gate") }
+        }
+        let free = score(c, setup, replays_of(setup, seed, samples)?)
+        if !free.lane_mae.is_finite() { return explain("${c.file}: the recording has no lanes, so export it again") }
+        print_scores("free", free)?
+
+        pin_outcomes(c, mut setup)
+        let replays = replays_of(setup, seed, samples)?
+        let pinned = score(c, setup, replays)
+        print_scores("pinned", pinned)?
+        print_runners(c, setup, replays)?
+        let trace = env_text("ACCURACY_TRACE")
+        if trace == "field" {
+            print_field(c, setup, replays)?
+        } else if trace != "" {
+            let gate = std.num.parse_u64(trace) ?? c.horses.len()
+            if gate < c.horses.len() { print_trace(c, setup, replays, gate, seed)? }
+        }
+        if pinned.skill_activation_error >= MAX_PINNED_SKILL_ERROR {
+            return explain("${c.file}: the pinned run fired the wrong skills")
+        }
+        for p in baseline.regressions(c.file, "free", free) { problems.push(p.clone()) }
+        for p in baseline.regressions(c.file, "pinned", pinned) { problems.push(p.clone()) }
+        next.note(c.file, "free", free)
+        next.note(c.file, "pinned", pinned)
+    }
+    if update {
+        next.save()?
+        say("baseline updated")?
+        return true
+    }
+    if problems.is_empty() {
+        say("no score is worse than the baseline")?
+        return true
+    }
+    explain("accuracy got worse:\n${std.text.join(problems, "\n")}")
+}
+
+priv fn column(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn print_scores(label: str, s: Scores) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let name = ""
+    std.text.push_pad_end(mut name, label, 7, std.text.Char(' '))
+    say("  $name finish MAE ${fixed(s.finish_time_mae, 3)}s (bias ${signed(s.finish_time_bias, 3)}s)  winner ${column(fixed(s.winner_hit_rate * 100.0, 0), 3)}%  spearman ${fixed(s.order_spearman, 3)}  spurt MAE ${column(fixed(s.spurt_start_mae, 1), 6)}m  skill err ${fixed(s.skill_activation_error, 3)}  trajectory MAE ${column(fixed(s.trajectory_mae, 1), 5)}m  speed MAE ${fixed(s.speed_mae, 3)} (bias ${signed(s.speed_bias, 3)}) m/s  hp MAE ${column(fixed(s.hp_mae, 1), 5)} (bias ${column(signed(s.hp_bias, 1), 6)})  rushed agree ${fixed(s.rushed_agreement, 3)}  lane MAE ${fixed(s.lane_mae, 2)}m")?
+}
+
+/// One line per runner, so a bad score points at someone. Three numbers in a row are early, middle
+/// and late race.
+priv fn print_runners(c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let means = mean_samples(c, replays, setup.course.course_width)
+    let rounds = replays.len().to_f64()
+    say("          runner             style  obs fin  fin dev spurt dev  speed bias e/m/l            hp bias e/m/l             traj MAE  blocked m/l obs, sim  lane MAE e/m/l")?
+    for gate in 0..c.results.len() {
+        let finish: f64 = 0.0
+        let spurt: f64 = 0.0
+        for r in replays {
+            finish += r.results[gate].finish_time_raw.to_f64()
+            spurt += r.results[gate].last_spurt_start_distance.to_f64()
+        }
+        let e = [frame_errors(c, means, setup.course, .Some(gate), .Some(p)) for p in 0..3u64]
+        let whole = frame_errors(c, means, setup.course, .Some(gate), .None)
+        let name = ""
+        std.text.push_pad_end(mut name, c.horses[gate], 18, std.text.Char(' '))
+        say("          $name ${column("${setup.runners[gate].strategy.code()}", 5)} ${column(fixed(c.results[gate].finish_time_raw, 3), 8)} ${column(signed(finish / rounds - c.results[gate].finish_time_raw, 3), 8)} ${column(signed(spurt / rounds - c.results[gate].last_spurt_start_distance, 1), 9)}  ${biases(e)}  ${column(fixed(whole.mean(whole.distance_abs), 1), 7)}m  obs ${fixed(e[1].mean(e[1].blocked_observed), 2)}/${fixed(e[2].mean(e[2].blocked_observed), 2)} sim ${fixed(e[1].mean(e[1].blocked_sim), 2)}/${fixed(e[2].mean(e[2].blocked_sim), 2)}  ${fixed(e[0].lane_mae(), 2)}/${fixed(e[1].lane_mae(), 2)}/${fixed(e[2].lane_mae(), 2)}m")?
+    }
+    let all = [frame_errors(c, means, setup.course, .None, .Some(p)) for p in 0..3u64]
+    say("          field                                              ${biases(all)}")?
+}
+
+priv fn biases(e: [FrameErrors]) -> str {
+    let out = ""
+    for p in e { out.push("${column(signed(p.mean(p.speed_signed), 3), 7)} ") }
+    for p in e { out.push(" ${column(signed(p.mean(p.hp_signed), 1), 7)}") }
+    out
+}
+
+priv fn print_trace(
+    c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay], gate: u64, seed: u64,
+) needs { std.sys.Stdio } fails { std.sys.IoError, honse_wire.CallError } {
+    // The effects of the first round, to match a speed error to the skill behind it.
+    let first = honse.Sampling { nsamples: 1, master_seed: seed }
+    let result = honse.run_race_sim(setup.clone(), first, [gate.to_u32()]) catch {
+        _ => fail honse_wire.CallError { message: "the trace run failed" }
+    }
+    let effects: Vec<honse.EffectEntry> = []
+    result.collected[0].focus[0].skill_activations.for_each { _, entries => for e in entries { effects.push(e.clone()) } }
+    effects.sort_by { a, b => honse.cmp_f64(a.start, b.start) }
+    say("          effects in the first round: start-end m  skill  effect type")?
+    for e in effects { say("          ${column(fixed(e.start, 1), 7)}-${column(fixed(e.end, 1), 7)}  ${column(e.skill_id, 8)}  type ${e.effect_type}")? }
+    say("          gate $gate ${c.horses[gate]}: time | distance obs sim dev | speed obs sim dev | hp obs sim dev | rushed obs sim | lane m obs sim")?
+    let width = setup.course.course_width
+    let means = mean_samples(c, replays, width)
+    for i in 0..c.frames.len() {
+        let .Some(sim) = means[i][gate] else { continue }
+        let seen = c.sample(i, gate, width)
+        say("          ${column(fixed(c.frames[i].time, 2), 6)} | ${compared(seen.distance, sim.distance, 1, 7)} | ${compared(seen.speed, sim.speed, 2, 6)} | ${compared(seen.hp, sim.hp, 0, 6)} | ${fixed(seen.rushed, 0)} ${fixed(sim.rushed, 2)} | ${column(fixed(seen.lane ?? std.f64.NAN, 2), 5)} ${column(fixed(sim.lane ?? std.f64.NAN, 2), 5)}")?
+    }
+}
+
+priv fn compared(seen: f64, sim: f64, decimals: u64, width: u64) -> str {
+    "${column(fixed(seen, decimals), width)} ${column(fixed(sim, decimals), width)} ${column(signed(sim - seen, decimals), 6)}"
+}
+
+priv fn print_field(c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let width = setup.course.course_width
+    let means = mean_samples(c, replays, width)
+    say("          time | per gate: distance obs/sim  lane m obs/sim  blocked obs/sim")?
+    for i in 0..c.frames.len() {
+        let line = "          ${column(fixed(c.frames[i].time, 2), 6)} |"
+        for gate in 0..c.horses.len() {
+            let .Some(sim) = means[i][gate] else { continue }
+            let seen = c.sample(i, gate, width)
+            line.push(" $gate:${column(fixed(seen.distance, 1), 6)}/${column(fixed(sim.distance, 1), 6)} ${fixed(seen.lane ?? std.f64.NAN, 2)}/${fixed(sim.lane ?? std.f64.NAN, 2)} b${fixed(seen.blocked, 0)}/${fixed(sim.blocked, 2)}|")
+        }
+        say(line)?
+    }
+}

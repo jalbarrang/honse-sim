@@ -1,0 +1,205 @@
+namespace honse
+
+/// A runner still on the course, as everyone sees it at the start of a tick.
+@derive(Copy, Eq)
+pub struct Rival {
+    pub id: u32
+    pub position: f64
+    pub current_lane: f64
+    pub current_speed: f64
+    pub target_speed: f64
+    pub is_front_blocked: bool
+    pub strategy: Strategy
+    pub gate: i64
+    pub is_rushed: bool
+    pub is_dueling: bool
+    pub activated_advantage_effect_types: u64
+}
+
+/// The whole field at the start of a tick. Every runner reads this same picture, so it does not
+/// matter who moves first. The default is the field at the gate, where nobody has a place yet.
+pub struct Field {
+    /// Runners still on the course, by id.
+    pub runners: Vec<Rival> = []
+    /// The place of each runner, by id. 0 means it has none yet.
+    pub places: Vec<i64> = []
+    pub previous_places: Vec<i64> = []
+    pub pacer: Option<u32> = .None
+    pub pacer_position: Option<f64> = .None
+    pub pacer_strategy: Option<Strategy> = .None
+    pub leader_position: Option<f64> = .None
+    pub second_place_position: Option<f64> = .None
+    pub last_position: Option<f64> = .None
+    /// Finishers included.
+    pub num_total: i64 = 0
+    pub only_front_runner: bool = false
+}
+
+priv fn lookup_place(places: [i64], id: u32) -> Option<i64> {
+    let slot = id.to_u64()
+    if slot >= places.len() || places[slot] == 0 { return .None }
+    .Some(places[slot])
+}
+
+pub fn Field.order_of(f: Field, id: u32) -> Option<i64> { lookup_place(f.places, id) }
+pub fn Field.previous_order_of(f: Field, id: u32) -> Option<i64> { lookup_place(f.previous_places, id) }
+
+/// The furthest forward runner that keeps position with exactly this style.
+priv fn furthest(runners: [Runner], style: Strategy) -> Option<u32> {
+    let best: Option<u32> = .None
+    let position = std.f64.NEG_INFINITY
+    for r in runners {
+        if r.position_keep_strategy == style && (best.is_none() || r.position > position) {
+            best = .Some(r.id)
+            position = r.position
+        }
+    }
+    best
+}
+
+/// Who sets the pace. A front runner does. Without one, whoever set it before keeps the job, and at
+/// the start the most forward style is promoted to front runner.
+priv fn choose_pacer(mut runners: Vec<Runner>, current: Option<u32>) -> Option<u32> {
+    for style in [Strategy.Runaway, Strategy.FrontRunner] {
+        let found = furthest(runners, style)
+        if found.is_some() { return found }
+    }
+    if current.is_some() { return current }
+    for style in [Strategy.PaceChaser, Strategy.LateSurger, Strategy.EndCloser] {
+        if furthest(runners, style) is .Some(id) {
+            runners[id.to_u64()].position_keep_strategy = .FrontRunner
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Pictures the field. `finished` lists the runners home, in order. They hold the top places, or the
+/// last runner on the course would count as first once the leaders are in.
+pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
+    f.pacer = choose_pacer(mut runners, f.pacer)
+    f.pacer_position = .None
+    f.pacer_strategy = .None
+    if f.pacer is .Some(id) {
+        f.pacer_position = .Some(runners[id.to_u64()].position)
+        f.pacer_strategy = .Some(runners[id.to_u64()].position_keep_strategy)
+    }
+    f.runners.clear()
+    let front_runners: u64 = 0
+    for r in runners {
+        if r.finished { continue }
+        if strategy_matches(r.strategy, .FrontRunner) { front_runners += 1 }
+        f.runners.push(Rival {
+            id: r.id
+            position: r.position
+            current_lane: r.current_lane
+            current_speed: r.current_speed
+            target_speed: r.target_speed
+            is_front_blocked: r.front_blocker.is_some()
+            strategy: r.strategy
+            gate: r.gate
+            is_rushed: r.is_rushed
+            is_dueling: r.is_dueling
+            activated_advantage_effect_types: r.activated_advantage_effect_types
+        })
+    }
+    f.only_front_runner = front_runners == 1
+    f.num_total = (finished.len() + f.runners.len()).to_i64()
+
+    let order = [i for i in 0..f.runners.len()]
+    let entries = f.runners.clone()
+    order.sort_by { a, b => cmp_f64(entries[b].position, entries[a].position) }
+    f.previous_places = std.mem.take(mut f.places)
+    f.places = [0 for _ in 0..runners.len()]
+    let place: i64 = 0
+    for id in finished {
+        place += 1
+        f.places[id.to_u64()] = place
+    }
+    for i in order {
+        place += 1
+        f.places[entries[i].id.to_u64()] = place
+    }
+    for r in runners {
+        for span in r.forced_rank {
+            if r.position >= span.start && r.position < span.end {
+                f.places[r.id.to_u64()] = span.rank
+                break
+            }
+        }
+    }
+    let count = order.len()
+    f.leader_position = if count > 0 { .Some(entries[order[0]].position) } else { .None }
+    f.second_place_position = if count > 1 { .Some(entries[order[1]].position) } else { .None }
+    f.last_position = if count > 0 { .Some(entries[order[count - 1]].position) } else { .None }
+}
+
+/// The runners an emitted debuff aims at.
+pub fn Field.targets_of(f: Field, source: u32, target: SkillTarget, style: Option<Strategy>) -> Vec<u32> {
+    let from: Option<f64> = .None
+    for o in f.runners { if o.id == source { from = .Some(o.position) } }
+    let out: Vec<u32> = []
+    for o in f.runners {
+        if o.id == source { continue }
+        let hit = match target {
+            .EnemyStrategy => is_style(o.strategy, style)
+            .RushedStrategy => is_style(o.strategy, style)
+            .All => true
+            .AheadOfSelf => if from is .Some(p) { o.position > p } else { false }
+            .BehindSelf => if from is .Some(p) { o.position < p } else { false }
+            _ => false
+        }
+        if hit { out.push(o.id) }
+    }
+    out
+}
+
+priv fn is_style(strategy: Strategy, wanted: Option<Strategy>) -> bool {
+    if wanted is .Some(style) { strategy_matches(strategy, style) } else { false }
+}
+
+const FRONT_BLOCK_DISTANCE: f64 = 2.0
+const SIDE_BLOCK_DISTANCE: f64 = 1.05
+
+/// The closest runner right in front. The blocked width narrows with distance.
+pub fn Field.front_block(f: Field, r: Runner) -> Option<FrontBlock> {
+    let best: Option<FrontBlock> = .None
+    let best_gap = FRONT_BLOCK_DISTANCE
+    for o in f.runners {
+        if o.id == r.id { continue }
+        let gap = o.position - r.position
+        if gap <= 0.0 || gap >= best_gap { continue }
+        let reach = (1.0 - 0.6 * gap / FRONT_BLOCK_DISTANCE) * 0.75 * r.horse_lane
+        if (o.current_lane - r.current_lane).abs() > reach { continue }
+        best_gap = gap
+        best = .Some(FrontBlock { id: o.id, gap, speed: o.current_speed })
+    }
+    best
+}
+
+pub fn Field.is_side_blocked(f: Field, r: Runner) -> bool {
+    for o in f.runners {
+        if o.id != r.id
+            && (o.position - r.position).abs() < SIDE_BLOCK_DISTANCE
+            && (o.current_lane - r.current_lane).abs() < 2.0 * r.horse_lane { return true }
+    }
+    false
+}
+
+pub fn Field.is_overtaking(f: Field, r: Runner) -> bool {
+    for o in f.runners {
+        if o.id != r.id
+            && r.current_speed > o.current_speed
+            && (o.position - r.position).abs() <= 5.0
+            && (o.current_lane - r.current_lane).abs() <= r.horse_lane * 2.0 { return true }
+    }
+    false
+}
+
+/// Whether someone whose style belongs further back is ahead of this runner.
+pub fn Field.is_outrun(f: Field, r: Runner) -> bool {
+    for o in f.runners {
+        if o.position > r.position && o.strategy.order_rank() > r.position_keep_strategy.order_rank() { return true }
+    }
+    false
+}

@@ -1,0 +1,89 @@
+namespace honse
+
+// Numbers from docs/race-mechanics.
+
+test "each style turns stamina into HP at its own rate" {
+    assert hp_strategy_coefficient(.FrontRunner) == 0.95
+    assert hp_strategy_coefficient(.PaceChaser) == 0.89
+    assert hp_strategy_coefficient(.LateSurger) == 1.0
+    assert hp_strategy_coefficient(.EndCloser) == 0.995
+    assert hp_strategy_coefficient(.Runaway) == 0.86
+    assert max_hp(1000.0, .PaceChaser, 1600.0) == 2312.0
+    assert max_hp(0.0, .LateSurger, 2400.0) == 2400.0
+}
+
+test "guts lower the late race drain" {
+    assert near(guts_hp_burn_multiplier(200.0), 1.577, 0.001)
+    assert near(guts_hp_burn_multiplier(400.0), 1.408, 0.001)
+    assert near(guts_hp_burn_multiplier(600.0), 1.333, 0.001)
+}
+
+test "wit sets the chance to activate, never below 20%" {
+    assert near(skill_activation_percent(300.0), 70.0, 1e-9)
+    assert near(skill_activation_percent(1200.0), 92.5, 1e-9)
+    assert skill_activation_percent(100.0) == 20.0
+    assert skill_activation_percent(-1.0) == 20.0
+}
+
+test "small gaps have a name" {
+    assert finish_margin(0.2 / 15.0) == .Some("nose")
+    assert finish_margin(0.4 / 15.0) == .Some("head")
+    assert finish_margin(-0.05) == .Some("neck")
+    assert finish_margin(0.8 / 15.0 + 1e-9).is_none()
+}
+
+priv fn budget_build() -> StaminaBudgetInput {
+    StaminaBudgetInput {
+        distance: 2400.0
+        surface: .Turf
+        ground: .Firm
+        strategy: .LateSurger
+        mood: .Normal
+        stats: StatLine { speed: 1200, stamina: 1200, power: 1000, guts: 600, wit: 1000 }
+        distance_aptitude: .A
+        strategy_aptitude: .A
+        course_set_status: []
+        heal_basis_points: 0.0
+        status_modifier: 1.0
+    }
+}
+
+test "the budget reads the margin where the late race starts" {
+    let b = stamina_budget(budget_build())
+    assert near(b.spurt_distance, 740.0, 1e-9)
+    assert near(b.spurt_hp_required, b.spurt_hp_per_second * b.spurt_distance / b.spurt_speed, 1e-9)
+    assert near(b.hp_margin, b.max_hp - b.early_mid_hp - b.spurt_hp_required, 1e-9)
+    assert b.reaches_full_spurt
+
+    let thin = budget_build()
+    thin.stats.stamina = 600
+    let short = stamina_budget(thin)
+    assert !short.reaches_full_spurt
+    assert short.hp_margin < 0.0
+    assert short.stamina_requirement > 600.0
+}
+
+test "heals fill at most one bar and are never a cost" {
+    let healed = budget_build()
+    healed.heal_basis_points = 1500.0
+    assert near(stamina_budget(healed).heal_hp, 504.0, 1e-9)
+    healed.heal_basis_points = 40000.0
+    let full = stamina_budget(healed)
+    assert near(full.heal_hp, full.max_hp, 1e-9)
+    healed.heal_basis_points = -5000.0
+    assert stamina_budget(healed).heal_hp == 0.0
+}
+
+test "points past 1200 count half, then mood applies" {
+    let b = budget_build()
+    b.stats.stamina = 1300
+    assert near(stamina_budget(b).adjusted_stamina, 1250.0, 1e-9)
+    b.mood = .Great
+    assert near(stamina_budget(b).adjusted_stamina, 1300.0, 1e-9)
+}
+
+test "a course that rewards speed raises it" {
+    let b = budget_build()
+    b.course_set_status = [.Speed]
+    assert near(stamina_budget(b).adjusted_speed, 1440.0, 1e-9)
+}

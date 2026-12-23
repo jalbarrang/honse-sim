@@ -1,0 +1,122 @@
+namespace honse
+
+priv fn stamina_at_start() -> Stamina {
+    let s = Stamina.new(plain_course(2000.0), .Firm, Rng.from_seed(1))
+    s.start(.PaceChaser, RunnerStats { stamina: 1000.0, guts: 400.0, wit: 600.0 })
+    s
+}
+
+priv fn cruising() -> RaceState {
+    RaceState {
+        phase: .MidRace
+        position_keep_state: .Idle
+        is_rushed: false
+        is_downhill_mode: false
+        in_spot_struggle: false
+        position_keep_strategy: .PaceChaser
+        position: 500.0
+        current_speed: 20.0
+        contributions: SpeedContributions {}
+    }
+}
+
+/// What 300 ticks in one state cost.
+priv fn bill(state: RaceState) -> StaminaLedger {
+    let s = stamina_at_start()
+    for _ in 0..300 { s.tick(state, TICK_SECONDS) }
+    s.spent() ?? StaminaLedger {}
+}
+
+priv fn close(a: f64, b: f64) -> bool { near(a, b, std.f64.max(b.abs(), 1.0) * 1e-9) }
+
+test "with nothing going on the baseline is the whole bill" {
+    let l = bill(cruising())
+    assert l.total_spent > 0.0
+    assert close(l.baseline_spent, l.total_spent)
+    assert l.downhill == 0.0 && l.rushed == 0.0 && l.spot_struggle == 0.0 && l.pace_down == 0.0
+}
+
+test "downhill mode saves 60%" {
+    let state = cruising()
+    state.is_downhill_mode = true
+    let l = bill(state)
+    assert close(l.total_spent, l.baseline_spent * 0.4)
+    assert close(l.downhill, -l.baseline_spent * 0.6)
+}
+
+test "dueling costs HP through its speed alone" {
+    let state = cruising()
+    state.contributions.dueling = 0.35
+    let l = bill(state)
+    assert l.dueling > 0.0
+    assert close(l.dueling, l.total_spent - l.baseline_spent)
+}
+
+test "pacing up costs and pacing down saves, each on its own line" {
+    let up = cruising()
+    up.position_keep_state = .PaceUp
+    up.contributions.position_keep = 0.8
+    let paid = bill(up)
+    assert paid.pace_up > 0.0 && paid.pace_down == 0.0
+    let down = cruising()
+    down.position_keep_state = .PaceDown
+    down.contributions.position_keep = -0.9
+    let saved = bill(down)
+    assert saved.pace_down < 0.0 && saved.pace_up == 0.0
+}
+
+test "rushing in a spot struggle costs more than both apart" {
+    let state = cruising()
+    state.is_rushed = true
+    state.in_spot_struggle = true
+    let l = bill(state)
+    assert close(l.total_spent, l.baseline_spent * 3.6)
+    assert close(l.rushed, l.baseline_spent * (3.6 - 1.4))
+    assert close(l.spot_struggle, l.baseline_spent * (3.6 - 1.6))
+}
+
+test "a heal counts only what fits, and a drain is not a heal" {
+    let s = stamina_at_start()
+    for _ in 0..300 { s.tick(cruising(), TICK_SECONDS) }
+    let before = s.spent() ?? StaminaLedger {}
+    let missing = before.max_hp - s.current()
+    s.recover(10.0)
+    s.recover(-0.1)
+    let l = s.spent() ?? StaminaLedger {}
+    assert close(l.total_recovered, missing)
+    assert l.recovery_procs == 1
+    assert l.total_drained_by_effects > 0.0
+}
+
+priv fn three_runner_race() -> Race {
+    let runners: Vec<CreateRunner> = [plain_runner("Front", .FrontRunner), plain_runner("Pace", .PaceChaser), plain_runner("Late", .LateSurger)]
+    runners[0].stats.stamina = 700
+    runners[1].stats.stamina = 600
+    runners[2].stats.stamina = 500
+    let setup = setup_of(plain_course(2000.0), move runners)
+    setup.parameters.ground = .Good
+    (move setup).build(.Contested)
+}
+
+// Finish time and final HP, to the last bit, as the Rust engine had them. A change to the mechanics
+// that moves them must capture new numbers and say why.
+test "a known race ends exactly as it always did" {
+    let race = three_runner_race()
+    run_round(mut race, 575032)
+    assert race.finished == [0, 1, 2]
+    assert race.runners[0].finish_time.to_bits() == (96.68966257197485f64).to_bits()
+    assert race.runners[1].finish_time.to_bits() == (96.95205870880912f64).to_bits()
+    assert race.runners[2].finish_time.to_bits() == (97.12786454121289f64).to_bits()
+    assert race.runners[0].stamina.current().to_bits() == (11.863822887639163f64).to_bits()
+    assert race.runners[1].stamina.current().to_bits() == (-56.773337795749455f64).to_bits()
+    assert race.runners[2].stamina.current().to_bits() == (-72.39326872221477f64).to_bits()
+}
+
+test "HP left is the bar less the bill plus the heals" (seed: u64) {
+    let race = three_runner_race()
+    run_round(mut race, seed)
+    for r in race.runners {
+        let l = r.stamina.spent() ?? StaminaLedger {}
+        assert close(r.stamina.current(), l.max_hp - l.total_spent + l.total_recovered - l.total_drained_by_effects)
+    }
+}

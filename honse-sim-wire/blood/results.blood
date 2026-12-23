@@ -1,0 +1,483 @@
+namespace honse_wire
+
+// Writes results in the shape callers read. Every object says how many fields follow, so a field
+// added here must raise the count next to it.
+
+priv fn write_entries(mut o: Out, entries: [honse.EffectEntry]) {
+    o.list(entries.len())
+    for e in entries {
+        o.object(7)
+        o.text_field("executionId", e.execution_id)
+        o.text_field("skillId", e.skill_id)
+        o.f64_field("start", e.start)
+        o.f64_field("end", e.end)
+        o.int_field("perspective", if e.self_cast { 1 } else { 2 })
+        o.int_field("effectType", e.effect_type.to_i64())
+        o.int_field("effectTarget", e.effect_target.to_i64())
+    }
+}
+
+priv fn write_activations(mut o: Out, name: str, activations: Map<str, Vec<honse.EffectEntry>>) {
+    o.key(name)
+    o.object(activations.len())
+    activations.for_each { id, entries =>
+        o.key(id)
+        write_entries(mut o, entries)
+    }
+}
+
+priv fn write_texts(mut o: Out, name: str, texts: [str]) {
+    o.key(name)
+    o.list(texts.len())
+    for t in texts { o.text(t) }
+}
+
+priv fn write_span(mut o: Out, name: str, span: Option<(f64, f64)>) {
+    o.key(name)
+    if span is .Some(s) { o.numbers([s.0, s.1]) } else { o.undefined() }
+}
+
+priv fn write_ledger(mut o: Out, ledger: Option<honse.StaminaLedger>) {
+    o.key("staminaLedger")
+    let .Some(l) = ledger else {
+        o.undefined()
+        return
+    }
+    o.object(14)
+    o.f64_field("baselineSpent", l.baseline_spent)
+    o.f64_field("totalSpent", l.total_spent)
+    o.f64_field("downhill", l.downhill)
+    o.f64_field("rushed", l.rushed)
+    o.f64_field("spotStruggle", l.spot_struggle)
+    o.f64_field("paceDown", l.pace_down)
+    o.f64_field("paceUp", l.pace_up)
+    o.f64_field("dueling", l.dueling)
+    o.f64_field("totalRecovered", l.total_recovered)
+    o.f64_field("totalDrainedByEffects", l.total_drained_by_effects)
+    o.int_field("recoveryProcs", l.recovery_procs.to_i64())
+    o.f64_field("maxHp", l.max_hp)
+    o.optional_field("spurtMargin", l.spurt_margin)
+    o.optional_field("spurtHpRequired", l.spurt_hp_required)
+}
+
+priv fn write_runner(mut o: Out, r: honse.RunnerRound, detail: honse.Detail) {
+    match detail {
+        .Positions => {
+            o.object(2)
+            o.int_field("runnerId", r.runner_id.to_i64())
+            o.f32_series("position", r.position)
+        }
+        .Skills => {
+            o.object(7)
+            o.int_field("runnerId", r.runner_id.to_i64())
+            write_activations(mut o, "skillActivations", r.skill_activations)
+            write_texts(mut o, "usedSkills", r.used_skills)
+            o.f64_field("finishPosition", r.finish_position)
+            write_motion(mut o, r)
+        }
+        .Full => {
+            o.object(27)
+            o.int_field("runnerId", r.runner_id.to_i64())
+            write_activations(mut o, "skillActivations", r.skill_activations)
+            write_activations(mut o, "targetedSkillActivations", r.targeted_skill_activations)
+            o.f64_field("startDelay", r.start_delay)
+            o.key("rushed")
+            o.list(r.rushed.len())
+            for s in r.rushed { o.numbers([s.0, s.1]) }
+            o.key("positionKeepRegions")
+            o.list(r.position_keep.len())
+            for s in r.position_keep {
+                o.object(3)
+                o.f64_field("start", s.start)
+                o.f64_field("end", s.end)
+                o.int_field("state", s.state.code().to_i64())
+            }
+            write_span(mut o, "duelingRegion", r.dueling)
+            write_span(mut o, "spotStruggleRegion", r.spot_struggle)
+            write_span(mut o, "fullyChargedRegion", r.fully_charged)
+            o.optional_field("fullyChargedAccel", r.fully_charged_accel)
+            o.bool_field("hasAchievedFullSpurt", r.has_achieved_full_spurt)
+            o.bool_field("outOfHp", r.out_of_hp)
+            o.optional_field("outOfHpPosition", r.out_of_hp_position)
+            o.optional_field("nonFullSpurtVelocityDiff", r.non_full_spurt_velocity_diff)
+            o.optional_field("nonFullSpurtDelayDistance", r.non_full_spurt_delay_distance)
+            o.bool_field("firstPositionInLateRace", r.first_position_in_late_race)
+            write_ledger(mut o, r.stamina)
+            write_texts(mut o, "usedSkills", r.used_skills)
+            // A round only ends once everyone is home.
+            o.bool_field("finished", true)
+            o.f64_field("finishPosition", r.finish_position)
+            write_motion(mut o, r)
+            o.f32_series("hp", r.hp)
+            o.f32_series("currentLane", r.current_lane)
+            o.f32_series("pacerGap", r.pacer_gap)
+            o.i32_series("order", r.order)
+        }
+    }
+}
+
+priv fn write_motion(mut o: Out, r: honse.RunnerRound) {
+    o.f32_series("time", r.time)
+    o.f32_series("position", r.position)
+    o.f32_series("velocity", r.velocity)
+}
+
+pub fn write_rounds(mut o: Out, rounds: [honse.Round], detail: honse.Detail) {
+    o.object(1)
+    o.key("rounds")
+    o.list(rounds.len())
+    for round in rounds {
+        o.object(3)
+        o.key("seed")
+        o.u64(round.seed)
+        o.key("primaryRunnerId")
+        if round.runners.is_empty() { o.undefined() } else { o.int(round.runners[0].runner_id.to_i64()) }
+        o.key("runners")
+        o.list(round.runners.len())
+        for r in round.runners { write_runner(mut o, r, detail) }
+    }
+}
+
+priv fn event_name(kind: honse.RaceEventKind) -> str {
+    match kind {
+        .SkillActivated => "skill-activated"
+        .Debuffed => "debuffed"
+        .Rushed => "rushed"
+        .RushedEnd => "rushed-end"
+        .DuelingStart => "dueling-start"
+        .DuelingEnd => "dueling-end"
+        .SpotStruggleStart => "spot-struggle-start"
+        .SpotStruggleEnd => "spot-struggle-end"
+        .FullyCharged => "fully-charged"
+        .FullyChargedEnd => "fully-charged-end"
+        .LastSpurt => "last-spurt"
+        .HpOut => "hp-out"
+        .Finished => "finished"
+        .PaceDownStart => "pace-down-start"
+        .PaceDownEnd => "pace-down-end"
+        .PaceUpStart => "pace-up-start"
+        .PaceUpEnd => "pace-up-end"
+        .PaceUpExStart => "pace-up-ex-start"
+        .PaceUpExEnd => "pace-up-ex-end"
+        .OvertakeStart => "overtake-start"
+        .OvertakeEnd => "overtake-end"
+        .BlockedSideStart => "blocked-side-start"
+        .BlockedSideEnd => "blocked-side-end"
+        .MidRaceStart => "mid-race-start"
+        .LateRaceStart => "late-race-start"
+    }
+}
+
+priv fn write_event(mut o: Out, e: honse.RaceEvent) {
+    o.object(5)
+    o.text_field("kind", event_name(e.kind))
+    o.int_field("runnerId", e.runner_id.to_i64())
+    o.f64_field("position", e.position)
+    o.int_field("tick", e.tick)
+    o.key("detail")
+    if e.skill_id.is_none() && e.other_runner_ids.is_empty() && e.finish_place.is_none() {
+        o.undefined()
+        return
+    }
+    o.object(4)
+    o.key("skillId")
+    if e.skill_id is .Some(id) { o.text(id) } else { o.undefined() }
+    o.key("otherRunnerIds")
+    if e.other_runner_ids.is_empty() {
+        o.undefined()
+    } else {
+        o.list(e.other_runner_ids.len())
+        for id in e.other_runner_ids { o.int(id.to_i64()) }
+    }
+    o.key("finishPlace")
+    if e.finish_place is .Some(place) { o.int(place.to_i64()) } else { o.undefined() }
+    o.optional_field("finishTime", e.finish_time)
+}
+
+priv fn write_trace(mut o: Out, t: honse.FocusTrace) {
+    o.object(7)
+    o.int_field("runnerId", t.runner_id.to_i64())
+    write_activations(mut o, "skillActivations", t.skill_activations)
+    let time = [s.time for s in t.samples]
+    o.f32_series("time", time)
+    let position = [s.position for s in t.samples]
+    o.f32_series("position", position)
+    let speed = [s.speed for s in t.samples]
+    o.f32_series("speed", speed)
+    let lane = [s.lane for s in t.samples]
+    o.f32_series("lane", lane)
+    let health = [s.health for s in t.samples]
+    o.f32_series("health", health)
+}
+
+pub fn write_race_sim(mut o: Out, result: honse.RaceSimResult) {
+    o.object(3)
+    o.key("finishOrders")
+    o.list(result.finish_orders.len())
+    for order in result.finish_orders {
+        o.list(order.len())
+        for e in order {
+            o.object(5)
+            o.int_field("runnerId", e.runner_id.to_i64())
+            o.text_field("name", e.name)
+            o.int_field("strategy", e.strategy.code().to_i64())
+            o.f64_field("finishPosition", e.finish_position)
+            o.f64_field("finishTime", e.finish_time)
+        }
+    }
+    o.key("eventLogs")
+    o.list(result.event_logs.len())
+    for log in result.event_logs {
+        o.list(log.len())
+        for e in log { write_event(mut o, e) }
+    }
+    o.key("collected")
+    o.list(result.collected.len())
+    for round in result.collected {
+        o.object(2)
+        o.key("seed")
+        o.u64(round.seed)
+        o.key("focus")
+        o.list(round.focus.len())
+        for t in round.focus { write_trace(mut o, t) }
+    }
+}
+
+/// What a tick callback receives.
+pub fn write_runner_tick(mut o: Out, r: honse.Runner) {
+    o.object(7)
+    o.int_field("runnerId", r.id.to_i64())
+    o.f64_field("time", r.accumulate_time.t)
+    o.f64_field("position", r.position)
+    o.f64_field("speed", r.current_speed)
+    o.f64_field("lane", r.current_lane)
+    o.f64_field("health", r.stamina.current())
+    o.bool_field("finished", r.finished)
+}
+
+priv fn write_statistics(mut o: Out, min: f64, max: f64, mean: f64, median: f64) {
+    o.f64_field("min", min)
+    o.f64_field("max", max)
+    o.f64_field("mean", mean)
+    o.f64_field("median", median)
+}
+
+priv fn write_distribution(mut o: Out, name: str, d: Option<honse.Distribution>) {
+    o.key(name)
+    let .Some(found) = d else {
+        o.null()
+        return
+    }
+    o.object(5)
+    write_statistics(mut o, found.min, found.max, found.mean, found.median)
+    o.key("values")
+    o.numbers(found.values)
+}
+
+priv fn write_representative(mut o: Out, name: str, r: Option<honse.Representative>) {
+    o.key(name)
+    let .Some(found) = r else {
+        o.null()
+        return
+    }
+    o.object(4)
+    write_statistics(mut o, found.min.to_f64(), found.max.to_f64(), found.mean.to_f64(), found.median.to_f64())
+}
+
+priv fn write_span_stats(mut o: Out, name: str, s: honse.SpanStats) {
+    o.key(name)
+    o.object(4)
+    o.f64_field("min", s.min)
+    o.f64_field("max", s.max)
+    o.f64_field("mean", s.mean)
+    o.f64_field("frequency", s.frequency)
+}
+
+priv fn write_mean_ledger(mut o: Out, ledger: Option<honse.MeanLedger>) {
+    o.key("meanLedger")
+    let .Some(l) = ledger else {
+        o.null()
+        return
+    }
+    o.object(12)
+    o.f64_field("baselineSpent", l.baseline_spent)
+    o.f64_field("totalSpent", l.total_spent)
+    o.f64_field("downhill", l.downhill)
+    o.f64_field("rushed", l.rushed)
+    o.f64_field("spotStruggle", l.spot_struggle)
+    o.f64_field("paceDown", l.pace_down)
+    o.f64_field("paceUp", l.pace_up)
+    o.f64_field("dueling", l.dueling)
+    o.f64_field("totalRecovered", l.total_recovered)
+    o.f64_field("totalDrainedByEffects", l.total_drained_by_effects)
+    o.f64_field("recoveryProcs", l.recovery_procs)
+    o.f64_field("maxHp", l.max_hp)
+}
+
+priv fn write_runner_summary(mut o: Out, name: str, s: honse.RunnerSummary) {
+    o.key(name)
+    o.object(17)
+    o.f64_field("staminaSurvivalRate", s.stamina_survival_rate)
+    o.f64_field("fullSpurtRate", s.full_spurt_rate)
+    o.f64_field("firstPlaceRate", s.first_place_rate)
+    write_mean_ledger(mut o, s.mean_ledger)
+    write_distribution(mut o, "remainingHp", s.remaining_hp)
+    write_distribution(mut o, "lowestHp", s.lowest_hp)
+    write_distribution(mut o, "outOfHpPosition", s.out_of_hp_position)
+    write_distribution(mut o, "downhillSave", s.downhill_save)
+    write_distribution(mut o, "spurtMargin", s.spurt_margin)
+    write_distribution(mut o, "spurtHpRequired", s.spurt_hp_required)
+    write_distribution(mut o, "requiredHp", s.required_hp)
+    write_representative(mut o, "runs", s.runs)
+    o.key("activations")
+    o.object(s.activations.len())
+    for a in s.activations {
+        o.key(a.0)
+        o.object(4)
+        o.f64_field("rate", a.1.rate)
+        o.f64_field("medianStart", a.1.median_start)
+        o.f64_field("medianDuration", a.1.median_duration)
+        o.key("occupancy")
+        o.numbers(a.1.occupancy)
+    }
+    write_span_stats(mut o, "rushed", s.rushed)
+    write_span_stats(mut o, "fullyCharged", s.fully_charged)
+    write_span_stats(mut o, "leadCompetition", s.lead_competition)
+    write_span_stats(mut o, "dueling", s.dueling)
+}
+
+pub fn write_compare_summary(mut o: Out, s: honse.CompareSummaryData) {
+    o.object(5)
+    o.key("results")
+    o.numbers(s.results)
+    o.int_field("samples", s.samples.to_i64())
+    write_representative(mut o, "representative", s.representative)
+    write_runner_summary(mut o, "uma1", s.uma1)
+    write_runner_summary(mut o, "uma2", s.uma2)
+}
+
+priv fn write_gain(mut o: Out, gain: honse.BashinSummary) {
+    o.key("results")
+    o.numbers(gain.results)
+    write_statistics(mut o, gain.min, gain.max, gain.mean, gain.median)
+}
+
+pub fn write_bashin(mut o: Out, gain: honse.BashinSummary) {
+    o.object(5)
+    write_gain(mut o, gain)
+}
+
+pub fn write_skill_summary(mut o: Out, s: honse.SkillCompareSummary) {
+    o.object(7)
+    write_gain(mut o, honse.BashinSummary.of(s.deltas))
+    write_representative(mut o, "representative", honse.Representative.of(s.deltas))
+    o.key("trackedMeta")
+    o.list(s.tracked_meta.len())
+    for m in s.tracked_meta {
+        o.object(2)
+        o.f64_field("horseLength", m.horse_length)
+        o.key("positions")
+        o.numbers(m.positions)
+    }
+}
+
+priv fn write_plain_motion(mut o: Out, name: str, r: honse.RunnerRound) {
+    o.key(name)
+    o.object(3)
+    o.key("time")
+    o.numbers(r.time)
+    o.key("position")
+    o.numbers(r.position)
+    o.key("velocity")
+    o.numbers(r.velocity)
+}
+
+pub fn write_payload(mut o: Out, p: honse.SkillRunPayload) {
+    o.object(3)
+    o.key("logs")
+    write_entries(mut o, p.entries)
+    write_plain_motion(mut o, "baseline", p.baseline)
+    write_plain_motion(mut o, "tracked", p.tracked)
+}
+
+pub fn write_ranking(mut o: Out, entries: [honse.SkillRankEntry]) {
+    o.object(1)
+    o.key("entries")
+    o.list(entries.len())
+    for e in entries {
+        o.object(6)
+        o.text_field("skillId", e.skill_id)
+        write_gain(mut o, e.gain)
+    }
+}
+
+/// Lists the skills that lose an effect, and why.
+pub fn write_support_report(mut o: Out, pool: [SentSkill]) {
+    let lossy: Vec<u64> = []
+    for i in 0..pool.len() { if count_dropped(pool[i]) > 0 { lossy.push(i) } }
+    o.list(lossy.len())
+    for i in lossy {
+        o.object(3)
+        o.text_field("skillId", pool[i].skill.skill_id)
+        o.key("droppedEffects")
+        o.list(count_dropped(pool[i]))
+        let modeled: u64 = 0
+        for a in 0..pool[i].skill.alternatives.len() {
+            let alternative = pool[i].skill.alternatives[a].clone()
+            modeled += honse.build_effects(alternative, pool[i].skill.level).len()
+            write_dropped(mut o, pool[i], a, honse.unmodeled_effects(alternative))
+        }
+        o.bool_field("fullyUnmodeled", modeled == 0)
+    }
+}
+
+priv fn count_dropped(sent: SentSkill) -> u64 {
+    let count = sent.dropped.len()
+    for alt in sent.skill.alternatives { count += honse.unmodeled_effects(alt).len() }
+    count
+}
+
+/// Writes one alternative's losses in the order the effects were sent.
+priv fn write_dropped(mut o: Out, sent: SentSkill, alternative: u64, unmodeled: [(u64, honse.Unmodeled)]) {
+    let rows: Vec<(u64, str, i32)> = []
+    for d in sent.dropped { if d.0 == alternative { rows.push((d.1, "unmodeledTarget", d.2)) } }
+    for u in unmodeled {
+        let at = sent.kept[alternative][u.0]
+        match u.1 {
+            .EffectType(code) => rows.push((at, "unmodeledEffectType", code))
+            .ValueUsage(code) => rows.push((at, "unsupportedValueUsage", code))
+            .MissingPreAppliedMultiplier(code) => rows.push((at, "missingPreAppliedMultiplier", code))
+        }
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    for r in rows {
+        o.object(4)
+        o.int_field("alternativeIndex", alternative.to_i64())
+        o.int_field("effectIndex", r.0.to_i64())
+        o.text_field("reason", r.1)
+        o.int_field("value", r.2.to_i64())
+    }
+}
+
+pub fn write_budget(mut o: Out, b: honse.StaminaBudget) {
+    o.object(19)
+    o.f64_field("maxHp", b.max_hp)
+    o.f64_field("strategyCoefficient", b.strategy_coefficient)
+    o.f64_field("gutsHpBurnMultiplier", b.guts_hp_burn_multiplier)
+    o.f64_field("baseSpeed", b.base_speed)
+    o.f64_field("groundConsumptionCoefficient", b.ground_consumption_coefficient)
+    o.f64_field("spurtSpeed", b.spurt_speed)
+    o.f64_field("spurtDistance", b.spurt_distance)
+    o.f64_field("spurtHpPerSecond", b.spurt_hp_per_second)
+    o.f64_field("spurtHpRequired", b.spurt_hp_required)
+    o.f64_field("healHp", b.heal_hp)
+    o.f64_field("earlyMidHp", b.early_mid_hp)
+    o.f64_field("hpAtLateRace", b.hp_at_late_race)
+    o.f64_field("hpMargin", b.hp_margin)
+    o.f64_field("staminaEquivalentHealed", b.stamina_equivalent_healed)
+    o.f64_field("adjustedStamina", b.adjusted_stamina)
+    o.f64_field("adjustedGuts", b.adjusted_guts)
+    o.f64_field("adjustedSpeed", b.adjusted_speed)
+    o.f64_field("staminaRequirement", b.stamina_requirement)
+    o.bool_field("reachesFullSpurt", b.reaches_full_spurt)
+}

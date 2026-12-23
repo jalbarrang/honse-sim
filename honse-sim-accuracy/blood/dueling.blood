@@ -1,0 +1,105 @@
+namespace honse_accuracy
+
+// How often runners duel in the captured races, for how long, and what it gives them. A replay does
+// not record duels, so this measures the engine alone.
+
+const TICKS_PER_SECOND: f64 = 15.0
+
+@derive(Copy)
+priv struct Tally {
+    rounds: f64 = 0.0
+    rounds_with_duel: f64 = 0.0
+    spells: f64 = 0.0
+    on_final_straight: f64 = 0.0
+    duel_meters: f64 = 0.0
+    duel_seconds: f64 = 0.0
+    speed_bonus: f64 = 0.0
+    accel_bonus: f64 = 0.0
+    /// How far the speed bonus carried everyone.
+    extra_meters: f64 = 0.0
+    runner_meters: f64 = 0.0
+    runner_seconds: f64 = 0.0
+}
+
+priv fn Tally.add(mut t: Tally, o: Tally) {
+    t.rounds += o.rounds
+    t.rounds_with_duel += o.rounds_with_duel
+    t.spells += o.spells
+    t.on_final_straight += o.on_final_straight
+    t.duel_meters += o.duel_meters
+    t.duel_seconds += o.duel_seconds
+    t.speed_bonus += o.speed_bonus
+    t.accel_bonus += o.accel_bonus
+    t.extra_meters += o.extra_meters
+    t.runner_meters += o.runner_meters
+    t.runner_seconds += o.runner_seconds
+}
+
+/// Counts one round. A runner who crosses the line in a duel duels until the finish.
+priv fn count_round(setup: honse.RaceSetup, events: [honse.RaceEvent]) -> Tally {
+    let distance = setup.course.distance
+    let straights = setup.course.straights.len()
+    let final_straight = if straights == 0 { distance } else { setup.course.straights[straights - 1].start }
+    let runners = setup.runners.len()
+    let open: Vec<Option<(f64, i64)>> = [.None for _ in 0..runners]
+    let last_tick: i64 = 0
+    for e in events { last_tick = std.num.max(last_tick, e.tick) }
+    let t = Tally { rounds: 1.0, runner_meters: runners.to_f64() * distance }
+    t.runner_seconds = runners.to_f64() * last_tick.to_f64() / TICKS_PER_SECOND
+    for e in events {
+        let id = e.runner_id.to_u64()
+        if e.kind == .DuelingStart { open[id] = .Some((e.position, e.tick)) }
+        if e.kind == .DuelingEnd {
+            if open[id] is .Some(from) {
+                t.close(from, e.position, e.tick, setup.runners[id].stats.guts, final_straight)
+                open[id] = .None
+            }
+        }
+    }
+    for id in 0..runners {
+        if open[id] is .Some(from) { t.close(from, distance, last_tick, setup.runners[id].stats.guts, final_straight) }
+    }
+    if t.spells > 0.0 { t.rounds_with_duel = 1.0 }
+    t
+}
+
+priv fn Tally.close(mut t: Tally, from: (f64, i64), end: f64, end_tick: i64, guts: i32, final_straight: f64) {
+    let seconds = (end_tick - from.1).to_f64() / TICKS_PER_SECOND
+    let speed = honse.pow(200.0 * guts.to_f64(), 0.708) * 0.0001
+    t.spells += 1.0
+    if from.0 >= final_straight { t.on_final_straight += 1.0 }
+    t.duel_meters += std.f64.max(end - from.0, 0.0)
+    t.duel_seconds += seconds
+    t.speed_bonus += speed
+    t.accel_bonus += honse.pow(160.0 * guts.to_f64(), 0.59) * 0.0001
+    t.extra_meters += speed * seconds
+}
+
+priv fn print_tally(name: str, t: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = std.f64.max(t.spells, 1.0)
+    say(name)?
+    say("  rounds ${fixed(t.rounds, 0)}, with a duel ${fixed(t.rounds_with_duel, 0)}, duels ${fixed(t.spells, 0)}, on the final straight ${fixed(100.0 * t.on_final_straight / n, 0)}%")?
+    say("  duel distance ${fixed(t.duel_meters, 0)}m of ${fixed(t.runner_meters, 0)}m (${fixed(100.0 * t.duel_meters / t.runner_meters, 2)}%)")?
+    say("  mean duel ${fixed(t.duel_meters / n, 1)}m, ${fixed(t.duel_seconds / n, 2)}s, speed +${fixed(t.speed_bonus / n, 4)} m/s, acceleration +${fixed(t.accel_bonus / n, 4)} m/s2")?
+    say("  the bonus is worth ${fixed(t.extra_meters, 0)}m, or +${fixed(t.extra_meters / t.runner_seconds, 4)} m/s over the whole field")?
+}
+
+pub fn report_dueling()
+needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, honse_wire.CallError } {
+    let samples = sample_count()
+    let total = Tally {}
+    for name in capture_files(env_text("ACCURACY_FIXTURE"))? {
+        let c = read_capture(name)?
+        let setup = honse_wire.read_setup(c.params)?
+        let sampling = honse.Sampling { nsamples: samples, master_seed: c.params.field("masterSeed")?.as_u64()? }
+        let result = honse.run_race_sim(setup.clone(), sampling, []) catch {
+            _ => fail honse_wire.CallError { message: "${c.file}: the race cannot run" }
+        }
+        let t = Tally {}
+        for events in result.event_logs { t.add(count_round(setup, events)) }
+        print_tally(name, t)?
+        total.add(t)
+    }
+    print_tally("all captures", total)?
+}

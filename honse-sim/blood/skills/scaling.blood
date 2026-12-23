@@ -1,0 +1,83 @@
+namespace honse
+
+const LEVEL_TARGET_SPEED: [f64; 10] = [1.0, 1.01, 1.04, 1.07, 1.10, 1.13, 1.16, 1.19, 1.22, 1.25]
+const LEVEL_ACCEL: [f64; 10] = [1.0, 1.02, 1.04, 1.06, 1.08, 1.10, 1.125, 1.15, 1.175, 1.20]
+const LEVEL_STAT: [f64; 10] = [1.0, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.10]
+const LEVEL_OTHER: [f64; 10] = [1.0, 1.02, 1.04, 1.06, 1.08, 1.10, 1.12, 1.14, 1.16, 1.18]
+
+/// How much a unique skill's level strengthens an effect. A level outside 1 to 10 changes nothing.
+pub fn level_multiplier(effect: SkillType, level: u8) -> f64 {
+    if level < 1 || level > 10 { return 1.0 }
+    let row = level.to_u64() - 1
+    match effect {
+        .TargetSpeed => LEVEL_TARGET_SPEED[row]
+        .Accel => LEVEL_ACCEL[row]
+        .Recovery => 1.0
+        .CurrentSpeed => 1.0
+        .CurrentSpeedWithNaturalDeceleration => 1.0
+        .LaneMovementSpeed => 1.0
+        _ => if effect.is_green() { LEVEL_STAT[row] } else { LEVEL_OTHER[row] }
+    }
+}
+
+/// How an effect's strength depends on the race.
+@derive(Copy, Eq)
+pub enum ValueScaling {
+    Direct,
+    /// 60% nothing, 30% a small share, 10% a larger one.
+    MultiplyRandom,
+    /// The data already carries the scaled number.
+    PreAppliedTier,
+    /// Grows with the number of green skills the caster has used.
+    PerGreenUsed,
+}
+
+/// `None` for a usage the engine does not model.
+pub fn ValueScaling.from_usage(usage: Option<i32>) -> Option<ValueScaling> {
+    let .Some(code) = usage else { return .Some(.Direct) }
+    match code {
+        1 => .Some(.Direct)
+        8 => .Some(.MultiplyRandom)
+        9 => .Some(.MultiplyRandom)
+        14 => .Some(.PerGreenUsed)
+        10 => .Some(.PreAppliedTier)
+        12 => .Some(.PreAppliedTier)
+        13 => .Some(.PreAppliedTier)
+        24 => .Some(.PreAppliedTier)
+        _ => if code >= 2 && code <= 7 { .Some(.PreAppliedTier) } else { .None }
+    }
+}
+
+const MULTIPLY_RANDOM_LOW: f64 = 0.02
+const MULTIPLY_RANDOM_HIGH: f64 = 0.04
+
+priv fn green_multiplier(count: u64) -> f64 {
+    if count <= 2 { 0.0 } else if count <= 4 { 1.0 } else if count == 5 { 2.0 } else { 3.0 }
+}
+
+/// The effect's strength for this activation. `drain_override` replaces a stamina drain with a fixed
+/// share of the bar.
+pub fn resolve_modifier(effect: EffectSpec, mut rng: Rng, drain_override: Option<f64>, greens_used: u64) -> f64 {
+    if effect.effect_type == .Recovery && effect.modifier < 0.0 {
+        if drain_override is .Some(share) {
+            if share.is_finite() { return -std.f64.clamp(share, 0.0, 1.0) }
+        }
+    }
+    match effect.scaling {
+        .Direct => effect.modifier
+        .PreAppliedTier => effect.modifier
+        .PerGreenUsed => effect.modifier * green_multiplier(greens_used)
+        .MultiplyRandom => {
+            // The game only rolls recoveries this way. Anything else does nothing.
+            if effect.effect_type != .Recovery { return 0.0 }
+            let roll = rng.random()
+            if roll < 0.6 {
+                0.0
+            } else if roll < 0.9 {
+                effect.modifier * MULTIPLY_RANDOM_LOW
+            } else {
+                effect.modifier * MULTIPLY_RANDOM_HIGH
+            }
+        }
+    }
+}

@@ -1,0 +1,55 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub struct RunnerStats {
+    pub speed: f64 = 0.0
+    pub stamina: f64 = 0.0
+    pub power: f64 = 0.0
+    pub guts: f64 = 0.0
+    pub wit: f64 = 0.0
+}
+
+/// Points past 1200 count half.
+priv fn soften_overcap(stat: i32) -> f64 {
+    let raw = stat.to_f64()
+    if raw > 1200.0 { 1200.0 + ((raw - 1200.0) / 2.0).floor() } else { raw }
+}
+
+pub fn build_base_stats(stats: StatLine, mood: Mood) -> RunnerStats {
+    let coefficient = 1.0 + 0.02 * mood.value().to_f64()
+    RunnerStats {
+        speed: soften_overcap(stats.speed) * coefficient
+        stamina: soften_overcap(stats.stamina) * coefficient
+        power: soften_overcap(stats.power) * coefficient
+        guts: soften_overcap(stats.guts) * coefficient
+        wit: soften_overcap(stats.wit) * coefficient
+    }
+}
+
+/// The Speed bonus from the stats this course rewards.
+priv fn course_bonus(rewarded: [ThresholdStat], stats: RunnerStats) -> f64 {
+    let sum: f64 = 0.0
+    for stat in rewarded {
+        let raw = match stat {
+            .Speed => stats.speed
+            .Stamina => stats.stamina
+            .Power => stats.power
+            .Guts => stats.guts
+            .Wit => stats.wit
+        }
+        sum += (1.0 + (std.f64.min(raw, 901.0) / 300.01).floor()) * 0.05
+    }
+    1.0 + sum / std.num.max(rewarded.len(), 1).to_f64()
+}
+
+pub fn build_adjusted_stats(
+    base: RunnerStats, surface: Surface, ground: GroundCondition, rewarded: [ThresholdStat], strategy_aptitude: Aptitude,
+) -> RunnerStats {
+    RunnerStats {
+        speed: std.f64.max(base.speed * course_bonus(rewarded, base) + ground_speed_modifier(surface, ground).to_f64(), 1.0)
+        stamina: base.stamina
+        power: std.f64.max(base.power + ground_power_modifier(surface, ground).to_f64(), 1.0)
+        guts: base.guts
+        wit: base.wit * strategy_aptitude_factor(strategy_aptitude)
+    }
+}

@@ -1,0 +1,23 @@
+namespace honse_wire
+
+/// Turns JSON into the value the npm package would have sent, for tools that run without a browser.
+pub fn value_from_json(c: std.json.Cursor) -> Value fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .Missing
+        .Bool => .Bool(c.as_bool()?)
+        .Number => .Number(c.as_f64()?)
+        .Str => .Text(c.as_str()?)
+        .Array => {
+            let items: Vec<Value> = []
+            let at = c
+            while at.next_elem()? is .Some(item) { items.push(value_from_json(item)?) }
+            .List(move items)
+        }
+        .Object => {
+            let fields: Vec<(str, Value)> = []
+            let at = c
+            while at.next_field()? is .Some(f) { fields.push((f.key_str()?, value_from_json(f.value)?)) }
+            .Object(move fields)
+        }
+    }
+}

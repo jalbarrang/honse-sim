@@ -1,0 +1,48 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub struct StatLine {
+    pub speed: i32
+    pub stamina: i32
+    pub power: i32
+    pub guts: i32
+    pub wit: i32
+}
+
+/// What the race is, apart from its course and its field.
+@derive(Eq)
+pub struct RaceParameters {
+    pub ground: GroundCondition
+    pub weather: Weather
+    pub season: Season
+    pub time_of_day: TimeOfDay
+    pub grade: Grade
+    pub num_umas: Option<u32> = .None
+    /// The inclusive range of places the runner may hold in each phase.
+    pub order_ranges: Option<[(u32, u32); 4]> = .None
+    pub skill_id: Option<str> = .None
+    pub strategy_counts: Option<Vec<(Strategy, u32)>> = .None
+    pub common_skills: Option<Vec<(str, u32)>> = .None
+}
+
+/// How many runners in the field use exactly this strategy, or `None` when the field is unknown.
+pub fn RaceParameters.count_of(p: RaceParameters, strategy: Strategy) -> Option<u32> {
+    if p.strategy_counts is .Some(counts) {
+        for entry in counts {
+            if entry.0 == strategy { return .Some(entry.1) }
+        }
+        return .Some(0)
+    }
+    .None
+}
+
+/// How many runners in the field own this skill, or `None` when the field is unknown.
+pub fn RaceParameters.owners_of(p: RaceParameters, skill_id: str) -> Option<u32> {
+    if p.common_skills is .Some(common) {
+        for entry in common {
+            if entry.0 == skill_id { return .Some(entry.1) }
+        }
+        return .Some(0)
+    }
+    .None
+}

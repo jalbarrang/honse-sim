@@ -1,0 +1,316 @@
+namespace honse_accuracy
+
+// A captured race: the input the engine takes, and what the game's own replay recorded.
+
+pub const FIXTURE_DIR: str = "honse-sim-wasm/tests/fixtures/captures"
+const EVENT_SKILL: i64 = 3
+/// The game's lane unit is one ten-thousandth of the course width.
+const LANE_UNITS_PER_COURSE_WIDTH: f64 = 10000.0
+
+/// One recorded moment, with one value per gate: meters, centimeters per second, HP.
+pub struct ObservedFrame {
+    pub time: f64
+    pub distance: Vec<f64>
+    pub speed: Vec<f64>
+    pub hp: Vec<f64>
+    /// Not zero while a runner is rushed.
+    pub rushed: Vec<f64>
+    /// The gate that blocks each runner, or -1.
+    pub blocker: Vec<f64>
+    pub lane: Vec<f64>
+}
+
+@derive(Copy)
+pub struct ObservedResult { pub finish_order: i64, pub finish_time_raw: f64, pub last_spurt_start_distance: f64 }
+
+/// A skill that fired in the recording.
+@derive(Copy)
+pub struct ObservedSkill { pub gate: u64, pub skill_id: i64, pub distance: f64 }
+
+pub struct Capture {
+    pub file: str
+    pub course_id: i64
+    pub params: honse_wire.Value
+    pub horses: Vec<str>
+    pub dropped_skills: u64
+    pub frames: Vec<ObservedFrame>
+    pub results: Vec<ObservedResult>
+    pub skills: Vec<ObservedSkill>
+}
+
+/// The capture files, sorted, that hold `only` in their name.
+pub fn capture_files(only: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(FIXTURE_DIR)? {
+        if entry.name.ends_with(".json") && entry.name != "baseline.json" && entry.name.contains(only) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn numbers(v: honse_wire.Value, name: str) -> Vec<f64> fails { honse_wire.CallError } {
+    v.list(name) { x => x.as_f64()? }?
+}
+
+pub fn read_capture(name: str) -> Capture
+needs { std.sys.Fs }
+fails { std.sys.IoError, std.Malformed, std.json.Bad, honse_wire.CallError } {
+    let text = std.sys.Fs.read_text(std.path.join(FIXTURE_DIR, name))?
+    let root = honse_wire.value_from_json(std.json.Cursor.new(std.bytes.of_str(text)))?
+    let source = root.field("source")?
+    let observed = root.field("observed")?
+    let frames = observed.list("frames") { f =>
+        ObservedFrame {
+            time: f.field("time")?.as_f64()?
+            distance: numbers(f, "distance")?
+            speed: numbers(f, "speed")?
+            hp: numbers(f, "hp")?
+            rushed: numbers(f, "rushed")?
+            blocker: numbers(f, "blocker")?
+            lane: numbers(f, "lane")?
+        }
+    }?
+    let skills: Vec<ObservedSkill> = []
+    let events = observed.list("events") { e => (e.field("frameTime")?.as_f64()?, e.field("type")?.as_i64()?, numbers(e, "params")?) }?
+    for e in events {
+        if e.1 != EVENT_SKILL || e.2.len() < 2 { continue }
+        let gate = e.2[0].to_u64()
+        let id = e.2[1].to_i64()
+        // Only the first time a skill fired.
+        if skills.any({ s => s.gate == gate && s.skill_id == id }) { continue }
+        skills.push(ObservedSkill { gate, skill_id: id, distance: distance_at(frames, gate, e.0) })
+    }
+    let horses = root.field("horses")?.as_list() { h => h.field("name")?.as_text()? }?
+    let dropped = root.field("horses")?.as_list() { h => numbers(h, "droppedSkillIds")?.len() }?
+    let dropped_skills: u64 = 0
+    for n in dropped { dropped_skills += n }
+    Capture {
+        file: source.field("file")?.as_text()?
+        course_id: source.field("courseId")?.as_i64()?
+        params: root.field("params")?.to_owned()
+        horses: move horses
+        dropped_skills
+        frames: move frames
+        results: observed.list("results") { r =>
+            ObservedResult {
+                finish_order: r.field("finishOrder")?.as_i64()?
+                finish_time_raw: r.field("finishTimeRaw")?.as_f64()?
+                last_spurt_start_distance: r.field("lastSpurtStartDistance")?.as_f64()?
+            }
+        }?
+        skills: move skills
+    }
+}
+
+/// Where a runner was at `time`, on a line between the two nearest frames.
+priv fn distance_at(frames: [ObservedFrame], gate: u64, time: f64) -> f64 {
+    if frames.is_empty() { return 0.0 }
+    let after: u64 = 0
+    while after < frames.len() && frames[after].time < time { after += 1 }
+    if after == 0 { return frames[0].distance[gate] }
+    let from = frames[after - 1].distance[gate]
+    if after == frames.len() { return from }
+    let span = frames[after].time - frames[after - 1].time
+    let t: f64 = if span > 0.0 { (time - frames[after - 1].time) / span } else { 0.0 }
+    from + t * (frames[after].distance[gate] - from)
+}
+
+/// Whether a column holds a value that passes. A column an old fixture lacks never does.
+priv fn flagged(column: [f64], gate: u64, test_value: f64 -> bool) -> bool {
+    gate < column.len() && test_value(column[gate])
+}
+
+/// The stretches where the game recorded a runner as rushed.
+priv fn rushed_regions(c: Capture, gate: u64) -> Vec<honse.Window> {
+    let out: Vec<honse.Window> = []
+    let open: Option<f64> = .None
+    for f in c.frames {
+        let rushed = flagged(f.rushed, gate) { mode => mode != 0.0 }
+        if open is .Some(start) {
+            if !rushed {
+                out.push(honse.Window { start, end: f.distance[gate] })
+                open = .None
+            }
+        } else if rushed {
+            open = .Some(f.distance[gate])
+        }
+    }
+    close_region(mut out, open, c, gate)
+    out
+}
+
+/// A stretch that never ended runs to the last frame.
+priv fn close_region(mut out: Vec<honse.Window>, open: Option<f64>, c: Capture, gate: u64) {
+    let .Some(start) = open else { return }
+    if c.frames.is_empty() { return }
+    out.push(honse.Window { start, end: std.f64.max(c.frames[c.frames.len() - 1].distance[gate], start + 1.0) })
+}
+
+/// The documented HP drain per second, before any status changes it.
+priv fn documented_drain(speed: f64, course_distance: f64) -> f64 {
+    let base_speed = 20.0 - (course_distance - 2000.0) / 1000.0
+    let excess = speed - base_speed + 12.0
+    20.0 * (excess * excess) / 144.0
+}
+
+/// The stretches a runner ran in downhill mode.
+///
+/// The game does not record the mode but it records what it does: a one second sample on a downhill
+/// that drains under half the documented rate can only be the mode's 0.4. Pacing down is 0.6.
+/// Rushed samples are skipped.
+priv fn downhill_regions(c: Capture, setup: honse.RaceSetup, gate: u64) -> Vec<honse.Window> {
+    let distance = setup.course.distance
+    let runner = setup.runners[gate].clone()
+    let guts = runner.stats.guts.to_f64() * (1.0 + runner.mood.value().to_f64() * 0.02)
+    let guts_factor = 1.0 + 200.0 / (600.0 * guts).sqrt()
+    let out: Vec<honse.Window> = []
+    let open: Option<f64> = .None
+    for i in 1..c.frames.len() {
+        let a = c.frames[i - 1].clone()
+        let b = c.frames[i].clone()
+        let dt = b.time - a.time
+        let x0 = a.distance[gate]
+        let x1 = b.distance[gate]
+        let ends_downhill = on_downhill(setup.course.slopes, x1)
+        let rushed = flagged(a.rushed, gate) { m => m != 0.0 } || flagged(b.rushed, gate) { m => m != 0.0 }
+        let usable = dt >= 0.5 && on_downhill(setup.course.slopes, x0) && ends_downhill && !rushed && b.hp[gate] > 0.0
+        let in_mode = false
+        if usable {
+            let rate = (a.hp[gate] - b.hp[gate]) / dt
+            let expected = documented_drain((a.speed[gate] + b.speed[gate]) / 200.0, distance)
+            if (x0 + x1) / 2.0 >= distance * 2.0 / 3.0 { expected *= guts_factor }
+            in_mode = rate > 0.0 && rate / expected < 0.5
+        }
+        if open is .Some(start) {
+            if !in_mode && (usable || !ends_downhill) {
+                out.push(honse.Window { start, end: x0 })
+                open = .None
+            }
+        } else if in_mode {
+            open = .Some(x0)
+        }
+    }
+    close_region(mut out, open, c, gate)
+    out
+}
+
+priv fn on_downhill(slopes: [honse.Slope], x: f64) -> bool {
+    slopes.any() { s => s.slope < 0.0 && x >= s.start && x < s.start + s.length }
+}
+
+/// `200331-2` and `200331` are the same skill.
+pub fn skill_base(skill_id: str) -> Option<i64> {
+    let end = skill_id.find("-") ?? skill_id.len()
+    let id = std.num.parse_i64(skill_id[0..end]) catch { std.Malformed { .. } => return .None, std.Overflow => return .None }
+    .Some(id)
+}
+
+/// Makes the engine do what the game did: the same skills at the same places, the same last spurts,
+/// and the same rushed and downhill stretches. What is left to compare is speed, HP and the rolls a
+/// replay does not record.
+pub fn pin_outcomes(c: Capture, mut setup: honse.RaceSetup) {
+    let count = setup.runners.len()
+    setup.settings.rushed_runners = [false for _ in 0..count]
+    setup.settings.downhill_runners = [false for _ in 0..count]
+    for gate in 0..count {
+        let downhill = downhill_regions(c, setup, gate)
+        let forced: Map<str, f64> = Map.new()
+        for s in c.skills { if s.gate == gate { forced.insert("${s.skill_id}", s.distance) } }
+        let kept: Vec<honse.Skill> = []
+        for s in setup.runners[gate].skills {
+            if skill_base(s.skill_id) is .Some(id) { if forced.contains("$id") { kept.push(s.clone()) } }
+        }
+        let spurt = c.results[gate].last_spurt_start_distance
+        setup.runners[gate].forced_rushed = rushed_regions(c, gate)
+        setup.runners[gate].forced_downhill = move downhill
+        setup.runners[gate].forced_last_spurt_distance = if spurt > 0.0 { .Some(spurt) } else { .None }
+        setup.runners[gate].skills = move kept
+        setup.runners[gate].forced_positions = move forced
+    }
+}
+
+/// One runner at one moment, in engine units.
+@derive(Copy)
+pub struct Sample {
+    pub distance: f64 = 0.0
+    pub speed: f64 = 0.0
+    pub hp: f64 = 0.0
+    /// 1 when rushed. Averaged over rounds it is how often.
+    pub rushed: f64 = 0.0
+    pub blocked: f64 = 0.0
+    /// Meters from the inner rail.
+    pub lane: Option<f64> = .None
+}
+
+pub fn Capture.sample(c: Capture, frame: u64, gate: u64, course_width: f64) -> Sample {
+    let lane = c.frames[frame].lane.get_cloned(gate)
+    Sample {
+        distance: c.frames[frame].distance[gate]
+        speed: c.frames[frame].speed[gate] / 100.0
+        hp: c.frames[frame].hp[gate]
+        rushed: if flagged(c.frames[frame].rushed, gate, { m => m != 0.0 }) { 1.0 } else { 0.0 }
+        blocked: if flagged(c.frames[frame].blocker, gate, { b => b >= 0.0 }) { 1.0 } else { 0.0 }
+        lane: if lane is .Some(units) { .Some(units / LANE_UNITS_PER_COURSE_WIDTH * course_width) } else { .None }
+    }
+}
+
+/// The simulated moment nearest to `time`. The simulation starts one tick later than the recording,
+/// so frames are matched by time. `None` once the race is over.
+priv fn simulated_sample(replay: honse.RaceReplay, gate: u64, time: f64, course_width: f64) -> Option<Sample> {
+    let after = std.slice.partition_point(replay.frames) { f => f.time.to_f64() < time }
+    let best: Option<u64> = .None
+    let gap: f64 = honse.TICK_SECONDS
+    for i in (if after > 0 { after - 1 } else { 0 })..std.num.min(after + 1, replay.frames.len()) {
+        let d = (replay.frames[i].time.to_f64() - time).abs()
+        if d < gap || (best.is_none() && d <= gap) {
+            best = .Some(i)
+            gap = d
+        }
+    }
+    let .Some(i) = best else { return .None }
+    let h = replay.frames[i].horses[gate]
+    .Some(Sample {
+        distance: h.distance.to_f64()
+        speed: h.speed.to_f64() / 100.0
+        hp: h.hp.to_f64()
+        rushed: if h.temptation_mode != 0 { 1.0 } else { 0.0 }
+        blocked: if h.block_front_horse_index >= 0 { 1.0 } else { 0.0 }
+        lane: .Some(h.lane_position.to_f64() / LANE_UNITS_PER_COURSE_WIDTH * course_width)
+    })
+}
+
+/// The average simulated runner at every recorded moment, by frame and then gate. An entry is `None`
+/// when every simulated race was over by then.
+pub fn mean_samples(c: Capture, replays: [honse.RaceReplay], course_width: f64) -> Vec<Vec<Option<Sample>>> {
+    let out: Vec<Vec<Option<Sample>>> = []
+    for f in c.frames {
+        let row: Vec<Option<Sample>> = []
+        for gate in 0..c.results.len() {
+            let sum = Sample {}
+            let lane: f64 = 0.0
+            let n: f64 = 0.0
+            for r in replays {
+                let .Some(s) = simulated_sample(r, gate, f.time, course_width) else { continue }
+                sum.distance += s.distance
+                sum.speed += s.speed
+                sum.hp += s.hp
+                sum.rushed += s.rushed
+                sum.blocked += s.blocked
+                lane += s.lane ?? 0.0
+                n += 1.0
+            }
+            row.push(if n == 0.0 {
+                .None
+            } else {
+                .Some(Sample {
+                    distance: sum.distance / n, speed: sum.speed / n, hp: sum.hp / n,
+                    rushed: sum.rushed / n, blocked: sum.blocked / n, lane: .Some(lane / n),
+                })
+            })
+        }
+        out.push(move row)
+    }
+    out
+}

@@ -1,0 +1,65 @@
+namespace honse
+
+// Rows are strategy codes (row 0 is unused); columns are early, middle and late race.
+const ACCEL_STRATEGY_PHASE: [[f64; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 1.0, 0.996],
+    [0.985, 1.0, 0.996],
+    [0.975, 1.0, 1.0],
+    [0.945, 1.0, 0.997],
+    [1.17, 0.94, 0.956],
+]
+const SPEED_STRATEGY_PHASE: [[f64; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [1.0, 0.98, 0.962],
+    [0.978, 0.991, 0.975],
+    [0.938, 0.998, 0.994],
+    [0.931, 1.0, 1.0],
+    [1.063, 0.962, 0.95],
+]
+
+// Columns are aptitudes, S to G.
+const ACCEL_GROUND_APTITUDE: [f64; 8] = [1.05, 1.0, 0.9, 0.8, 0.7, 0.5, 0.3, 0.1]
+const ACCEL_DISTANCE_APTITUDE: [f64; 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 0.6, 0.5, 0.4]
+const SPEED_DISTANCE_APTITUDE: [f64; 8] = [1.05, 1.0, 0.9, 0.8, 0.6, 0.4, 0.2, 0.1]
+const STRATEGY_APTITUDE: [f64; 8] = [1.1, 1.0, 0.85, 0.75, 0.6, 0.4, 0.2, 0.1]
+
+// Rows are surface codes, columns are ground condition codes.
+const GROUND_SPEED: [[i32; 5]; 3] = [[0, 0, 0, 0, 0], [0, 0, 0, 0, -50], [0, 0, 0, 0, -50]]
+const GROUND_POWER: [[i32; 5]; 3] = [[0, 0, 0, 0, 0], [0, 0, -50, -50, -50], [0, -100, -50, -100, -100]]
+
+const FORCE_IN_SPEED: [f64; 5] = [0.0, 0.02, 0.01, 0.01, 0.03]
+const POSITION_KEEP_MIN: [f64; 6] = [0.0, 0.0, 3.0, 6.5, 7.5, 0.0]
+const POSITION_KEEP_MAX: [f64; 6] = [0.0, 0.0, 5.0, 7.0, 8.0, 0.0]
+
+pub const PHASE_DECELERATION: [f64; 3] = [-1.2, -0.8, -1.0]
+pub const BASE_ACCEL: f64 = 0.0006
+pub const UPHILL_BASE_ACCEL: f64 = 0.0004
+pub const TARGET_SPEED_CAP: f64 = 30.0
+pub const FORCE_IN_LANE_THRESHOLD_FRACTION: f64 = 0.12
+
+/// The coefficient column for a phase. The last spurt shares the late-race column.
+pub fn Phase.column(p: Phase) -> u64 { std.num.min(p.index(), 2) }
+
+pub fn accel_strategy_phase(s: Strategy, column: u64) -> f64 { ACCEL_STRATEGY_PHASE[s.index()][column] }
+pub fn accel_ground_aptitude(a: Aptitude) -> f64 { ACCEL_GROUND_APTITUDE[a.index()] }
+pub fn accel_distance_aptitude(a: Aptitude) -> f64 { ACCEL_DISTANCE_APTITUDE[a.index()] }
+pub fn speed_strategy_phase(s: Strategy, column: u64) -> f64 { SPEED_STRATEGY_PHASE[s.index()][column] }
+pub fn speed_distance_aptitude(a: Aptitude) -> f64 { SPEED_DISTANCE_APTITUDE[a.index()] }
+pub fn strategy_aptitude_factor(a: Aptitude) -> f64 { STRATEGY_APTITUDE[a.index()] }
+pub fn force_in_speed(s: Strategy) -> f64 { FORCE_IN_SPEED[s.base().index()] }
+
+pub fn ground_speed_modifier(s: Surface, g: GroundCondition) -> i32 { GROUND_SPEED[s.code().to_u64()][g.index()] }
+pub fn ground_power_modifier(s: Surface, g: GroundCondition) -> i32 { GROUND_POWER[s.code().to_u64()][g.index()] }
+
+/// How much longer courses stretch the position-keep distances.
+pub fn position_keep_course_factor(distance: f64) -> f64 { 0.0008 * (distance - 1000.0) + 1.0 }
+
+pub fn position_keep_min_threshold(s: Strategy, distance: f64) -> f64 {
+    let factor: f64 = if s == .PaceChaser { 1.0 } else { position_keep_course_factor(distance) }
+    POSITION_KEEP_MIN[s.index()] * factor
+}
+
+pub fn position_keep_max_threshold(s: Strategy, distance: f64) -> f64 {
+    POSITION_KEEP_MAX[s.index()] * position_keep_course_factor(distance)
+}

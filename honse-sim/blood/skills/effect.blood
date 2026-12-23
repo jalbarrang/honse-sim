@@ -1,0 +1,161 @@
+namespace honse
+
+/// What a skill effect changes. `code` is the game's effect type id.
+@derive(Copy, Eq)
+pub enum SkillType {
+    Noop,
+    SpeedUp,
+    StaminaUp,
+    PowerUp,
+    GutsUp,
+    WisdomUp,
+    ChangeStrategy,
+    Recovery,
+    MultiplyStartDelay,
+    RushedDuration,
+    SetStartDelay,
+    CurrentSpeed,
+    CurrentSpeedWithNaturalDeceleration,
+    TargetSpeed,
+    LaneMovementSpeed,
+    RushedChance,
+    Accel,
+    ChangeLane,
+    ActivateRandomGold,
+    ExtendEvolvedDuration,
+}
+
+pub fn SkillType.code(t: SkillType) -> i32 {
+    match t {
+        .Noop => 0
+        .SpeedUp => 1
+        .StaminaUp => 2
+        .PowerUp => 3
+        .GutsUp => 4
+        .WisdomUp => 5
+        .ChangeStrategy => 6
+        .Recovery => 9
+        .MultiplyStartDelay => 10
+        .RushedDuration => 13
+        .SetStartDelay => 14
+        .CurrentSpeed => 21
+        .CurrentSpeedWithNaturalDeceleration => 22
+        .TargetSpeed => 27
+        .LaneMovementSpeed => 28
+        .RushedChance => 29
+        .Accel => 31
+        .ChangeLane => 35
+        .ActivateRandomGold => 37
+        .ExtendEvolvedDuration => 42
+    }
+}
+
+pub fn SkillType.from_code(code: i32) -> Option<SkillType> {
+    match code {
+        0 => .Some(.Noop)
+        1 => .Some(.SpeedUp)
+        2 => .Some(.StaminaUp)
+        3 => .Some(.PowerUp)
+        4 => .Some(.GutsUp)
+        5 => .Some(.WisdomUp)
+        6 => .Some(.ChangeStrategy)
+        9 => .Some(.Recovery)
+        10 => .Some(.MultiplyStartDelay)
+        13 => .Some(.RushedDuration)
+        14 => .Some(.SetStartDelay)
+        21 => .Some(.CurrentSpeed)
+        22 => .Some(.CurrentSpeedWithNaturalDeceleration)
+        27 => .Some(.TargetSpeed)
+        28 => .Some(.LaneMovementSpeed)
+        29 => .Some(.RushedChance)
+        31 => .Some(.Accel)
+        35 => .Some(.ChangeLane)
+        37 => .Some(.ActivateRandomGold)
+        42 => .Some(.ExtendEvolvedDuration)
+        _ => .None
+    }
+}
+
+/// Green skills raise a stat for the whole race.
+pub fn SkillType.is_green(t: SkillType) -> bool { t.code() >= 1 && t.code() <= 5 }
+
+@derive(Copy, Eq)
+pub enum SkillRarity { White, Gold, Unique, Evolution }
+
+pub fn SkillRarity.from_code(code: i32) -> Option<SkillRarity> {
+    match code {
+        1 => .Some(.White)
+        2 => .Some(.Gold)
+        3 => .Some(.Unique)
+        6 => .Some(.Evolution)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SkillTarget {
+    SelfOnly,
+    All,
+    InFov,
+    AheadOfPosition,
+    AheadOfSelf,
+    BehindSelf,
+    AllAllies,
+    EnemyStrategy,
+    RushedAhead,
+    RushedBehind,
+    RushedStrategy,
+    UmaId,
+    UsedRecovery,
+}
+
+pub fn SkillTarget.code(t: SkillTarget) -> i32 {
+    match t {
+        .SelfOnly => 1
+        .All => 2
+        .InFov => 4
+        .AheadOfPosition => 7
+        .AheadOfSelf => 9
+        .BehindSelf => 10
+        .AllAllies => 11
+        .EnemyStrategy => 18
+        .RushedAhead => 19
+        .RushedBehind => 20
+        .RushedStrategy => 21
+        .UmaId => 22
+        .UsedRecovery => 23
+    }
+}
+
+pub fn SkillTarget.from_code(code: i32) -> Option<SkillTarget> {
+    match code {
+        1 => .Some(.SelfOnly)
+        2 => .Some(.All)
+        4 => .Some(.InFov)
+        7 => .Some(.AheadOfPosition)
+        9 => .Some(.AheadOfSelf)
+        10 => .Some(.BehindSelf)
+        11 => .Some(.AllAllies)
+        18 => .Some(.EnemyStrategy)
+        19 => .Some(.RushedAhead)
+        20 => .Some(.RushedBehind)
+        21 => .Some(.RushedStrategy)
+        22 => .Some(.UmaId)
+        23 => .Some(.UsedRecovery)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PositionKeepState { Idle, PaceUp, PaceDown, SpeedUp, Overtake, PaceUpEx }
+
+pub fn PositionKeepState.code(s: PositionKeepState) -> i32 {
+    match s {
+        .Idle => 0
+        .PaceUp => 1
+        .PaceDown => 2
+        .SpeedUp => 3
+        .Overtake => 4
+        .PaceUpEx => 5
+    }
+}

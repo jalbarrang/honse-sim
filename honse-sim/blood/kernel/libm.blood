@@ -1,0 +1,275 @@
+namespace honse
+
+// Ported from musl / FreeBSD msun (e_exp.c, e_log.c, e_log10.c, e_pow.c):
+// Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
+// Permission to use, copy, modify, and distribute this software is freely granted,
+// provided that this notice is preserved.
+//
+// The engine carries its own `exp`, `ln`, `log10` and `pow` because a race is a chain of
+// thousands of dependent steps: one different last bit changes who wins. These give the same
+// bits on every target, and the same bits earlier releases gave.
+
+const LN2_HI: f64 = 6.93147180369123816490e-01
+const LN2_LO: f64 = 1.90821492927058770002e-10
+const INV_LN2: f64 = 1.44269504088896338700e+00
+
+const EXP_P1: f64 = 1.66666666666666019037e-01
+const EXP_P2: f64 = -2.77777777770155933842e-03
+const EXP_P3: f64 = 6.61375632143793436117e-05
+const EXP_P4: f64 = -1.65339022054652515390e-06
+const EXP_P5: f64 = 4.13813679705723846039e-08
+
+const LOG_G1: f64 = 6.666666666666735130e-01
+const LOG_G2: f64 = 3.999999999940941908e-01
+const LOG_G3: f64 = 2.857142874366239149e-01
+const LOG_G4: f64 = 2.222219843214978396e-01
+const LOG_G5: f64 = 1.818357216161805012e-01
+const LOG_G6: f64 = 1.531383769920937332e-01
+const LOG_G7: f64 = 1.479819860511658591e-01
+
+priv fn high_word(x: f64) -> u32 { (x.to_bits() >> 32).to_u32() }
+
+priv fn with_high_word(x: f64, hi: u32) -> f64 {
+    std.f64.from_bits((x.to_bits() & 0xffffffff) | (hi.to_u64() << 32))
+}
+
+priv fn with_low_word_cleared(x: f64) -> f64 { std.f64.from_bits(x.to_bits() & 0xffffffff00000000) }
+
+/// `x * 2^n`, scaling in steps so a subnormal result rounds once.
+priv fn scalbn(x: f64, n: i32) -> f64 {
+    let y = x
+    let k = n
+    let big = std.f64.from_bits(0x7fe0000000000000)
+    let small = std.f64.from_bits(0x0010000000000000) * std.f64.from_bits(0x4340000000000000)
+    if k > 1023 {
+        y *= big
+        k -= 1023
+        if k > 1023 {
+            y *= big
+            k -= 1023
+            if k > 1023 { k = 1023 }
+        }
+    } else if k < -1022 {
+        y *= small
+        k += 969
+        if k < -1022 {
+            y *= small
+            k += 969
+            if k < -1022 { k = -1022 }
+        }
+    }
+    y * std.f64.from_bits((1023 + k).to_u64() << 52)
+}
+
+/// `e^x`.
+pub fn exp(x: f64) -> f64 {
+    let word = high_word(x)
+    let negative = (word >> 31) != 0
+    let hx = word & 0x7fffffff
+    if hx >= 0x4086232b {
+        if x.is_nan() { return x }
+        if x > 709.782712893383973096 { return std.f64.INFINITY }
+        if x < -745.13321910194110842 { return 0.0 }
+    }
+    let k: i32 = 0
+    let hi = x
+    let lo: f64 = 0.0
+    let r = x
+    if hx > 0x3fd62e42 {
+        if hx >= 0x3ff0a2b2 {
+            let half: f64 = if negative { -0.5 } else { 0.5 }
+            k = (INV_LN2 * x + half).to_i32()
+        } else {
+            k = if negative { -1 } else { 1 }
+        }
+        hi = x - k.to_f64() * LN2_HI
+        lo = k.to_f64() * LN2_LO
+        r = hi - lo
+    } else if hx <= 0x3e300000 {
+        return 1.0 + x
+    }
+    let rr = r * r
+    let c = r - rr * (EXP_P1 + rr * (EXP_P2 + rr * (EXP_P3 + rr * (EXP_P4 + rr * EXP_P5))))
+    let y = 1.0 + (r * c / (2.0 - c) - lo + hi)
+    if k == 0 { y } else { scalbn(y, k) }
+}
+
+/// A positive finite `x` split as `2^k * (1 + f)` with `1 + f` in `[sqrt(2)/2, sqrt(2))`.
+@derive(Copy)
+priv struct LogParts { f: f64, k: i32 }
+
+priv fn log_parts(x: f64) -> LogParts {
+    let bits = x.to_bits()
+    let k: i32 = 0
+    if (bits >> 32) < 0x00100000 {
+        k = -54
+        bits = (x * std.f64.from_bits(0x4350000000000000)).to_bits()
+    }
+    let hx = (bits >> 32).to_u32() + (0x3ff00000 - 0x3fe6a09e)
+    k += (hx >> 20).to_i32() - 0x3ff
+    hx = (hx & 0x000fffff) + 0x3fe6a09e
+    LogParts { f: std.f64.from_bits((hx.to_u64() << 32) | (bits & 0xffffffff)) - 1.0, k }
+}
+
+/// The shared `log(1 + f)` remainder polynomial, evaluated at `s = f / (2 + f)`.
+priv fn log_remainder(s: f64) -> f64 {
+    let z = s * s
+    let w = z * z
+    let t1 = w * (LOG_G2 + w * (LOG_G4 + w * LOG_G6))
+    let t2 = z * (LOG_G1 + w * (LOG_G3 + w * (LOG_G5 + w * LOG_G7)))
+    t2 + t1
+}
+
+/// The answer for inputs a logarithm does not reduce: zero, negatives, infinity, NaN and one.
+priv fn log_special(x: f64) -> Option<f64> {
+    if x == 0.0 { return .Some(std.f64.NEG_INFINITY) }
+    if x < 0.0 { return .Some(std.f64.NAN) }
+    if x.is_nan() || x == std.f64.INFINITY { return .Some(x) }
+    if x == 1.0 { return .Some(0.0) }
+    .None
+}
+
+/// Natural logarithm.
+pub fn ln(x: f64) -> f64 {
+    if log_special(x) is .Some(y) { return y }
+    let p = log_parts(x)
+    let f = p.f
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_remainder(s)
+    let dk = p.k.to_f64()
+    s * (hfsq + r) + dk * LN2_LO - hfsq + f + dk * LN2_HI
+}
+
+const INV_LN10_HI: f64 = 4.34294481878168880939e-01
+const INV_LN10_LO: f64 = 2.50829467116452752298e-11
+const LOG10_2_HI: f64 = 3.01029995663611771306e-01
+const LOG10_2_LO: f64 = 3.69423907715893078616e-13
+
+/// Base-10 logarithm.
+pub fn log10(x: f64) -> f64 {
+    if log_special(x) is .Some(y) { return y }
+    let p = log_parts(x)
+    let f = p.f
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let r = log_remainder(s)
+    let hi = with_low_word_cleared(f - hfsq)
+    let lo = f - hi - hfsq + s * (hfsq + r)
+    let val_hi = hi * INV_LN10_HI
+    let dk = p.k.to_f64()
+    let y = dk * LOG10_2_HI
+    let val_lo = dk * LOG10_2_LO + (lo + hi) * INV_LN10_LO + lo * INV_LN10_HI
+    let w = y + val_hi
+    val_lo += (y - w) + val_hi
+    val_lo + w
+}
+
+const POW_BP: [f64; 2] = [1.0, 1.5]
+const POW_DP_H: [f64; 2] = [0.0, 5.84962487220764160156e-01]
+const POW_DP_L: [f64; 2] = [0.0, 1.35003920212974897128e-08]
+const POW_L1: f64 = 5.99999999999994648725e-01
+const POW_L2: f64 = 4.28571428578550184252e-01
+const POW_L3: f64 = 3.33333329818377432918e-01
+const POW_L4: f64 = 2.72728123808534006489e-01
+const POW_L5: f64 = 2.30660745775561754067e-01
+const POW_L6: f64 = 2.06975017800338417784e-01
+const POW_LG2: f64 = 6.93147180559945286227e-01
+const POW_LG2_H: f64 = 6.93147182464599609375e-01
+const POW_LG2_L: f64 = -1.90465429995776804525e-09
+const POW_CP: f64 = 9.61796693925975554329e-01
+const POW_CP_H: f64 = 9.61796700954437255859e-01
+const POW_CP_L: f64 = -7.02846165095275826516e-09
+
+/// `x^y` for `0 < x < infinity` and `|y| < 2^31`, which covers every power the race formulas take.
+/// Zero stays zero for a positive `y`.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if x.is_nan() || y.is_nan() || x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return if y > 0.0 { 0.0 } else { std.f64.INFINITY } }
+    if x == std.f64.INFINITY { return if y > 0.0 { x } else { 0.0 } }
+    if y == 1.0 { return x }
+    if y == 0.5 { return x.sqrt() }
+
+    let ax = x
+    let ix = high_word(ax).to_i32()
+    let n: i32 = 0
+    if ix < 0x00100000 {
+        ax *= 9007199254740992.0
+        n -= 53
+        ix = high_word(ax).to_i32()
+    }
+    n += (ix >> 20) - 0x3ff
+    let mantissa = ix & 0x000fffff
+    ix = mantissa | 0x3ff00000
+    let k: u64 = 0
+    if mantissa > 0x3988E {
+        if mantissa < 0xBB67A {
+            k = 1
+        } else {
+            n += 1
+            ix -= 0x00100000
+        }
+    }
+    ax = with_high_word(ax, ix.to_u32())
+
+    // log2(x) as t1 + t2, t1 holding the high bits.
+    let u = ax - POW_BP[k]
+    let v = 1.0 / (ax + POW_BP[k])
+    let ss = u * v
+    let s_h = with_low_word_cleared(ss)
+    let t_h = with_high_word(0.0, ((ix.to_u32() >> 1) | 0x20000000) + 0x00080000 + (k.to_u32() << 18))
+    let t_l = ax - (t_h - POW_BP[k])
+    let s_l = v * ((u - s_h * t_h) - s_h * t_l)
+    let s2 = ss * ss
+    let r = s2 * s2 * (POW_L1 + s2 * (POW_L2 + s2 * (POW_L3 + s2 * (POW_L4 + s2 * (POW_L5 + s2 * POW_L6)))))
+    r += s_l * (s_h + ss)
+    s2 = s_h * s_h
+    t_h = with_low_word_cleared(3.0 + s2 + r)
+    t_l = r - ((t_h - 3.0) - s2)
+    u = s_h * t_h
+    v = s_l * t_h + t_l * ss
+    let p_h = with_low_word_cleared(u + v)
+    let p_l = v - (p_h - u)
+    let z_h = POW_CP_H * p_h
+    let z_l = POW_CP_L * p_h + p_l * POW_CP + POW_DP_L[k]
+    let t = n.to_f64()
+    let t1 = with_low_word_cleared(((z_h + z_l) + POW_DP_H[k]) + t)
+    let t2 = z_l - (((t1 - t) - POW_DP_H[k]) - z_h)
+
+    // y * log2(x), then 2 to that power.
+    let y1 = with_low_word_cleared(y)
+    p_l = (y - y1) * t1 + y * t2
+    p_h = y1 * t1
+    let z = p_l + p_h
+    if z >= 1024.0 { return std.f64.INFINITY }
+    if z <= -1075.0 { return 0.0 }
+    let j = high_word(z).to_i32()
+    let i = j & 0x7fffffff
+    let e: i32 = 0
+    if i > 0x3fe00000 {
+        let shift = (i >> 20) - 0x3ff
+        e = j.wrapping_add(0x00100000 >> (shift + 1))
+        shift = ((e & 0x7fffffff) >> 20) - 0x3ff
+        let whole = with_high_word(0.0, (e & ~(0x000fffff >> shift)).to_u32())
+        e = ((e & 0x000fffff) | 0x00100000) >> (20 - shift)
+        if j < 0 { e = -e }
+        p_h -= whole
+    }
+    t = with_low_word_cleared(p_l + p_h)
+    u = t * POW_LG2_H
+    v = (p_l - (t - p_h)) * POW_LG2 + t * POW_LG2_L
+    z = u + v
+    let w = v - (z - u)
+    t = z * z
+    t1 = z - t * (EXP_P1 + t * (EXP_P2 + t * (EXP_P3 + t * (EXP_P4 + t * EXP_P5))))
+    r = (z * t1) / (t1 - 2.0) - (w + z * w)
+    z = 1.0 - (r - z)
+    let top = high_word(z).to_i32().wrapping_add(e << 20)
+    if (top >> 20) <= 0 { scalbn(z, e) } else { with_high_word(z, top.to_u32()) }
+}
+
+/// Orders two numbers, calling an incomparable pair equal.
+pub fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}

@@ -1,0 +1,319 @@
+namespace honse
+
+// A runner id is a plain `u32`: its slot in the field. Ids are dense, so an id is also an index.
+
+/// The part of a skill id before its first `-`: `"100351-2"` and `"100351"` are the same skill.
+pub fn base_skill_id(id: str) -> str {
+    let cut = id.find("-") ?? id.len()
+    id[0..cut]
+}
+
+/// Running style. `code` is the game's number.
+@derive(Copy, Eq, Hash)
+pub enum Strategy { FrontRunner, PaceChaser, LateSurger, EndCloser, Runaway }
+
+pub fn Strategy.code(s: Strategy) -> i32 {
+    match s {
+        .FrontRunner => 1
+        .PaceChaser => 2
+        .LateSurger => 3
+        .EndCloser => 4
+        .Runaway => 5
+    }
+}
+
+pub fn Strategy.from_code(code: i32) -> Option<Strategy> {
+    match code {
+        1 => .Some(.FrontRunner)
+        2 => .Some(.PaceChaser)
+        3 => .Some(.LateSurger)
+        4 => .Some(.EndCloser)
+        5 => .Some(.Runaway)
+        _ => .None
+    }
+}
+
+/// The strategy's row in the coefficient tables.
+pub fn Strategy.index(s: Strategy) -> u64 { s.code().to_u64() }
+
+/// Runaway counts as a front runner wherever the game has no separate rule for it.
+pub fn Strategy.base(s: Strategy) -> Strategy { if s == .Runaway { .FrontRunner } else { s } }
+
+/// Front to back order of the styles, for comparing who should be running ahead.
+pub fn Strategy.order_rank(s: Strategy) -> u8 {
+    match s {
+        .Runaway => 0
+        .FrontRunner => 0
+        .PaceChaser => 1
+        .LateSurger => 2
+        .EndCloser => 3
+    }
+}
+
+/// Whether two strategies are the same style, counting Runaway as Front Runner.
+pub fn strategy_matches(a: Strategy, b: Strategy) -> bool { a.base() == b.base() }
+
+@derive(Copy, Eq)
+pub enum Mood { Awful, Bad, Normal, Good, Great }
+
+pub fn Mood.value(m: Mood) -> i32 {
+    match m {
+        .Awful => -2
+        .Bad => -1
+        .Normal => 0
+        .Good => 1
+        .Great => 2
+    }
+}
+
+pub fn Mood.from_code(code: i32) -> Option<Mood> {
+    match code {
+        -2 => .Some(.Awful)
+        -1 => .Some(.Bad)
+        0 => .Some(.Normal)
+        1 => .Some(.Good)
+        2 => .Some(.Great)
+        _ => .None
+    }
+}
+
+/// Aptitude letter, best first. `index` is its column in the coefficient tables.
+@derive(Copy, Eq)
+pub enum Aptitude { S, A, B, C, D, E, F, G }
+
+pub fn Aptitude.index(a: Aptitude) -> u64 {
+    match a {
+        .S => 0
+        .A => 1
+        .B => 2
+        .C => 3
+        .D => 4
+        .E => 5
+        .F => 6
+        .G => 7
+    }
+}
+
+pub fn Aptitude.from_code(code: i32) -> Option<Aptitude> {
+    match code {
+        0 => .Some(.S)
+        1 => .Some(.A)
+        2 => .Some(.B)
+        3 => .Some(.C)
+        4 => .Some(.D)
+        5 => .Some(.E)
+        6 => .Some(.F)
+        7 => .Some(.G)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Phase { EarlyRace, MidRace, LateRace, LastSpurt }
+
+pub const PHASES: [Phase; 4] = [.EarlyRace, .MidRace, .LateRace, .LastSpurt]
+
+pub fn Phase.index(p: Phase) -> u64 {
+    match p {
+        .EarlyRace => 0
+        .MidRace => 1
+        .LateRace => 2
+        .LastSpurt => 3
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Surface { Turf, Dirt }
+
+pub fn Surface.code(s: Surface) -> i32 { if s == .Turf { 1 } else { 2 } }
+
+pub fn Surface.from_code(code: i32) -> Option<Surface> {
+    match code {
+        1 => .Some(.Turf)
+        2 => .Some(.Dirt)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DistanceType { Short, Mile, Mid, Long }
+
+pub fn DistanceType.code(d: DistanceType) -> i32 {
+    match d {
+        .Short => 1
+        .Mile => 2
+        .Mid => 3
+        .Long => 4
+    }
+}
+
+pub fn DistanceType.from_code(code: i32) -> Option<DistanceType> {
+    match code {
+        1 => .Some(.Short)
+        2 => .Some(.Mile)
+        3 => .Some(.Mid)
+        4 => .Some(.Long)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Orientation { Clockwise, Counterclockwise, Unused, NoTurns }
+
+pub fn Orientation.code(o: Orientation) -> i32 {
+    match o {
+        .Clockwise => 1
+        .Counterclockwise => 2
+        .Unused => 3
+        .NoTurns => 4
+    }
+}
+
+pub fn Orientation.from_code(code: i32) -> Option<Orientation> {
+    match code {
+        1 => .Some(.Clockwise)
+        2 => .Some(.Counterclockwise)
+        3 => .Some(.Unused)
+        4 => .Some(.NoTurns)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Weather { Sunny, Cloudy, Rainy, Snowy }
+
+pub fn Weather.code(w: Weather) -> i32 {
+    match w {
+        .Sunny => 1
+        .Cloudy => 2
+        .Rainy => 3
+        .Snowy => 4
+    }
+}
+
+pub fn Weather.from_code(code: i32) -> Option<Weather> {
+    match code {
+        1 => .Some(.Sunny)
+        2 => .Some(.Cloudy)
+        3 => .Some(.Rainy)
+        4 => .Some(.Snowy)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum GroundCondition { Firm, Good, Soft, Heavy }
+
+pub fn GroundCondition.code(g: GroundCondition) -> i32 {
+    match g {
+        .Firm => 1
+        .Good => 2
+        .Soft => 3
+        .Heavy => 4
+    }
+}
+
+pub fn GroundCondition.index(g: GroundCondition) -> u64 { g.code().to_u64() }
+
+pub fn GroundCondition.from_code(code: i32) -> Option<GroundCondition> {
+    match code {
+        1 => .Some(.Firm)
+        2 => .Some(.Good)
+        3 => .Some(.Soft)
+        4 => .Some(.Heavy)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Season { Spring, Summer, Autumn, Winter, Sakura }
+
+pub fn Season.code(s: Season) -> i32 {
+    match s {
+        .Spring => 1
+        .Summer => 2
+        .Autumn => 3
+        .Winter => 4
+        .Sakura => 5
+    }
+}
+
+pub fn Season.from_code(code: i32) -> Option<Season> {
+    match code {
+        1 => .Some(.Spring)
+        2 => .Some(.Summer)
+        3 => .Some(.Autumn)
+        4 => .Some(.Winter)
+        5 => .Some(.Sakura)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TimeOfDay { NoTime, Morning, Midday, Evening, Night }
+
+pub fn TimeOfDay.code(t: TimeOfDay) -> i32 {
+    match t {
+        .NoTime => 0
+        .Morning => 1
+        .Midday => 2
+        .Evening => 3
+        .Night => 4
+    }
+}
+
+pub fn TimeOfDay.from_code(code: i32) -> Option<TimeOfDay> {
+    match code {
+        0 => .Some(.NoTime)
+        1 => .Some(.Morning)
+        2 => .Some(.Midday)
+        3 => .Some(.Evening)
+        4 => .Some(.Night)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Grade { G1, G2, G3, Op, PreOp, Maiden, Debut, Daily }
+
+pub fn Grade.code(g: Grade) -> i32 {
+    match g {
+        .G1 => 100
+        .G2 => 200
+        .G3 => 300
+        .Op => 400
+        .PreOp => 700
+        .Maiden => 800
+        .Debut => 900
+        .Daily => 999
+    }
+}
+
+pub fn Grade.from_code(code: i32) -> Option<Grade> {
+    match code {
+        100 => .Some(.G1)
+        200 => .Some(.G2)
+        300 => .Some(.G3)
+        400 => .Some(.Op)
+        700 => .Some(.PreOp)
+        800 => .Some(.Maiden)
+        900 => .Some(.Debut)
+        999 => .Some(.Daily)
+        _ => .None
+    }
+}
+
+/// A stat a course can reward with extra speed.
+@derive(Copy, Eq)
+pub enum ThresholdStat { Speed, Stamina, Power, Guts, Wit }
+
+pub fn ThresholdStat.from_code(code: i32) -> Option<ThresholdStat> {
+    match code {
+        1 => .Some(.Speed)
+        2 => .Some(.Stamina)
+        3 => .Some(.Power)
+        4 => .Some(.Guts)
+        5 => .Some(.Wit)
+        _ => .None
+    }
+}

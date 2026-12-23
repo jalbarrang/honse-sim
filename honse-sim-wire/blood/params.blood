@@ -1,0 +1,444 @@
+namespace honse_wire
+
+// Reads and checks what a caller sends. The engine never sees a value these functions refused.
+
+priv fn known<T>(move found: Option<T>, kind: str, code: i32) -> T fails { CallError } {
+    let .Some(value) = move found else { fail CallError { message: "invalid $kind code: $code" } }
+    value
+}
+
+priv fn ground_of(code: i32) -> honse.GroundCondition fails { CallError } {
+    known(honse.GroundCondition.from_code(code), "ground", code)?
+}
+priv fn surface_of(code: i32) -> honse.Surface fails { CallError } { known(honse.Surface.from_code(code), "surface", code)? }
+priv fn strategy_of(code: i32) -> honse.Strategy fails { CallError } { known(honse.Strategy.from_code(code), "strategy", code)? }
+priv fn mood_of(code: i32) -> honse.Mood fails { CallError } { known(honse.Mood.from_code(code), "mood", code)? }
+priv fn aptitude_of(code: i32) -> honse.Aptitude fails { CallError } { known(honse.Aptitude.from_code(code), "aptitude", code)? }
+priv fn rewarded_stat_of(code: i32) -> honse.ThresholdStat fails { CallError } {
+    known(honse.ThresholdStat.from_code(code), "courseSetStatus", code)?
+}
+
+/// Every kind of unique skill counts as one rarity.
+priv fn rarity_of(code: i32) -> honse.SkillRarity fails { CallError } {
+    known(honse.SkillRarity.from_code(if code == 4 || code == 5 { 3 } else { code }), "rarity", code)?
+}
+
+/// The data writes a plain self effect as target 0.
+priv fn target_of(code: i32) -> Option<honse.SkillTarget> { honse.SkillTarget.from_code(if code == 0 { 1 } else { code }) }
+
+priv fn read_course(v: Value) -> honse.CourseData fails { CallError } {
+    let distance_type = v.field("distanceType")?.as_i32()?
+    let turn = v.field("turn")?.as_i32()?
+    honse.CourseData {
+        course_id: v.field("courseId")?.as_u32()?
+        race_track_id: v.field("raceTrackId")?.as_u32()?
+        distance: v.field("distance")?.as_f64()?
+        distance_type: known(honse.DistanceType.from_code(distance_type), "distanceType", distance_type)?
+        surface: surface_of(v.field("surface")?.as_i32()?)?
+        turn: known(honse.Orientation.from_code(turn), "turn", turn)?
+        course_set_status: v.list("courseSetStatus") { x => rewarded_stat_of(x.as_i32()?)? }?
+        corners: v.list("corners") { x =>
+            honse.Corner { start: x.field("start")?.as_f64()?, length: x.field("length")?.as_f64()? }
+        }?
+        straights: v.list("straights") { x =>
+            honse.Straight {
+                start: x.field("start")?.as_f64()?
+                end: x.field("end")?.as_f64()?
+                front_type: x.optional("frontType") { t => t.as_i32()? }? ?? 0
+            }
+        }?
+        slopes: v.list("slopes") { x =>
+            honse.Slope {
+                start: x.field("start")?.as_f64()?
+                length: x.field("length")?.as_f64()?
+                slope: x.field("slope")?.as_f64()?
+            }
+        }?
+        lane_max: v.field("laneMax")?.as_f64()?
+        course_width: v.field("courseWidth")?.as_f64()?
+        horse_lane: v.field("horseLane")?.as_f64()?
+        lane_change_acceleration: v.field("laneChangeAcceleration")?.as_f64()?
+        lane_change_acceleration_per_frame: v.field("laneChangeAccelerationPerFrame")?.as_f64()?
+        max_lane_distance: v.field("maxLaneDistance")?.as_f64()?
+        move_lane_point: v.field("moveLanePoint")?.as_f64()?
+        is_abroad: read_flag(v, "isAbroad", false)?
+    }
+}
+
+priv fn read_flag(v: Value, name: str, fallback: bool) -> bool fails { CallError } {
+    v.optional(name) { x => x.as_bool()? }? ?? fallback
+}
+
+priv fn read_parameters(v: Value) -> honse.RaceParameters fails { CallError } {
+    let weather = v.field("weather")?.as_i32()?
+    let season = v.field("season")?.as_i32()?
+    let time_of_day = v.field("timeOfDay")?.as_i32()?
+    let grade = v.field("grade")?.as_i32()?
+    honse.RaceParameters {
+        ground: ground_of(v.field("ground")?.as_i32()?)?
+        weather: known(honse.Weather.from_code(weather), "weather", weather)?
+        season: known(honse.Season.from_code(season), "season", season)?
+        time_of_day: known(honse.TimeOfDay.from_code(time_of_day), "timeOfDay", time_of_day)?
+        grade: known(honse.Grade.from_code(grade), "grade", grade)?
+        num_umas: v.optional("numUmas") { x => x.as_u32()? }?
+        order_ranges: v.optional("orderRanges") { x => read_order_ranges(x)? }?
+    }
+}
+
+priv fn read_order_ranges(v: Value) -> [(u32, u32); 4] fails { CallError } {
+    let rows = v.as_list() { x => x.as_list() { n => n.as_u32()? }? }?
+    let out: [(u32, u32); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
+    if rows.len() != 4 { fail CallError { message: "orderRanges must hold 4 ranges" } }
+    for i in 0..4u64 {
+        if rows[i].len() != 2 { fail CallError { message: "each of the orderRanges must hold 2 places" } }
+        out[i] = (rows[i][0], rows[i][1])
+    }
+    out
+}
+
+priv fn read_flags(v: Value, name: str) -> Vec<bool> fails { CallError } { v.list(name) { x => x.as_bool()? }? }
+
+priv fn read_number_map(v: Value) -> Map<str, f64> fails { CallError } {
+    let .Object(fields) = v else { fail wrong_type(v, "an object") }
+    let out: Map<str, f64> = Map.new()
+    for f in fields { out.insert(f.0.clone(), f.1.as_f64()?) }
+    out
+}
+
+/// The settings, or the defaults for the ones a caller leaves out.
+priv fn read_settings(params: Value) -> honse.SimulationSettings fails { CallError } {
+    let .Some(v) = params.find("settings") else { return honse.SimulationSettings {} }
+    honse.SimulationSettings {
+        health_system: read_flag(v, "healthSystem", true)?
+        rushed: read_flag(v, "rushed", true)?
+        rushed_runners: read_flags(v, "rushedRunners")?
+        downhill: read_flag(v, "downhill", true)?
+        downhill_runners: read_flags(v, "downhillRunners")?
+        conserve_power: read_flag(v, "conservePower", true)?
+        conserve_power_runners: read_flags(v, "conservePowerRunners")?
+        spot_struggle: read_flag(v, "spotStruggle", true)?
+        dueling: read_flag(v, "dueling", true)?
+        dueling_runners: read_flags(v, "duelingRunners")?
+        wit_checks: read_flag(v, "witChecks", true)?
+        wit_checks_runners: read_flags(v, "witChecksRunners")?
+        sync_rng_runners: read_flags(v, "syncRngRunners")?
+        position_keep_mode: v.optional("positionKeepMode") { x => x.as_i32()? }? ?? 2
+        skill_samples: std.num.max(v.optional("skillSamples") { x => x.as_u64()? }? ?? 1, 1)
+        isolate_skill_rng: read_flag(v, "isolateSkillRng", false)?
+        stamina_drain_overrides: v.optional("staminaDrainOverrides") { x => read_number_map(x)? }? ?? Map.new()
+    }
+}
+
+/// An effect as sent, before anything is known about it.
+@derive(Copy)
+priv struct SentEffect { target: i32, effect: honse.RawEffect }
+
+priv fn read_effect(v: Value) -> SentEffect fails { CallError } {
+    let target = v.field("target")?.as_i32()?
+    SentEffect {
+        target
+        effect: honse.RawEffect {
+            modifier: v.field("modifier")?.as_f64()?
+            target: target_of(target) ?? .SelfOnly
+            effect_type: v.field("type")?.as_i32()?
+            value_usage: v.optional("valueUsage") { x => x.as_i32()? }?
+            value_level_usage: v.optional("valueLevelUsage") { x => x.as_i32()? }?
+            pre_applied_multiplier: v.optional("preAppliedMultiplier") { x => x.as_f64()? }?
+        }
+    }
+}
+
+/// A skill as sent. `dropped` lists effects nobody could be targeted with, as (alternative, effect,
+/// target), and `kept` says where each effect that stayed used to be.
+pub struct SentSkill {
+    pub skill: honse.Skill
+    pub dropped: Vec<(u64, u64, i32)>
+    pub kept: Vec<Vec<u64>>
+}
+
+/// Only recoveries can be rolled at random.
+priv fn check_usage(skill_id: str, alternative: u64, index: u64, effect: honse.RawEffect) fails { CallError } {
+    if honse.ValueScaling.from_usage(effect.value_usage) != .Some(.MultiplyRandom) { return }
+    let .Some(kind) = honse.SkillType.from_code(effect.effect_type) else { return }
+    if kind != .Recovery {
+        fail CallError { message:
+            "skill $skill_id alternative $alternative effect $index: value usage ${effect.value_usage ?? 1} is invalid for effect type ${effect.effect_type}",
+        }
+    }
+}
+
+/// Reads a skill. With `strict` off it accepts a level or a rarity the engine does not know, since a
+/// report on a whole pool must not stop at one skill.
+priv fn read_sent_skill(v: Value, strict: bool) -> SentSkill fails { CallError } {
+    let skill_id = v.field("skillId")?.as_text()?
+    let rarity = v.field("rarity")?.as_i32()?
+    let level = v.optional("level") { x => x.as_u8()? }? ?? 1
+    if strict && (level < 1 || level > 10) { fail CallError { message: "invalid skill level code: $level" } }
+    let dropped: Vec<(u64, u64, i32)> = []
+    let kept: Vec<Vec<u64>> = []
+    let alternatives: Vec<honse.Alternative> = []
+    let .List(sent) = v.field("alternatives")? else { fail wrong_type(v.field("alternatives")?, "an array") }
+    for a in 0..sent.len() {
+        let effects: Vec<honse.RawEffect> = []
+        let places: Vec<u64> = []
+        let all = sent[a].field("effects")?.as_list() { x => read_effect(x)? }?
+        for e in 0..all.len() {
+            // Look at the target first, so an effect that is dropped cannot refuse the whole skill.
+            if target_of(all[e].target).is_none() {
+                dropped.push((a, e, all[e].target))
+                continue
+            }
+            check_usage(skill_id, a, e, all[e].effect)?
+            effects.push(all[e].effect)
+            places.push(e)
+        }
+        alternatives.push(honse.Alternative {
+            base_duration: sent[a].field("baseDuration")?.as_f64()?
+            cooldown_time: sent[a].optional("cooldownTime") { x => x.as_f64()? }?
+            condition: sent[a].field("condition")?.as_text()?
+            precondition: sent[a].optional("precondition") { x => x.as_text()? }?
+            effects: move effects
+        })
+        kept.push(move places)
+    }
+    SentSkill {
+        skill: honse.Skill {
+            skill_id: move skill_id
+            rarity: if strict { rarity_of(rarity)? } else { .White }
+            tags: v.list("tags") { x => x.as_i32()? }?
+            activate_lot: v.optional("activateLot") { x => x.as_i32()? }?
+            level
+            alternatives: move alternatives
+        }
+        dropped: move dropped
+        kept: move kept
+    }
+}
+
+priv fn read_skill(v: Value) -> honse.Skill fails { CallError } {
+    let sent = read_sent_skill(v, true)?
+    sent.skill.clone()
+}
+
+/// Skills for a coverage report.
+pub fn read_skill_pool(v: Value) -> Vec<SentSkill> fails { CallError } { v.as_list() { x => read_sent_skill(x, false)? }? }
+
+priv const PER_GREEN_USED: i32 = 14
+
+/// A scripted debuff has no caster, so its strength cannot depend on one.
+priv fn read_injected(v: Value) -> honse.InjectedDebuff fails { CallError } {
+    let skill = read_skill(v.field("skill")?)?
+    for a in 0..skill.alternatives.len() {
+        for e in 0..skill.alternatives[a].effects.len() {
+            if skill.alternatives[a].effects[e].value_usage == .Some(PER_GREEN_USED) {
+                fail CallError { message:
+                    "injected debuff ${skill.skill_id} alternative $a effect $e: value usage $PER_GREEN_USED requires caster context and cannot be injected",
+                }
+            }
+        }
+    }
+    honse.InjectedDebuff { skill: move skill, position: v.field("position")?.as_f64()? }
+}
+
+priv fn read_windows(v: Value, name: str) -> Vec<honse.Window> fails { CallError } {
+    v.list(name) { x => honse.Window { start: x.field("start")?.as_f64()?, end: x.field("end")?.as_f64()? } }?
+}
+
+priv fn read_stats(v: Value) -> honse.StatLine fails { CallError } {
+    honse.StatLine {
+        speed: v.field("speed")?.as_i32()?
+        stamina: v.field("stamina")?.as_i32()?
+        power: v.field("power")?.as_i32()?
+        guts: v.field("guts")?.as_i32()?
+        wit: v.field("wit")?.as_i32()?
+    }
+}
+
+priv fn read_runner(v: Value) -> honse.CreateRunner fails { CallError } {
+    let aptitudes = v.field("aptitudes")?
+    honse.CreateRunner {
+        outfit_id: v.field("outfitId")?.as_text()?
+        name: v.field("name")?.as_text()?
+        mood: mood_of(v.field("mood")?.as_i32()?)?
+        strategy: strategy_of(v.field("strategy")?.as_i32()?)?
+        popularity: v.optional("popularity") { x => x.as_i64()? }? ?? 0
+        team: v.optional("team") { x => x.as_i32()? }?
+        aptitudes: honse.RunnerAptitudes {
+            distance: aptitude_of(aptitudes.field("distance")?.as_i32()?)?
+            strategy: aptitude_of(aptitudes.field("strategy")?.as_i32()?)?
+            surface: aptitude_of(aptitudes.field("surface")?.as_i32()?)?
+        }
+        stats: read_stats(v.field("stats")?)?
+        skills: v.list("skills") { x => read_skill(x)? }?
+        forced_positions: v.optional("forcedPositions") { x => read_number_map(x)? }? ?? Map.new()
+        injected_debuffs: v.list("injectedDebuffs") { x => read_injected(x)? }?
+        forced_rushed: read_windows(v, "forcedRushedRegions")?
+        forced_dueling: read_windows(v, "forcedDuelingRegions")?
+        forced_spot_struggle: read_windows(v, "forcedSpotStruggleRegions")?
+        forced_downhill: read_windows(v, "forcedDownhillRegions")?
+        forced_rank: v.list("forcedRank") { x =>
+            honse.ForcedRank {
+                start: x.field("start")?.as_f64()?
+                end: x.field("end")?.as_f64()?
+                rank: x.field("rank")?.as_i64()?
+            }
+        }?
+        gate: v.optional("gate") { x => x.as_i64()? }?
+        forced_start_delay: v.optional("forcedStartDelay") { x => x.as_f64()? }?
+        forced_last_spurt_distance: v.optional("forcedLastSpurtDistance") { x => x.as_f64()? }?
+    }
+}
+
+/// The course, the conditions, the settings and the field, which every run takes.
+pub fn read_setup(v: Value) -> honse.RaceSetup fails { CallError } {
+    honse.RaceSetup {
+        settings: read_settings(v)?
+        parameters: read_parameters(v.field("parameters")?)?
+        course: read_course(v.field("course")?)?
+        runners: v.field("runners")?.as_list() { x => read_runner(x)? }?
+    }
+}
+
+pub fn read_sampling(v: Value) -> honse.Sampling fails { CallError } {
+    let indices = v.list("roundIndices") { x => x.as_u64()? }?
+    honse.Sampling {
+        nsamples: v.field("nsamples")?.as_u64()?
+        master_seed: v.field("masterSeed")?.as_u64()?
+        indices: if indices.is_empty() { .None } else { .Some(move indices) }
+    }
+}
+
+const DEFAULT_DUELING_RATE: f64 = 10.0
+
+pub fn read_dueling_rates(params: Value) -> honse.DuelingRates fails { CallError } {
+    let .Some(v) = params.find("duelingRates") else {
+        return honse.DuelingRates {
+            runaway: DEFAULT_DUELING_RATE
+            front_runner: DEFAULT_DUELING_RATE
+            pace_chaser: DEFAULT_DUELING_RATE
+            late_surger: DEFAULT_DUELING_RATE
+            end_closer: DEFAULT_DUELING_RATE
+        }
+    }
+    honse.DuelingRates {
+        runaway: v.field("runaway")?.as_f64()?
+        front_runner: v.field("frontRunner")?.as_f64()?
+        pace_chaser: v.field("paceChaser")?.as_f64()?
+        late_surger: v.field("lateSurger")?.as_f64()?
+        end_closer: v.field("endCloser")?.as_f64()?
+    }
+}
+
+/// `fillTo`, or 9 for the older `fillMobs: true`.
+pub fn read_fill_to(v: Value) -> Option<u64> fails { CallError } {
+    let size = v.optional("fillTo") { x => x.as_u64()? }?
+    if size.is_some() { return size }
+    if read_flag(v, "fillMobs", false)? { .Some(9) } else { .None }
+}
+
+/// The setup of a skill ranking, which names one `runner` instead of a field.
+pub fn read_rank_setup(v: Value) -> honse.RaceSetup fails { CallError } {
+    honse.RaceSetup {
+        settings: read_settings(v)?
+        parameters: read_parameters(v.field("parameters")?)?
+        course: read_course(v.field("course")?)?
+        runners: [read_runner(v.field("runner")?)?]
+    }
+}
+
+pub fn read_candidates(v: Value) -> Vec<honse.RankCandidate> fails { CallError } {
+    v.field("candidates")?.as_list() { x =>
+        honse.RankCandidate {
+            skill: read_skill(x.field("skill")?)?
+            supersedes: x.list("supersedes") { id => id.as_text()? }?
+        }
+    }?
+}
+
+/// Which skill a comparison follows and how to score it.
+pub struct Tracking {
+    pub skill_id: str
+    pub fallback: honse.FallbackEffect
+    pub window: honse.EvaluationWindow
+    pub rounds: Vec<u64>
+}
+
+pub fn read_tracking(v: Value) -> Tracking fails { CallError } {
+    let window = v.field("window")?
+    Tracking {
+        skill_id: v.field("trackedSkillId")?.as_text()?
+        fallback: honse.FallbackEffect {
+            effect_type: v.optional("fallbackEffectType") { x => x.as_i32()? }? ?? 0
+            effect_target: v.optional("fallbackEffectTarget") { x => x.as_i32()? }? ?? 0
+        }
+        window: honse.EvaluationWindow {
+            start: window.field("startDistance")?.as_f64()?
+            end: window.field("endDistance")?.as_f64()?
+        }
+        rounds: v.list("roundIndices") { x => x.as_u64()? }?
+    }
+}
+
+/// The rounds of an earlier run, cut down to the primary runner.
+pub fn read_baseline(v: Value) -> Vec<honse.Round> fails { CallError } { v.list("rounds") { x => read_baseline_round(x)? }? }
+
+priv fn read_baseline_round(v: Value) -> honse.Round fails { CallError } {
+    let primary = v.optional("primaryRunnerId") { x => x.as_u32()? }?
+    let runners = v.list("runners") { x =>
+        honse.RunnerRound {
+            runner_id: x.optional("runnerId") { n => n.as_u32()? }? ?? 0
+            time: x.optional("time") { s => s.as_series()? }? ?? []
+            position: x.optional("position") { s => s.as_series()? }? ?? []
+            velocity: x.optional("velocity") { s => s.as_series()? }? ?? []
+        }
+    }?
+    let at: u64 = 0
+    if primary is .Some(id) {
+        for i in 0..runners.len() {
+            if runners[i].runner_id == id {
+                at = i
+                break
+            }
+        }
+    }
+    honse.Round {
+        seed: v.optional("seed") { x => x.as_u64()? }? ?? 0
+        runners: if at < runners.len() { [runners[at].clone()] } else { [] }
+    }
+}
+
+pub fn read_budget(v: Value) -> honse.StaminaBudgetInput fails { CallError } {
+    let distance = v.field("distance")?.as_f64()?
+    if !distance.is_finite() || distance <= 0.0 {
+        fail CallError { message: "distance must be a positive number, got $distance" }
+    }
+    let heals = v.optional("healBasisPoints") { x => x.as_f64()? }? ?? 0.0
+    if !heals.is_finite() { fail CallError { message: "healBasisPoints must be a finite number" } }
+    let status = v.optional("statusModifier") { x => x.as_f64()? }? ?? 1.0
+    if !status.is_finite() || status < 0.0 {
+        fail CallError { message: "statusModifier must be a non-negative number, got $status" }
+    }
+    let stats = read_stats(v.field("stats")?)?
+    at_least_one("speed", stats.speed)?
+    at_least_one("stamina", stats.stamina)?
+    at_least_one("power", stats.power)?
+    at_least_one("guts", stats.guts)?
+    at_least_one("wit", stats.wit)?
+    honse.StaminaBudgetInput {
+        distance
+        surface: surface_of(v.field("surface")?.as_i32()?)?
+        ground: ground_of(v.field("ground")?.as_i32()?)?
+        strategy: strategy_of(v.field("strategy")?.as_i32()?)?
+        mood: mood_of(v.field("mood")?.as_i32()?)?
+        stats
+        distance_aptitude: aptitude_of(v.field("distanceAptitude")?.as_i32()?)?
+        strategy_aptitude: aptitude_of(v.field("strategyAptitude")?.as_i32()?)?
+        course_set_status: v.list("courseSetStatus") { x => rewarded_stat_of(x.as_i32()?)? }?
+        heal_basis_points: heals
+        status_modifier: status
+    }
+}
+
+priv fn at_least_one(name: str, value: i32) fails { CallError } {
+    if value < 1 { fail CallError { message: "$name must be at least 1, got $value" } }
+}
