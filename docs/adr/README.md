@@ -6,6 +6,7 @@ These records were written in the `torena-hub` repository before the engine's de
 | --- | --- |
 | [0005](0005-split-sim-engines.md) | Two simulation engines over shared pure primitives |
 | [0008](0008-runtime-effect-value-scaling.md) | Runtime effect value scaling |
+| [0009](0009-vacuum-order-bands-are-sampled.md) | Vacuum order bands are sampled, not guaranteed |
 
 The numbering is inherited and non-contiguous. Keep it: the gaps are meaningful, since the missing numbers were real records that either moved into `torena-hub`'s specs or were dropped.
 

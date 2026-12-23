@@ -12,10 +12,12 @@
 //! activation call, so the borrow checker is satisfied and resolution order is
 //! irrelevant.
 
+use crate::course::phase::phase_start;
+use crate::race_support::VISIBLE_DISTANCE_METERS;
 use crate::runner::lifecycle::PrepareContext;
 use crate::runner::{Runner, UsedTargetedSkill};
 use crate::shared_kernel::ids::SkillId;
-use crate::shared_kernel::language::Strategy;
+use crate::shared_kernel::language::{Phase, Strategy};
 use crate::shared_kernel::math::Timer;
 use crate::shared_kernel::params::{RaceParameters, StatLine};
 use crate::shared_kernel::region::{Region, RegionList};
@@ -26,15 +28,20 @@ use crate::skills::condition::dynamic::{
 };
 use crate::skills::condition::language::ConditionParser;
 use crate::skills::condition::order::CONTINUE_GRACE_PERIOD_SECONDS;
+use crate::skills::condition::timers::TimedState;
 use crate::skills::condition::{ApplyParams, ConditionResolution, SkillEvalRunner};
 use crate::skills::debuff::{get_external_debuff_effects, is_emittable_external_effect};
-use crate::skills::effect::{SkillRarity, SkillType};
+use crate::skills::duration_scaling::{
+    initial_multiplier, DurationScalingPolicy, OVERTAKE_EXTENSION_CAP, OVERTAKE_EXTENSION_SECONDS,
+};
+use crate::skills::effect::{SkillRarity, SkillTarget, SkillType};
 use crate::skills::model::{
     build_skill_effects, ActiveSkill, ActiveTargetedSkill, EmittedDebuff, PendingSkill,
-    PendingTargetedSkill, ResolvedSkillEffect, Skill, SkillEffectSpec, SkillTrigger,
-    TargetedSkillOrigin,
+    PendingTargetedSkill, Precondition, ResolvedSkillEffect, Skill, SkillAlternative,
+    SkillEffectSpec, SkillTrigger, TargetedSkillOrigin,
 };
 use crate::skills::recovery::resolve_effect_modifier;
+use crate::skills::value_scaling::EffectResolutionContext;
 
 /// Snapshot-derived field data dynamic skill conditions read through the
 /// [`RunnerView`] seam. Built once per frame by the aggregate (t-017).
@@ -134,6 +141,9 @@ impl RunnerView for RunnerConditionView<'_> {
     fn horse_lane(&self) -> f64 {
         self.runner.horse_lane
     }
+    fn visible_distance(&self) -> f64 {
+        self.runner.visible_distance()
+    }
     fn section_length(&self) -> f64 {
         self.runner.section_length
     }
@@ -149,6 +159,9 @@ impl RunnerView for RunnerConditionView<'_> {
     fn is_rushed(&self) -> bool {
         self.runner.is_rushed
     }
+    fn times_rushed(&self) -> i64 {
+        self.runner.rushed_activations.len() as i64
+    }
     fn is_dueling(&self) -> bool {
         self.runner.is_dueling
     }
@@ -163,6 +176,18 @@ impl RunnerView for RunnerConditionView<'_> {
     }
     fn order_max_since_grace(&self) -> Option<i64> {
         self.runner.order_max_since_grace
+    }
+    fn overtakes_middle(&self) -> i64 {
+        self.runner.overtakes_in_phase(Phase::MidRace)
+    }
+    fn overtakes_from_late(&self) -> i64 {
+        self.runner.overtakes_from_phase(Phase::LateRace)
+    }
+    fn overtakes_final_corner(&self) -> i64 {
+        self.runner.overtakes_final_corner
+    }
+    fn seconds_held(&self, state: TimedState) -> f64 {
+        self.runner.condition_timers.seconds_held(state)
     }
     fn num_umas(&self) -> i64 {
         self.field.num_umas
@@ -220,6 +245,7 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
         }
 
         let mut full = params.whole_course.clone();
+        let mut pending_precondition = None;
 
         // An empty precondition string means "no precondition" (TS treats it as
         // falsy in `if (skillAlternative.precondition)`). Skipping it is required
@@ -236,7 +262,7 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
                 extra: &extra,
                 resolution: params.resolution,
             };
-            let Ok((pre_regions, _)) = parsed_pre.apply(&pre_params) else {
+            let Ok((pre_regions, pre_condition)) = parsed_pre.apply(&pre_params) else {
                 return Vec::new();
             };
             if pre_regions.0.is_empty() {
@@ -247,6 +273,10 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
             };
             let bounds = Region::new(pre_regions.0[0].start, last.end);
             full = full.rmap(|r| r.intersect(&bounds));
+            pending_precondition = pre_condition.map(|condition| Precondition {
+                regions: pre_regions,
+                condition,
+            });
         }
 
         let Ok(parsed_op) = params.parser.parse(&alt.condition) else {
@@ -266,10 +296,12 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
             continue;
         }
 
-        if !triggers.is_empty() && !condition_allows_second_trigger(&alt.condition) {
-            continue;
-        }
-
+        // Every alternative arms. They are ordered branches of one skill — the
+        // game walks them in data order and the first whose conditions hold
+        // activates it — so the choice is made at activation time
+        // (`earlier_branch_is_ready`), not here. Dropping the later branches left
+        // Eternal Encompassing Shine's "further than 5 m back" branch dead and a
+        // gated branch without its fallback.
         let effects = build_skill_effects(alt, skill.level);
         if !effects.is_empty() || params.ignore_null_effects {
             triggers.push(SkillTrigger {
@@ -281,11 +313,13 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
                 regions,
                 effects,
                 extra_condition,
+                precondition: pending_precondition,
                 target_strategy: derive_target_strategy(&alt.condition),
                 cooldown: alt
                     .cooldown_time
                     .filter(|cooldown| *cooldown > 0.0)
                     .map(|c| c / 10000.0),
+                duration_scaling: duration_scaling_for(alt),
             });
         }
     }
@@ -314,18 +348,32 @@ pub fn build_skill_data(params: &BuildSkillDataParams<'_>) -> Vec<SkillTrigger> 
         regions: after_end,
         effects,
         extra_condition: Some(DynamicCondition::new(|_| false)),
+        precondition: None,
         target_strategy: None,
         cooldown: first
             .cooldown_time
             .filter(|cooldown| *cooldown > 0.0)
             .map(|c| c / 10000.0),
+        duration_scaling: duration_scaling_for(first),
     }]
 }
 
-/// Whether a second trigger may be placed for a skill (only when the condition
-/// explicitly references the multi-trigger tokens).
-fn condition_allows_second_trigger(condition: &str) -> bool {
-    condition.contains("is_activate_other_skill_detail") || condition.contains("is_used_skill_id")
+/// Whether a random-gold effect may summon a skill of this rarity.
+fn is_summonable_gold(rarity: SkillRarity) -> bool {
+    matches!(rarity, SkillRarity::Gold | SkillRarity::Evolution)
+}
+
+/// The duration policy for one alternative.
+///
+/// An unsupported `ability_time_usage` degrades to [`DurationScalingPolicy::Direct`]
+/// rather than rejecting the skill: the base duration is the mechanic's own
+/// unscaled value, so the effect is understated instead of invented, and the
+/// skill keeps its modeled effects. No skill in the data carries one today; a
+/// future one shows up as a wrong length, which is why the mechanics ledger
+/// records the mapping.
+fn duration_scaling_for(alt: &SkillAlternative) -> DurationScalingPolicy {
+    DurationScalingPolicy::from_usage(alt.base_duration_usage)
+        .unwrap_or(DurationScalingPolicy::Direct)
 }
 
 /// Derive the running style a strategy-targeted external debuff hits from its
@@ -370,6 +418,32 @@ fn skill_isolation_seed(runner_seed: u32, skill_id: &str) -> u32 {
 }
 
 impl Runner {
+    /// How far this runner can see right now, in metres.
+    ///
+    /// The 20 m base plus every active vision effect: effects it cast on itself
+    /// (Clairvoyance and friends widen their own view) and effects cast on it by
+    /// another runner (Illusionist and the Disorient pair narrow it). Additive
+    /// and live only for each effect's duration, except the Savvy skills, which
+    /// last the whole race — docs/race-mechanics/chapters/
+    /// 07-lane.md § Vision: "Visible distance starts at 20 m and is only modified
+    /// by skills".
+    pub fn visible_distance(&self) -> f64 {
+        let self_sum: f64 = self
+            .visible_distance_skills_active
+            .iter()
+            .map(|s| s.modifier)
+            .sum();
+        let received_sum: f64 = self
+            .targeted_visible_distance_active
+            .iter()
+            .map(|t| t.skill.modifier)
+            .sum();
+        // A narrowing debuff can stack below zero, which would make the cone
+        // empty rather than inverted; clamping keeps `in_vision_cone` meaningful.
+        (VISIBLE_DISTANCE_METERS + self.permanent_visible_distance + self_sum + received_sum)
+            .max(0.0)
+    }
+
     /// Reset and rebuild the skill-tracking state for a fresh round.
     ///
     /// Port of `initializeSkillTracking` (+ `initializeTargetedSkillTracking`).
@@ -379,11 +453,14 @@ impl Runner {
         self.acceleration_skills_active.clear();
         self.lane_movement_skills_active.clear();
         self.change_lane_skills_active.clear();
+        self.visible_distance_skills_active.clear();
+        self.permanent_visible_distance = 0.0;
         self.targeted_target_speed_active.clear();
         self.targeted_current_speed_active.clear();
         self.targeted_acceleration_active.clear();
         self.targeted_lane_movement_skills_active.clear();
         self.targeted_change_lane_skills_active.clear();
+        self.targeted_visible_distance_active.clear();
 
         self.skills_activated_count = 0;
         self.skills_activated_phase_map = [0; 4];
@@ -406,8 +483,13 @@ impl Runner {
         // Parse skill conditions once per runner, not once per round. The
         // trigger data depends only on the (round-invariant) eval runner and the
         // static race context, so rebuilding it every round was pure overhead
-        // that scaled with the runner's skill count.
-        if self.compiled_skill_triggers.is_none() {
+        // that scaled with the runner's skill count. That context includes the
+        // assumed order bands, which a vacuum round re-draws, so a changed draw
+        // That draw is what a later round's conditions read, so a changed draw has
+        // to rebuild — otherwise the first round's draw would decide every later
+        // round's order conditions.
+        let order_ranges = ctx.race_params.sampled_order_trajectory;
+        if self.compiled_skill_triggers.is_none() || self.compiled_order_ranges != order_ranges {
             let mut triggers = Vec::new();
             for skill in &skills {
                 triggers.extend(build_skill_data(&BuildSkillDataParams {
@@ -422,6 +504,7 @@ impl Runner {
                 }));
             }
             self.compiled_skill_triggers = Some(triggers);
+            self.compiled_order_ranges = order_ranges;
         }
 
         let mut pending: Vec<PendingSkill> = Vec::new();
@@ -486,9 +569,15 @@ impl Runner {
                     } else {
                         trigger.extra_condition.clone()
                     },
+                    precondition: if forced {
+                        None
+                    } else {
+                        trigger.precondition.clone()
+                    },
                     target_strategy: trigger.target_strategy,
                     forced,
                     cooldown: trigger.cooldown,
+                    duration_scaling: trigger.duration_scaling,
                 });
             }
         }
@@ -520,12 +609,14 @@ impl Runner {
                     trigger: Region::new(pos, pos + 10.0),
                     effects,
                     extra_condition: None,
+                    precondition: None,
                     target_strategy: derive_target_strategy(&alt.condition),
                     forced: true,
                     cooldown: alt
                         .cooldown_time
                         .filter(|cooldown| *cooldown > 0.0)
                         .map(|c| c / 10000.0),
+                    duration_scaling: duration_scaling_for(alt),
                 });
                 break;
             }
@@ -607,6 +698,79 @@ impl Runner {
         }
     }
 
+    /// The phase a position falls in, for counting an overtake.
+    ///
+    /// Read from the position rather than `self.phase` because this runs before
+    /// `update_phase` on the same tick, so `self.phase` is still last tick's.
+    fn phase_at(position: f64, distance: f64) -> Phase {
+        let late = phase_start(distance, Phase::LateRace);
+        let last_spurt = phase_start(distance, Phase::LastSpurt);
+        let mid = phase_start(distance, Phase::MidRace);
+        if position >= last_spurt {
+            Phase::LastSpurt
+        } else if position >= late {
+            Phase::LateRace
+        } else if position >= mid {
+            Phase::MidRace
+        } else {
+            Phase::EarlyRace
+        }
+    }
+
+    /// Count an overtake against the phase it happened in, against the final
+    /// corner once that has started, and against late-race corners when
+    /// `on_corner` (usage 11).
+    ///
+    /// The `change_order_up_*` conditions ask how many runners a runner has
+    /// passed in a stretch of the race, so the count has to be kept, not
+    /// sampled: the game fires The Final Sprint on "passed 2 or more after the
+    /// late race began", and a per-tick "is gaining right now" can never reach
+    /// 2. Counting per phase (rather than per condition token) is what lets a
+    /// token for early or last spurt read its own number for free.
+    ///
+    /// Called from [`on_update`](Runner::on_update) once per tick, next to the
+    /// order-band history so both read the same field snapshot.
+    pub(crate) fn observe_overtakes(
+        &mut self,
+        order: Option<i64>,
+        previous: Option<i64>,
+        distance: f64,
+        final_corner_start: Option<f64>,
+        on_corner: bool,
+    ) {
+        let (Some(current), Some(previous)) = (order, previous) else {
+            return;
+        };
+        // An overtake is the order improving, which means getting smaller.
+        if current >= previous {
+            return;
+        }
+
+        let position = self.position;
+        let phase = Self::phase_at(position, distance);
+        self.overtakes_by_phase[phase.index()] += 1;
+
+        if final_corner_start.is_some_and(|start| position >= start) {
+            self.overtakes_final_corner += 1;
+        }
+        if on_corner && phase.index() >= Phase::LateRace.index() {
+            self.overtakes_late_corner += 1;
+        }
+    }
+
+    /// Runners passed in `phase` alone.
+    pub(crate) fn overtakes_in_phase(&self, phase: Phase) -> i64 {
+        self.overtakes_by_phase[phase.index()]
+    }
+
+    /// Runners passed from the start of `phase` onwards.
+    ///
+    /// `change_order_up_end_after` asks for the late race *and* the last spurt,
+    /// which is a range of phases rather than one of them.
+    pub(crate) fn overtakes_from_phase(&self, phase: Phase) -> i64 {
+        self.overtakes_by_phase[phase.index()..].iter().sum()
+    }
+
     /// Fold this tick's finishing order into the `*_continue` band history.
     ///
     /// `order_rate_inXX_continue` / `order_rate_outXX_continue` require a band to
@@ -645,6 +809,8 @@ impl Runner {
     /// Process self-skill activations for this tick.
     pub(crate) fn process_skill_activations(&mut self, field: &FieldView, course_distance: f64) {
         self.cleanup_expired_self_skills();
+        self.extend_overtake_durations(field, course_distance);
+        self.observe_preconditions(field);
 
         let mut i = self.pending_skills.len();
         while i > 0 {
@@ -688,8 +854,20 @@ impl Runner {
             }
 
             let skill = self.pending_skills[i].clone();
+            // Alternatives of one skill are ordered, and the first whose
+            // conditions hold wins. This loop walks backwards, so without the
+            // check a later branch would take the proc from an earlier one that
+            // is ready on the same tick — a gated branch losing to its fallback.
+            if !forced && self.earlier_branch_is_ready(i, field) {
+                continue;
+            }
             if off_cooldown && self.wit_gate(&skill, &base) {
-                self.activate_skill(&skill, course_distance);
+                self.activate_skill(&skill, course_distance, Some(field));
+                if skill.cooldown.is_none() {
+                    // A branch without a cooldown cannot re-arm, so its siblings
+                    // must not follow it into the same tick.
+                    self.pending_skill_removal.insert(skill.skill_id.0.clone());
+                }
             }
 
             // A cooldown skill stays armed while its sampled region remains
@@ -700,6 +878,67 @@ impl Runner {
                 && !self.pending_skill_removal.contains(&skill.skill_id.0);
             if !keep_armed {
                 self.pending_skills.remove(i);
+            }
+        }
+    }
+
+    /// Whether an earlier alternative of the same skill is ready on this tick.
+    ///
+    /// A skill's alternatives are ordered branches: the game walks them in data
+    /// order and the first whose conditions hold activates the skill once. Both
+    /// alternatives are armed, so the branch order is enforced here rather than
+    /// by dropping the later triggers at build time.
+    fn earlier_branch_is_ready(&self, idx: usize, field: &FieldView) -> bool {
+        let skill_id = &self.pending_skills[idx].skill_id.0;
+        self.pending_skills[..idx]
+            .iter()
+            .enumerate()
+            .any(|(earlier, other)| {
+                !other.forced
+                    && &other.skill_id.0 == skill_id
+                    && other.trigger.start <= self.position
+                    && self.position < other.trigger.end
+                    && self.pending_extra_passes(earlier, field)
+            })
+    }
+
+    /// Extend every active effect whose duration grows per overtake
+    /// ([`DurationScalingPolicy::IncrementOrderUp`]).
+    ///
+    /// An overtake is seen as this tick's order beating the previous tick's, the
+    /// same signal the `change_order_up_*` conditions read. Each extension adds
+    /// `1s * CourseDistance / 1000`, like the base duration, and the three
+    /// overtakes are counted per active effect, so the skill's remaining
+    /// duration grows once per overtake rather than once per effect copy.
+    fn extend_overtake_durations(&mut self, field: &FieldView, course_distance: f64) {
+        let (Some(current), Some(previous)) = (field.self_order, field.self_previous_order) else {
+            return;
+        };
+        if current >= previous {
+            return;
+        }
+        let extension = OVERTAKE_EXTENSION_SECONDS * (course_distance / 1000.0);
+        let lists: [&mut Vec<ActiveSkill>; 6] = [
+            &mut self.target_speed_skills_active,
+            &mut self.current_speed_skills_active,
+            &mut self.acceleration_skills_active,
+            &mut self.lane_movement_skills_active,
+            &mut self.change_lane_skills_active,
+            &mut self.visible_distance_skills_active,
+        ];
+        for list in lists {
+            for skill in list.iter_mut() {
+                let Some(extensions) = skill.overtake_extensions else {
+                    continue;
+                };
+                // `t >= 0` means the timer already expired this tick and the
+                // effect is waiting for cleanup; extending it would resurrect a
+                // buff whose modifier is about to be reversed.
+                if extensions >= OVERTAKE_EXTENSION_CAP || skill.duration_timer.t >= 0.0 {
+                    continue;
+                }
+                skill.duration_timer.t -= extension;
+                skill.overtake_extensions = Some(extensions + 1);
             }
         }
     }
@@ -725,11 +964,20 @@ impl Runner {
         passed
     }
 
+    /// Expire every self-cast duration effect, reversing its modifier.
+    ///
+    /// Current-speed effects are the one exception to "reverse it": a
+    /// natural-deceleration buff (type 22) folds its expired modifier into the
+    /// runner's own current speed instead of dropping it, so true speed stays
+    /// continuous and the ordinary deceleration rule walks it back to target
+    /// (mechanics § Current Speed With Natural Deceleration). That is the whole
+    /// point of the type: without it, expiry is an instant step down. A plain
+    /// current-speed debuff (type 21) still reverses on the spot.
     fn cleanup_expired_self_skills(&mut self) {
         for modifier in drain_expired(&mut self.target_speed_skills_active) {
             self.modifiers.target_speed.add(-modifier);
         }
-        let mut one_frame = 0.0;
+        let mut carryover = 0.0;
         let mut removed: Vec<(f64, bool)> = Vec::new();
         self.current_speed_skills_active.retain(|s| {
             if s.duration_timer.t >= 0.0 {
@@ -742,10 +990,10 @@ impl Runner {
         for (modifier, natural) in removed {
             self.modifiers.current_speed.add(-modifier);
             if natural {
-                one_frame += modifier;
+                carryover += modifier;
             }
         }
-        self.modifiers.one_frame_accel += one_frame;
+        self.current_speed += carryover;
         for modifier in drain_expired(&mut self.acceleration_skills_active) {
             self.modifiers.accel.add(-modifier);
         }
@@ -753,10 +1001,39 @@ impl Runner {
             .retain(|s| s.duration_timer.t < 0.0);
         self.change_lane_skills_active
             .retain(|s| s.duration_timer.t < 0.0);
+        self.visible_distance_skills_active
+            .retain(|s| s.duration_timer.t < 0.0);
     }
 
+    /// Clear every pending precondition that holds on this tick.
+    ///
+    /// Runs for skills whose own window is still ahead, which is the usual case:
+    /// "blocked for 2 s in the middle phase" gates a final-corner skill.
+    fn observe_preconditions(&mut self, field: &FieldView) {
+        for idx in 0..self.pending_skills.len() {
+            let Some(precondition) = &self.pending_skills[idx].precondition else {
+                continue;
+            };
+            let in_region = precondition
+                .regions
+                .iter()
+                .any(|region| (region.start..region.end).contains(&self.position));
+            let view = RunnerConditionView {
+                runner: self,
+                field,
+            };
+            if in_region && precondition.condition.eval(&view) {
+                self.pending_skills[idx].precondition = None;
+            }
+        }
+    }
+
+    /// Whether nothing but its window, cooldown and Wit roll holds a skill back.
     fn pending_extra_passes(&self, idx: usize, field: &FieldView) -> bool {
         let skill = &self.pending_skills[idx];
+        if skill.precondition.is_some() {
+            return false;
+        }
         let view = RunnerConditionView {
             runner: self,
             field,
@@ -801,16 +1078,32 @@ impl Runner {
         &mut self,
         base_skill_id: &str,
         spec: &SkillEffectSpec,
+        field: Option<&FieldView>,
     ) -> ResolvedSkillEffect {
         let override_value = self.stamina_drain_overrides.get(base_skill_id).copied();
         let activated_green_count = self.activated_ledger.activated_green_count();
-        let modifier = resolve_effect_modifier(
-            spec,
-            Some(&mut *self.skill_rng),
-            override_value,
-            activated_green_count,
-        )
-        .unwrap_or(0.0);
+        let distance_from_top = self.value_distance_from_top(field);
+        // Vacuum's overtakes are against a synthetic field, so usage 11 takes
+        // its top tier there (`None`), like usage 19.
+        let late_corner_overtakes = (self.condition_resolution != ConditionResolution::Static)
+            .then_some(self.overtakes_late_corner);
+        let highest_raw_stat = [
+            self.stats.speed,
+            self.stats.stamina,
+            self.stats.power,
+            self.stats.guts,
+            self.stats.wit,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_default();
+        let context = EffectResolutionContext::new(Some(&mut *self.skill_rng))
+            .with_activated_green_count(activated_green_count)
+            .with_career_fans(self.fans)
+            .with_distance_from_top(distance_from_top)
+            .with_late_corner_overtakes(late_corner_overtakes)
+            .with_highest_raw_stat(Some(highest_raw_stat));
+        let modifier = resolve_effect_modifier(spec, override_value, context).unwrap_or(0.0);
         ResolvedSkillEffect {
             target: spec.target,
             effect_type: spec.effect_type,
@@ -819,15 +1112,52 @@ impl Runner {
         }
     }
 
-    fn activate_skill(&mut self, skill: &PendingSkill, course_distance: f64) {
+    /// The gap to the leader value scaling (usage 19) reads at activation.
+    ///
+    /// `None` means "assume the bonus": the vacuum engine's leader is a
+    /// synthetic pacer, so its gap says nothing about a real race and the
+    /// skill is valued at its best case.
+    fn value_distance_from_top(&self, field: Option<&FieldView>) -> Option<f64> {
+        if self.condition_resolution == ConditionResolution::Static {
+            return None;
+        }
+        field
+            .and_then(|field| field.leader_position)
+            .map(|leader| (leader - self.position).max(0.0))
+    }
+
+    /// Resolve an alternative's duration policy against this runner's state.
+    ///
+    /// Reads the caster's absolute HP and its gap to the leader, both sampled at
+    /// activation, which is when the game fixes the duration.
+    fn duration_multiplier(&self, policy: DurationScalingPolicy, field: Option<&FieldView>) -> f64 {
+        let distance_from_top = field
+            .and_then(|field| field.leader_position)
+            .map(|leader| (leader - self.position).max(0.0));
+        initial_multiplier(
+            policy,
+            self.health_policy.current_health(),
+            distance_from_top,
+        )
+    }
+
+    fn activate_skill(
+        &mut self,
+        skill: &PendingSkill,
+        course_distance: f64,
+        field: Option<&FieldView>,
+    ) {
         let mut specs = skill.effects.clone();
         specs.sort_by_key(|e| i32::from(e.effect_type as i32 == 42));
         let base_skill_id = skill.skill_id.base().to_owned();
+        // The duration policy is per alternative, so its state-dependent
+        // multiplier is resolved once per activation rather than per effect.
+        let duration_multiplier = self.duration_multiplier(skill.duration_scaling, field);
 
         for spec in &specs {
             // Resolve the effect's value-scaling policy exactly once against the
             // caster's state, before self-application or external-debuff routing.
-            let resolved = self.resolve_effect(&base_skill_id, spec);
+            let resolved = self.resolve_effect(&base_skill_id, spec, field);
 
             // External debuffs target other runners (e.g. Wild Wind / Speed
             // Eater bundle a self-buff with an opponent-facing Current Speed
@@ -843,7 +1173,18 @@ impl Runner {
                     effect: resolved,
                     target: resolved.target,
                     target_strategy: skill.target_strategy,
+                    target_details: spec.target_details,
                 });
+                continue;
+            }
+            // A selector that names someone other than the caster, without a
+            // route to them, is a no-op: the skill still fires and its other
+            // effects still apply, but this one lands nowhere. `UmaId` and
+            // `AheadOfPosition` are the live cases — their selector value lives
+            // in the raw `target_details` column, which the extract does not
+            // carry, so the engine cannot say which uma or which placing they
+            // mean. Applying them to the caster instead would be a guess.
+            if !matches!(resolved.target, SkillTarget::SelfTarget | SkillTarget::All) {
                 continue;
             }
             // Record positive self-buffs (resolved value) so opponents can react
@@ -859,8 +1200,13 @@ impl Runner {
             } else {
                 1.0
             };
-            let scaled_duration = resolved.base_duration * (course_distance / 1000.0) * scaling;
-            self.apply_self_effect(skill, &resolved, scaled_duration, course_distance);
+            // A negative base duration means until the finish.
+            let scaled_duration = if resolved.base_duration < 0.0 {
+                f64::INFINITY
+            } else {
+                resolved.base_duration * duration_multiplier * (course_distance / 1000.0) * scaling
+            };
+            self.apply_self_effect(skill, &resolved, scaled_duration, course_distance, field);
         }
 
         let half_race = usize::from(self.position >= course_distance / 2.0);
@@ -882,35 +1228,61 @@ impl Runner {
         self.activated_ledger.record(&base_skill_id, &skill.tags);
     }
 
+    /// Add a stat-up effect (types 1–5, or 32 for all five) to the runner.
+    ///
+    /// Stamina also moves the base stat the HP pool reads, and Power also moves
+    /// the Charge Up stat, which excludes the ground penalty baked into
+    /// `adjusted_stats` (mechanics § Charge Up). Any other type is ignored.
+    fn add_stat_bonus(&mut self, stat: SkillType, modifier: f64) {
+        match stat {
+            SkillType::SpeedUp => {
+                self.adjusted_stats.speed = (self.adjusted_stats.speed + modifier).max(1.0);
+            }
+            SkillType::StaminaUp => {
+                self.adjusted_stats.stamina = (self.adjusted_stats.stamina + modifier).max(1.0);
+                self.base_stats.stamina = (self.base_stats.stamina + modifier).max(1.0);
+            }
+            SkillType::PowerUp => {
+                self.adjusted_stats.power = (self.adjusted_stats.power + modifier).max(1.0);
+                self.power_skill_modifier += modifier;
+            }
+            SkillType::GutsUp => {
+                self.adjusted_stats.guts = (self.adjusted_stats.guts + modifier).max(1.0);
+            }
+            SkillType::WisdomUp => {
+                self.adjusted_stats.wit = (self.adjusted_stats.wit + modifier).max(1.0);
+            }
+            SkillType::AllStatsUp => {
+                for single in [
+                    SkillType::SpeedUp,
+                    SkillType::StaminaUp,
+                    SkillType::PowerUp,
+                    SkillType::GutsUp,
+                    SkillType::WisdomUp,
+                ] {
+                    self.add_stat_bonus(single, modifier);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn apply_self_effect(
         &mut self,
         skill: &PendingSkill,
         effect: &ResolvedSkillEffect,
         duration: f64,
         course_distance: f64,
+        field: Option<&FieldView>,
     ) {
         match effect.effect_type {
             SkillType::Noop => {}
-            SkillType::SpeedUp => {
-                self.adjusted_stats.speed = (self.adjusted_stats.speed + effect.modifier).max(1.0);
-            }
-            SkillType::StaminaUp => {
-                self.adjusted_stats.stamina =
-                    (self.adjusted_stats.stamina + effect.modifier).max(1.0);
-                self.base_stats.stamina = (self.base_stats.stamina + effect.modifier).max(1.0);
-            }
-            SkillType::PowerUp => {
-                self.adjusted_stats.power = (self.adjusted_stats.power + effect.modifier).max(1.0);
-                // Charge Up reads its own Power stat, which excludes the ground
-                // penalty baked into `adjusted_stats` (mechanics § Charge Up).
-                self.power_skill_modifier += effect.modifier;
-            }
-            SkillType::GutsUp => {
-                self.adjusted_stats.guts = (self.adjusted_stats.guts + effect.modifier).max(1.0);
-            }
-            SkillType::WisdomUp => {
-                self.adjusted_stats.wit = (self.adjusted_stats.wit + effect.modifier).max(1.0);
-            }
+            SkillType::SpeedUp
+            | SkillType::StaminaUp
+            | SkillType::PowerUp
+            | SkillType::GutsUp
+            | SkillType::WisdomUp
+            | SkillType::AllStatsUp => self.add_stat_bonus(effect.effect_type, effect.modifier),
             SkillType::ChangeStrategy => self.position_keep_strategy = Strategy::Runaway,
             // Read pre-race off the pending queue by `rushed_chance` (the rushed
             // roll runs before gate skills fire), so activation is a no-op.
@@ -954,7 +1326,13 @@ impl Runner {
                 // classified, so 564 Escapades' 10000 is 1 rare skill here and
                 // its unique's 20000 is 2. Each skill it activates starts at
                 // this race's course distance, not this effect's duration.
-                self.activate_random_gold_skill(effect.modifier as usize, course_distance);
+                //
+                // A gold caster counts as spent first: `used_skills` lists it only
+                // after its effects, so a gold it summons could summon it back.
+                if is_summonable_gold(skill.rarity) {
+                    self.pending_skill_removal.insert(skill.skill_id.0.clone());
+                }
+                self.activate_random_gold_skill(effect.modifier as usize, course_distance, field);
             }
             SkillType::ExtendEvolvedDuration => {
                 self.modifiers.special_skill_duration_scaling = effect.modifier;
@@ -963,37 +1341,88 @@ impl Runner {
                 self.change_lane_skills_active
                     .push(active_skill(skill, effect, duration, false));
             }
+            // Timed for its duration, like the other active effects: the runner
+            // reads its own visible distance through `visible_distance()` rather
+            // than accumulating into a counter, so nothing to undo on expiry.
+            // A negative base duration means the rest of the race (the Savvy
+            // skills), like the stat bonus those skills carry beside it.
+            SkillType::VisibleDistance if effect.base_duration < 0.0 => {
+                self.permanent_visible_distance += effect.modifier;
+            }
+            SkillType::VisibleDistance => {
+                self.visible_distance_skills_active
+                    .push(active_skill(skill, effect, duration, false));
+            }
         }
     }
 
-    fn activate_random_gold_skill(&mut self, count: usize, course_distance: f64) {
+    fn activate_random_gold_skill(
+        &mut self,
+        count: usize,
+        course_distance: f64,
+        field: Option<&FieldView>,
+    ) {
+        // Candidates come from the loadout, not from the armed set. A gold whose
+        // own conditions cannot hold on this course — a medium-only skill in a
+        // mile — never arms, yet the game still lets a random-gold effect summon
+        // it: the summon ignores the gold's conditions, distance type included.
         let mut seen_bases = std::collections::HashSet::new();
-        let mut gold_indices: Vec<usize> = self
-            .pending_skills
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, skill)| {
-                let gold = matches!(skill.rarity, SkillRarity::Gold | SkillRarity::Evolution);
-                let eligible = gold && skill.effects.iter().all(|e| (e.effect_type as i32) > 5);
-                if eligible && seen_bases.insert(skill.skill_id.base().to_owned()) {
-                    Some(idx)
-                } else {
-                    None
+        let mut gold_candidates: Vec<PendingSkill> = Vec::new();
+        for skill in &self.skills {
+            if !is_summonable_gold(skill.rarity) {
+                continue;
+            }
+            if !seen_bases.insert(skill.skill_id.base().to_owned()) {
+                continue;
+            }
+            // A gold with a cooldown never joins `pending_skill_removal` when it
+            // fires on its own, so the activation log is what marks it used.
+            if self.pending_skill_removal.contains(&skill.skill_id.0)
+                || self.used_skills.contains(&skill.skill_id.0)
+            {
+                continue;
+            }
+            for alt in &skill.alternatives {
+                let effects = build_skill_effects(alt, skill.level);
+                if effects.is_empty() {
+                    continue;
                 }
-            })
-            .collect();
+                gold_candidates.push(PendingSkill {
+                    skill_id: skill.skill_id.clone(),
+                    rarity: skill.rarity,
+                    tags: skill.tags.clone(),
+                    activate_lot: skill.activate_lot,
+                    trigger: Region::new(self.position, self.position + 1.0),
+                    effects,
+                    extra_condition: None,
+                    precondition: None,
+                    target_strategy: derive_target_strategy(&alt.condition),
+                    forced: true,
+                    cooldown: alt
+                        .cooldown_time
+                        .filter(|cooldown| *cooldown > 0.0)
+                        .map(|c| c / 10000.0),
+                    duration_scaling: duration_scaling_for(alt),
+                });
+                break;
+            }
+        }
 
-        let mut i = gold_indices.len();
+        let mut i = gold_candidates.len();
         while i > 0 {
             i -= 1;
             let j = self.force_skill_activator_rng.uniform(i as u32 + 1) as usize;
-            gold_indices.swap(i, j);
+            gold_candidates.swap(i, j);
         }
 
-        for &idx in gold_indices.iter().take(count) {
-            let skill = self.pending_skills[idx].clone();
-            self.activate_skill(&skill, course_distance);
+        // Every pick is spent before any of them fires, so a summoned gold that
+        // summons golds itself cannot pick one of them again.
+        gold_candidates.truncate(count);
+        for skill in &gold_candidates {
             self.pending_skill_removal.insert(skill.skill_id.0.clone());
+        }
+        for skill in &gold_candidates {
+            self.activate_skill(skill, course_distance, field);
         }
     }
 
@@ -1024,7 +1453,7 @@ impl Runner {
         for modifier in drain_expired_targeted(&mut self.targeted_target_speed_active) {
             self.modifiers.target_speed.add(-modifier);
         }
-        let mut one_frame = 0.0;
+        let mut carryover = 0.0;
         let mut removed: Vec<(f64, bool)> = Vec::new();
         self.targeted_current_speed_active.retain(|s| {
             if s.skill.duration_timer.t >= 0.0 {
@@ -1037,16 +1466,18 @@ impl Runner {
         for (modifier, natural) in removed {
             self.modifiers.current_speed.add(-modifier);
             if natural {
-                one_frame += modifier;
+                carryover += modifier;
             }
         }
-        self.modifiers.one_frame_accel += one_frame;
+        self.current_speed += carryover;
         for modifier in drain_expired_targeted(&mut self.targeted_acceleration_active) {
             self.modifiers.accel.add(-modifier);
         }
         self.targeted_lane_movement_skills_active
             .retain(|s| s.skill.duration_timer.t < 0.0);
         self.targeted_change_lane_skills_active
+            .retain(|s| s.skill.duration_timer.t < 0.0);
+        self.targeted_visible_distance_active
             .retain(|s| s.skill.duration_timer.t < 0.0);
     }
 
@@ -1066,7 +1497,7 @@ impl Runner {
         };
 
         for spec in &specs {
-            let resolved = self.resolve_effect(&base_skill_id, spec);
+            let resolved = self.resolve_effect(&base_skill_id, spec, None);
             self.apply_resolved_targeted_effect(&meta, &resolved, course_distance);
         }
     }
@@ -1114,25 +1545,12 @@ impl Runner {
                     self.rushed_timer_locked = true;
                 }
             }
-            SkillType::SpeedUp => {
-                self.adjusted_stats.speed = (self.adjusted_stats.speed + effect.modifier).max(1.0);
-            }
-            SkillType::StaminaUp => {
-                self.adjusted_stats.stamina =
-                    (self.adjusted_stats.stamina + effect.modifier).max(1.0);
-                self.base_stats.stamina = (self.base_stats.stamina + effect.modifier).max(1.0);
-            }
-            SkillType::PowerUp => {
-                self.adjusted_stats.power = (self.adjusted_stats.power + effect.modifier).max(1.0);
-                // An injected power buff changes this runner's Charge Up stat too.
-                self.power_skill_modifier += effect.modifier;
-            }
-            SkillType::GutsUp => {
-                self.adjusted_stats.guts = (self.adjusted_stats.guts + effect.modifier).max(1.0);
-            }
-            SkillType::WisdomUp => {
-                self.adjusted_stats.wit = (self.adjusted_stats.wit + effect.modifier).max(1.0);
-            }
+            SkillType::SpeedUp
+            | SkillType::StaminaUp
+            | SkillType::PowerUp
+            | SkillType::GutsUp
+            | SkillType::WisdomUp
+            | SkillType::AllStatsUp => self.add_stat_bonus(effect.effect_type, effect.modifier),
             SkillType::MultiplyStartDelay => self.start_delay *= effect.modifier,
             SkillType::SetStartDelay => self.start_delay = effect.modifier,
             SkillType::TargetSpeed => {
@@ -1164,6 +1582,12 @@ impl Runner {
             SkillType::ActivateRandomGold | SkillType::ExtendEvolvedDuration => {}
             SkillType::ChangeLane => {
                 self.targeted_change_lane_skills_active
+                    .push(active_targeted(meta, effect, duration, false));
+            }
+            // Narrowing (or widening) someone else's view — Illusionist and the
+            // Disorient pair. Same timed bucket as a self cast, on the receiver.
+            SkillType::VisibleDistance => {
+                self.targeted_visible_distance_active
                     .push(active_targeted(meta, effect, duration, false));
             }
         }
@@ -1215,6 +1639,11 @@ fn active_skill(
         effect_target: effect.target,
         effect_type: effect.effect_type,
         natural_deceleration,
+        overtake_extensions: if skill.duration_scaling.extends_per_overtake() {
+            Some(0)
+        } else {
+            None
+        },
     }
 }
 
@@ -1232,6 +1661,9 @@ fn active_targeted(
             effect_target: effect.target,
             effect_type: effect.effect_type,
             natural_deceleration,
+            // A routed effect is fixed by the caster: only the caster can see its
+            // own overtakes, so the receiver never grows the timer.
+            overtake_extensions: None,
         },
         origin: meta.origin,
         source_runner_id: meta.source_runner_id,
@@ -1270,6 +1702,7 @@ fn drain_expired_targeted(skills: &mut Vec<ActiveTargetedSkill>) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::course::model::{CourseData, Straight};
     use crate::runner::lifecycle::{CreateRunner, RunnerAptitudes};
     use crate::runner::test_support::{test_course, test_race_params, test_whole_course};
     use crate::shared_kernel::ids::{RunnerId, SkillId};
@@ -1280,7 +1713,7 @@ mod tests {
     use crate::skills::condition::language::ConditionParser;
     use crate::skills::effect::{SkillRarity, SkillTarget, SkillType};
     use crate::skills::model::{RawSkillEffect, Skill, SkillAlternative};
-    use crate::stamina::policy::NoopStaminaPolicy;
+    use crate::stamina::policy::{NoopStaminaPolicy, RaceStateSlice, StaminaPolicy, StaminaStats};
     use std::collections::HashMap;
 
     fn eval_runner() -> SkillEvalRunner {
@@ -1307,6 +1740,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 30000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: condition.to_owned(),
                 precondition: None,
@@ -1317,12 +1751,13 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }
     }
 
-    /// A Savvy-shaped skill: Wisdom Up (type 5, modeled) bundled with a vision effect (type 8, unmodeled), gated on the Pace Chaser running style — the exact shape of real skill 201531 (Pace Chaser Savvy ◎).
+    /// A Savvy-shaped skill: Wisdom Up (type 5) bundled with a vision effect (type 8, +10 m), gated on the Pace Chaser running style — the exact shape of real skill 201531 (Pace Chaser Savvy ◎).
     fn savvy_skill(id: &str) -> Skill {
         Skill {
             skill_id: SkillId::new(id),
@@ -1332,6 +1767,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: -10000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "running_style==2".to_owned(),
                 precondition: None,
@@ -1343,14 +1779,16 @@ mod tests {
                         value_usage: Some(1),
                         value_level_usage: Some(1),
                         pre_applied_multiplier: None,
+                        target_details: None,
                     },
                     RawSkillEffect {
                         modifier: 100000.0,
                         target: SkillTarget::SelfTarget,
-                        effect_type: 8, // vision (unmodeled)
+                        effect_type: 8, // vision: +10 m of visible distance
                         value_usage: Some(1),
                         value_level_usage: Some(1),
                         pre_applied_multiplier: None,
+                        target_details: None,
                     },
                 ],
             }],
@@ -1366,6 +1804,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: -1.0,
+                base_duration_usage: None,
                 cooldown_time: Some(0.0),
                 condition: condition.to_owned(),
                 precondition: Some(String::new()),
@@ -1376,6 +1815,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }
@@ -1429,14 +1869,16 @@ mod tests {
     }
 
     #[test]
-    fn build_skill_data_picks_the_popularity_branch_the_rank_belongs_to() {
+    fn build_skill_data_arms_the_gated_branch_and_its_fallback() {
         // Seirios-shaped: the first alternative adds a popularity gate, the
         // second is the unconditional fallback. A supplied rank has to choose
         // between them, under the vacuum (static) resolution too, which is what
-        // a compare mode's assumed popularity uses.
+        // a compare mode's assumed popularity uses. Both branches arm when both
+        // can fire; the choice is made at activation time, in data order.
         fn popularity_split_skill() -> Skill {
             let alternative = |condition: &str, modifier: f64| SkillAlternative {
                 base_duration: 40000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: condition.to_owned(),
                 precondition: None,
@@ -1447,6 +1889,7 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             };
 
@@ -1484,21 +1927,133 @@ mod tests {
         }
 
         for resolution in [ConditionResolution::Dynamic, ConditionResolution::Static] {
+            // A favourite satisfies the gate, so the gated branch arms first and
+            // the fallback stays behind it as the second choice.
             let favourite = build_at(1, resolution);
-            assert_eq!(favourite.len(), 1, "one branch only ({resolution:?})");
+            assert_eq!(favourite.len(), 2, "gate plus fallback ({resolution:?})");
             assert_eq!(favourite[0].effects[0].modifier, 0.5);
+            assert_eq!(favourite[1].effects[0].modifier, 0.2);
 
+            // A long shot cannot satisfy the gate, so only the fallback arms.
             let long_shot = build_at(9, resolution);
-            assert_eq!(long_shot.len(), 1, "one branch only ({resolution:?})");
+            assert_eq!(long_shot.len(), 1, "fallback only ({resolution:?})");
             assert_eq!(long_shot[0].effects[0].modifier, 0.2);
 
-            // An unknown rank satisfies every gate, so the first branch listed
-            // wins. That is the pre-knob behaviour, kept for callers that send
-            // none.
+            // An unknown rank satisfies every gate, so both arm and the first
+            // branch listed wins. That is the pre-knob behaviour, kept for
+            // callers that send none.
             let unknown = build_at(0, resolution);
-            assert_eq!(unknown.len(), 1);
+            assert_eq!(unknown.len(), 2);
             assert_eq!(unknown[0].effects[0].modifier, 0.5);
         }
+    }
+
+    /// Two alternatives whose gates both pass, with the stronger branch first.
+    fn two_branch_skill() -> Skill {
+        let alternative = |modifier: f64| SkillAlternative {
+            base_duration: 50000.0,
+            base_duration_usage: None,
+            cooldown_time: Some(5_000_000.0),
+            condition: "phase>=2".to_owned(),
+            precondition: None,
+            effects: vec![RawSkillEffect {
+                modifier,
+                target: SkillTarget::SelfTarget,
+                effect_type: 27,
+                value_usage: Some(1),
+                value_level_usage: None,
+                pre_applied_multiplier: None,
+                target_details: None,
+            }],
+        };
+
+        Skill {
+            skill_id: SkillId::new("100671"),
+            rarity: SkillRarity::Unique,
+            tags: vec![],
+            activate_lot: Some(0),
+            level: 1,
+            alternatives: vec![alternative(4500.0), alternative(3500.0)],
+        }
+    }
+
+    #[test]
+    fn the_earliest_satisfied_alternative_wins() {
+        // Both alternatives pass on the same tick, so data order decides: the
+        // loop walks pending skills backwards, which would hand the proc to the
+        // weaker branch without the branch-priority check.
+        let mut r = runner_with_skills(vec![two_branch_skill()]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        assert_eq!(r.pending_skills.len(), 2, "both branches arm");
+        r.position = r.pending_skills[0].trigger.start + 1.0;
+
+        r.process_skill_activations(&FieldView::at_gate(), 2400.0);
+
+        assert_eq!(r.used_skills.len(), 1, "one activation only");
+        assert!((r.modifiers.target_speed.total() - 0.45).abs() < 1e-12);
+    }
+
+    /// CM23 (`10504`): 2000 m turf whose last straight runs 1690–2000 m.
+    fn last_straight_course() -> CourseData {
+        let mut course = test_course();
+        course.distance = 2000.0;
+        course.straights = vec![
+            Straight {
+                start: 0.0,
+                end: 375.0,
+                front_type: 1,
+            },
+            Straight {
+                start: 875.0,
+                end: 1200.0,
+                front_type: 1,
+            },
+            Straight {
+                start: 1690.0,
+                end: 2000.0,
+                front_type: 1,
+            },
+        ];
+        course
+    }
+
+    #[test]
+    fn the_last_straight_ult_takes_the_branch_its_gap_belongs_to() {
+        // Eternal Encompassing Shine: 0.45 near the front, 0.35 when further
+        // back, both while 2nd-5th in the last straight. The far branch used to
+        // be dropped at build time, so a strung-out field never fired the skill.
+        let mut skill = two_branch_skill();
+        let gate =
+            |condition: &str| format!("is_last_straight_onetime==1&order>=2&order<=5&{condition}");
+        skill.alternatives[0].condition = gate("distance_diff_top<=5");
+        skill.alternatives[1].condition = gate("distance_diff_top>5");
+
+        let fire = |gap: f64| {
+            let course = last_straight_course();
+            let mut r = runner_with_skills_on(&course, vec![skill.clone()], HashMap::new());
+            prepare_on(&mut r, &course);
+            r.wit_checks_enabled = false;
+            r.position = 1720.0;
+            let field = FieldView {
+                self_order: Some(4),
+                num_umas: 9,
+                leader_position: Some(r.position + gap),
+                ..FieldView::at_gate()
+            };
+            r.process_skill_activations(&field, course.distance);
+            assert_eq!(r.used_skills.len(), 1, "gap {gap} fires once");
+            r.modifiers.target_speed.total()
+        };
+
+        assert!(
+            (fire(3.0) - 0.45).abs() < 1e-12,
+            "within 5 m: the near branch"
+        );
+        assert!(
+            (fire(9.0) - 0.35).abs() < 1e-12,
+            "further back: the far branch"
+        );
     }
 
     #[test]
@@ -1545,12 +2100,21 @@ mod tests {
         skills: Vec<Skill>,
         forced_positions: HashMap<String, f64>,
     ) -> Runner {
+        runner_with_skills_on(&test_course(), skills, forced_positions)
+    }
+
+    fn runner_with_skills_on(
+        course: &CourseData,
+        skills: Vec<Skill>,
+        forced_positions: HashMap<String, f64>,
+    ) -> Runner {
         let props = CreateRunner {
             outfit_id: "100302".to_owned(),
             name: "Test".to_owned(),
             mood: Mood::Normal,
             strategy: Strategy::PaceChaser,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,
@@ -1578,7 +2142,7 @@ mod tests {
         };
         Runner::create(
             RunnerId(0),
-            &test_course(),
+            course,
             GroundCondition::Firm,
             props,
             Box::new(NoopStaminaPolicy),
@@ -1587,13 +2151,16 @@ mod tests {
     }
 
     fn prepare(r: &mut Runner) {
-        let course = test_course();
+        prepare_on(r, &test_course());
+    }
+
+    fn prepare_on(r: &mut Runner, course: &CourseData) {
         let catalog = build_catalog();
         let parser = ConditionParser::new(&catalog);
         let rp = test_race_params();
-        let wc = test_whole_course(&course);
+        let wc = test_whole_course(course);
         let ctx = PrepareContext {
-            course: &course,
+            course,
             base_speed: 19.6,
             condition_resolution: ConditionResolution::Dynamic,
             pos_keep_end_multiplier: 3.0,
@@ -1619,6 +2186,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: -10000.0,
+                base_duration_usage: None,
                 cooldown_time: Some(0.0),
                 condition: cond.to_owned(),
                 precondition: Some(String::new()),
@@ -1629,6 +2197,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         };
@@ -1643,6 +2212,7 @@ mod tests {
                 level: 1,
                 alternatives: vec![SkillAlternative {
                     base_duration: 50000.0,
+                    base_duration_usage: None,
                     cooldown_time: None,
                     condition: "phase_laterhalf_random==1".to_owned(),
                     precondition: Some(String::new()),
@@ -1654,6 +2224,7 @@ mod tests {
                             value_usage: Some(1),
                             value_level_usage: None,
                             pre_applied_multiplier: None,
+                            target_details: None,
                         },
                         RawSkillEffect {
                             modifier: 500.0,
@@ -1662,6 +2233,7 @@ mod tests {
                             value_usage: Some(14),
                             value_level_usage: None,
                             pre_applied_multiplier: None,
+                            target_details: None,
                         },
                         RawSkillEffect {
                             modifier: 500.0,
@@ -1670,6 +2242,7 @@ mod tests {
                             value_usage: Some(14),
                             value_level_usage: None,
                             pre_applied_multiplier: None,
+                            target_details: None,
                         },
                     ],
                 }],
@@ -1683,6 +2256,7 @@ mod tests {
                 level: 1,
                 alternatives: vec![SkillAlternative {
                     base_duration: -10000.0,
+                    base_duration_usage: None,
                     cooldown_time: Some(0.0),
                     condition: "running_style==2".to_owned(),
                     precondition: Some(String::new()),
@@ -1694,6 +2268,7 @@ mod tests {
                             value_usage: Some(1),
                             value_level_usage: Some(1),
                             pre_applied_multiplier: None,
+                            target_details: None,
                         },
                         RawSkillEffect {
                             modifier: 50000.0,
@@ -1702,6 +2277,7 @@ mod tests {
                             value_usage: Some(1),
                             value_level_usage: Some(1),
                             pre_applied_multiplier: None,
+                            target_details: None,
                         },
                     ],
                 }],
@@ -1729,6 +2305,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: -10000.0,
+                base_duration_usage: None,
                 cooldown_time: Some(0.0),
                 condition: cond.to_owned(),
                 precondition: Some(String::new()),
@@ -1739,6 +2316,7 @@ mod tests {
                     value_usage: Some(1),
                     value_level_usage: Some(1),
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         };
@@ -1788,6 +2366,7 @@ mod tests {
             mood: Mood::Normal,
             strategy: Strategy::PaceChaser,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::S,
@@ -1962,6 +2541,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 30000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "phase>=0".to_owned(),
                 precondition: None,
@@ -1972,6 +2552,7 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }
@@ -2010,6 +2591,56 @@ mod tests {
 
         assert_eq!(r.order_min_since_grace, None);
         assert_eq!(r.order_max_since_grace, None);
+        assert_eq!(r.overtakes_by_phase, [0; 4]);
+        assert_eq!(r.overtakes_final_corner, 0);
+    }
+
+    #[test]
+    fn overtakes_accumulate_per_phase() {
+        let mut r = runner_with_skills(vec![]);
+        prepare(&mut r);
+        // A 1600 m course: early 0..266, middle 266..1066, late 1066..1333,
+        // last spurt 1333+, final corner at 875.
+        let (distance, final_corner) = (1600.0, Some(875.0));
+
+        for (position, phase) in [
+            (100.0, Phase::EarlyRace),
+            (500.0, Phase::MidRace),
+            (1200.0, Phase::LateRace),
+            (1500.0, Phase::LastSpurt),
+        ] {
+            r.position = position;
+            r.observe_overtakes(Some(3), Some(4), distance, final_corner, false);
+            assert_eq!(r.overtakes_in_phase(phase), 1, "pass at {position} m");
+        }
+
+        // One pass each, and the final corner (875 m) was behind the late and
+        // last-spurt passes only.
+        assert_eq!(r.overtakes_by_phase, [1, 1, 1, 1]);
+        assert_eq!(r.overtakes_final_corner, 2);
+
+        // Losing a place counts for nothing.
+        r.observe_overtakes(Some(6), Some(2), distance, final_corner, false);
+        assert_eq!(r.overtakes_by_phase, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn overtakes_from_a_phase_span_the_later_ones() {
+        let mut r = runner_with_skills(vec![]);
+        prepare(&mut r);
+        let (distance, final_corner) = (1600.0, Some(875.0));
+
+        // Two in the middle, one in the late race, one in the last spurt.
+        for position in [500.0, 600.0, 1200.0, 1500.0] {
+            r.position = position;
+            r.observe_overtakes(Some(3), Some(4), distance, final_corner, false);
+        }
+
+        assert_eq!(r.overtakes_in_phase(Phase::MidRace), 2);
+        assert_eq!(r.overtakes_from_phase(Phase::MidRace), 4);
+        // `change_order_up_end_after` wants the late race through the finish.
+        assert_eq!(r.overtakes_from_phase(Phase::LateRace), 2);
+        assert_eq!(r.overtakes_from_phase(Phase::LastSpurt), 1);
     }
 
     #[test]
@@ -2065,6 +2696,76 @@ mod tests {
         assert_eq!(r.skills_activated_count, 1);
         assert!(r.has_used_skill("100001"));
         assert!(r.pending_skills.is_empty());
+    }
+
+    #[test]
+    fn a_negative_duration_lasts_until_the_finish() {
+        // Believe's unique (100951) on a sprint: a small current-speed bonus from
+        // the late race to the goal. The Hero skills do the same with
+        // acceleration, from the gate.
+        let mut late_speed = target_speed_skill("100951", SkillRarity::Unique, "phase>=2");
+        late_speed.alternatives[0].base_duration = -1.0;
+        late_speed.alternatives[0].effects[0].effect_type = 22;
+        late_speed.alternatives[0].effects[0].modifier = 1500.0;
+        let mut gate_accel = target_speed_skill("1300011", SkillRarity::Gold, "motivation>=1");
+        gate_accel.alternatives[0].base_duration = -1.0;
+        gate_accel.alternatives[0].effects[0].effect_type = 31;
+        gate_accel.alternatives[0].effects[0].modifier = 1000.0;
+
+        let mut r = runner_with_skills(vec![late_speed, gate_accel]);
+        // Twice: the bonuses must not carry over into the next round.
+        for _ in 0..2 {
+            prepare(&mut r);
+            r.wit_checks_enabled = false;
+            for position in [10.0, 2000.0, 2399.0] {
+                r.position = position;
+                r.process_skill_activations(&FieldView::at_gate(), 2400.0);
+                for active in r
+                    .current_speed_skills_active
+                    .iter_mut()
+                    .chain(&mut r.acceleration_skills_active)
+                {
+                    active.duration_timer.advance(60.0);
+                }
+            }
+            r.process_skill_activations(&FieldView::at_gate(), 2400.0);
+            assert!((r.modifiers.current_speed.total() - 0.15).abs() < 1e-9);
+            let start_dash = 24.0;
+            assert!(
+                (r.modifiers.accel.total() - start_dash - 0.1).abs() < 1e-9,
+                "accel {}",
+                r.modifiers.accel.total()
+            );
+        }
+    }
+
+    #[test]
+    fn dramatic_final_sprint_needs_two_late_overtakes_to_activate() {
+        // OMG! The Final Sprint (100191) is `change_order_up_end_after>=2`. The
+        // count is accumulated, so two late passes unlock it.
+        let skill = target_speed_skill(
+            "100191",
+            SkillRarity::Unique,
+            "change_order_up_end_after>=2",
+        );
+        let late_window = |r: &Runner| r.pending_skills[0].trigger;
+
+        let mut one = runner_with_skills(vec![skill.clone()]);
+        prepare(&mut one);
+        one.overtakes_by_phase[Phase::LateRace.index()] = 1;
+        one.position = late_window(&one).start + 0.5;
+        one.process_skill_activations(&FieldView::at_gate(), 2400.0);
+        assert_eq!(one.skills_activated_count, 0, "one pass must not fire it");
+
+        let mut two = runner_with_skills(vec![skill]);
+        prepare(&mut two);
+        // One late pass and one last-spurt pass: `end_after` spans both phases.
+        two.overtakes_by_phase[Phase::LateRace.index()] = 1;
+        two.overtakes_by_phase[Phase::LastSpurt.index()] = 1;
+        two.position = late_window(&two).start + 0.5;
+        two.process_skill_activations(&FieldView::at_gate(), 2400.0);
+        assert_eq!(two.skills_activated_count, 1);
+        assert!(two.has_used_skill("100191"));
     }
 
     #[test]
@@ -2191,6 +2892,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 18000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "phase>=2".to_owned(),
                 precondition: None,
@@ -2202,6 +2904,7 @@ mod tests {
                         value_usage: None,
                         value_level_usage: None,
                         pre_applied_multiplier: None,
+                        target_details: None,
                     },
                     RawSkillEffect {
                         modifier: -1500.0,
@@ -2210,6 +2913,7 @@ mod tests {
                         value_usage: None,
                         value_level_usage: None,
                         pre_applied_multiplier: None,
+                        target_details: None,
                     },
                 ],
             }],
@@ -2248,6 +2952,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 0.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "phase>=2".to_owned(),
                 precondition: None,
@@ -2258,6 +2963,7 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         };
@@ -2361,18 +3067,19 @@ mod tests {
     }
 
     #[test]
-    fn savvy_skill_builds_trigger_with_only_wisdom_effect() {
-        // Regression: a Savvy skill (Wisdom Up + vision) must still produce a
-        // trigger — carrying only the modeled Wisdom Up effect — instead of being
-        // discarded wholesale because of the unmodeled vision effect.
+    fn savvy_skill_builds_both_its_wisdom_and_vision_effects() {
+        // A Savvy skill carries Wisdom Up plus a vision effect. Both are modeled
+        // now; before vision (type 8) was modeled the skill still had to trigger
+        // rather than being discarded wholesale, which this guards.
         let triggers = build(&savvy_skill("201531"));
         assert_eq!(triggers.len(), 1, "the Savvy skill must still trigger");
+        let effects: Vec<SkillType> = triggers[0].effects.iter().map(|e| e.effect_type).collect();
         assert_eq!(
-            triggers[0].effects.len(),
-            1,
-            "only the modeled effect remains"
+            effects,
+            vec![SkillType::WisdomUp, SkillType::VisibleDistance]
         );
-        assert_eq!(triggers[0].effects[0].effect_type, SkillType::WisdomUp);
+        // Pace Chaser Savvy ◎ widens the view by 10 m on top of the 20 m base.
+        assert_eq!(triggers[0].effects[1].modifier, 10.0);
     }
 
     #[test]
@@ -2398,6 +3105,189 @@ mod tests {
             wit_before + 60.0,
             "the modeled Wisdom Up (+60) must apply"
         );
+    }
+
+    #[test]
+    fn all_stats_up_raises_every_stat_at_the_gate() {
+        // Perfect Boost (102602211): start delay ×0.4 plus type 32 at 100000
+        // raw, which is +10 to all five stats.
+        let mut skill = target_speed_skill("102602211", SkillRarity::Evolution, "always==1");
+        skill.alternatives[0].effects[0].effect_type = 32;
+        skill.alternatives[0].effects[0].modifier = 100000.0;
+
+        let mut baseline = runner_with_skills(vec![]);
+        prepare(&mut baseline);
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+
+        assert!(r.has_used_skill("102602211"));
+        let (before, after) = (baseline.adjusted_stats, r.adjusted_stats);
+        assert_eq!(after.speed, before.speed + 10.0);
+        assert_eq!(after.stamina, before.stamina + 10.0);
+        assert_eq!(after.power, before.power + 10.0);
+        assert_eq!(after.guts, before.guts + 10.0);
+        assert_eq!(after.wit, before.wit + 10.0);
+        assert_eq!(r.base_stats.stamina, baseline.base_stats.stamina + 10.0);
+        assert_eq!(r.power_skill_modifier, 10.0);
+    }
+
+    #[test]
+    fn savvy_vision_lasts_the_whole_race() {
+        let mut r = runner_with_skills(vec![savvy_skill("201531")]);
+        // Twice: a new round starts from the base view, it does not stack.
+        for _ in 0..2 {
+            prepare(&mut r);
+            r.position = 2000.0;
+            r.process_skill_activations(&FieldView::at_gate(), 2400.0);
+            assert_eq!(r.visible_distance(), VISIBLE_DISTANCE_METERS + 10.0);
+        }
+    }
+
+    #[test]
+    fn a_timed_vision_skill_widens_the_view_until_it_expires() {
+        let mut skill = savvy_skill("201531");
+        skill.alternatives[0].base_duration = 30_000.0;
+        let mut r = runner_with_skills(vec![skill]);
+        assert_eq!(
+            r.visible_distance(),
+            VISIBLE_DISTANCE_METERS,
+            "the base view applies before anything fires"
+        );
+
+        prepare(&mut r);
+        assert_eq!(
+            r.visible_distance(),
+            VISIBLE_DISTANCE_METERS + 10.0,
+            "the effect widens the view by 10 m for its duration"
+        );
+
+        // Expire the effect: the view returns to the base, not to zero.
+        for active in &mut r.visible_distance_skills_active {
+            active.duration_timer.t = 0.0;
+        }
+        r.cleanup_expired_self_skills();
+        assert!(r.visible_distance_skills_active.is_empty());
+        assert_eq!(r.visible_distance(), VISIBLE_DISTANCE_METERS);
+    }
+
+    #[test]
+    fn a_received_vision_debuff_narrows_the_view() {
+        // Illusionist: −10 m on the runners ahead, applied through the same
+        // targeted path as any other opponent debuff.
+        let mut r = runner_with_skills(vec![]);
+        prepare(&mut r);
+
+        r.receive_targeted_effect(
+            SkillId::new("201231"),
+            vec![ResolvedSkillEffect {
+                target: SkillTarget::AheadOfSelf,
+                effect_type: SkillType::VisibleDistance,
+                base_duration: 3.0,
+                modifier: -10.0,
+            }],
+            RunnerId(1),
+            1600.0,
+        );
+        assert_eq!(r.visible_distance(), VISIBLE_DISTANCE_METERS - 10.0);
+
+        for active in &mut r.targeted_visible_distance_active {
+            active.skill.duration_timer.t = 0.0;
+        }
+        r.cleanup_expired_targeted_skills();
+        assert_eq!(r.visible_distance(), VISIBLE_DISTANCE_METERS);
+    }
+
+    #[test]
+    fn an_unrouted_selector_is_a_no_op_not_a_self_buff() {
+        // `UmaId`'s selector value is not in the data the engine receives, so the
+        // effect cannot land on the runner it names. It must not land on the
+        // caster instead: the skill fires, its self effect applies, and the
+        // unrouted sibling does nothing at all.
+        let skill = Skill {
+            skill_id: SkillId::new("300071"),
+            rarity: SkillRarity::Unique,
+            tags: vec![],
+            activate_lot: Some(0),
+            level: 1,
+            alternatives: vec![SkillAlternative {
+                base_duration: -10000.0,
+                base_duration_usage: None,
+                cooldown_time: None,
+                condition: "phase>=0".to_owned(),
+                precondition: None,
+                effects: vec![
+                    RawSkillEffect {
+                        modifier: 3500.0,
+                        target: SkillTarget::SelfTarget,
+                        effect_type: 27,
+                        value_usage: Some(1),
+                        value_level_usage: None,
+                        pre_applied_multiplier: None,
+                        target_details: None,
+                    },
+                    RawSkillEffect {
+                        modifier: 100000.0,
+                        target: SkillTarget::UmaId,
+                        effect_type: 27,
+                        value_usage: Some(1),
+                        value_level_usage: None,
+                        pre_applied_multiplier: None,
+                        // No uma named: the effect lands nowhere rather than on
+                        // the caster.
+                        target_details: None,
+                    },
+                ],
+            }],
+        };
+
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+
+        assert!(r.has_used_skill("300071"), "the skill still activates");
+        assert!(
+            (r.modifiers.target_speed.total() - 0.35).abs() < 1e-9,
+            "only the self effect lands, got {}",
+            r.modifiers.target_speed.total()
+        );
+        assert!(r.emitted_debuffs.is_empty(), "nothing was routed anywhere");
+    }
+
+    #[test]
+    fn an_effect_carries_its_selector_value_to_the_outbox() {
+        // The chain the resolver depends on: the raw effect's `target_details`
+        // survives `build_skill_effects` into the spec, and the emitted effect
+        // keeps it so the aggregate can name the uma or the placing.
+        let skill = Skill {
+            skill_id: SkillId::new("100851"),
+            rarity: SkillRarity::Unique,
+            tags: vec![],
+            activate_lot: Some(0),
+            level: 1,
+            alternatives: vec![SkillAlternative {
+                base_duration: 30000.0,
+                base_duration_usage: None,
+                cooldown_time: None,
+                condition: "phase>=0".to_owned(),
+                precondition: None,
+                effects: vec![RawSkillEffect {
+                    modifier: -500.0,
+                    target: SkillTarget::AheadOfPosition,
+                    effect_type: 21,
+                    value_usage: Some(1),
+                    value_level_usage: None,
+                    pre_applied_multiplier: None,
+                    // Ever Supreme: own the first four placings.
+                    target_details: Some(5),
+                }],
+            }],
+        };
+
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+
+        assert_eq!(r.emitted_debuffs.len(), 1);
+        assert_eq!(r.emitted_debuffs[0].target, SkillTarget::AheadOfPosition);
+        assert_eq!(r.emitted_debuffs[0].target_details, Some(5));
     }
 
     #[test]
@@ -2455,12 +3345,17 @@ mod tests {
                 base_duration: 3.0,
                 modifier: 0.35,
                 value_scaling: crate::skills::value_scaling::ValueScalingPolicy::Direct,
+                value_usage: None,
+                pre_applied_multiplier: None,
                 value_level_usage: None,
+                target_details: None,
             }],
             extra_condition: None,
+            precondition: None,
             target_strategy: None,
             forced: false,
             cooldown: Some(30.0),
+            duration_scaling: DurationScalingPolicy::Direct,
         }
     }
 
@@ -2505,6 +3400,73 @@ mod tests {
         r.process_skill_activations(&field, 1600.0);
         assert_eq!(r.skills_activated_count, 2);
         assert_eq!(r.used_skills.len(), 2, "second proc appends its own entry");
+    }
+
+    /// Budding Blossom's shape: a mid-race block opens a late skill.
+    fn blocked_then_late_skill() -> Skill {
+        let mut skill = target_speed_skill("100511", SkillRarity::Unique, "phase>=2");
+        skill.alternatives[0].precondition =
+            Some("phase==1&blocked_side_continuetime>=2".to_owned());
+        skill.alternatives[0].cooldown_time = Some(5_000_000.0);
+        skill
+    }
+
+    /// Hold `runner` side-blocked for three seconds at `position`.
+    fn hold_side_block(runner: &mut Runner, position: f64) {
+        runner.position = position;
+        for _ in 0..4 {
+            runner
+                .condition_timers
+                .observe(TimedState::BlockedSide, true, 1.0);
+        }
+        runner.process_skill_activations(&FieldView::at_gate(), 2400.0);
+        runner
+            .condition_timers
+            .observe(TimedState::BlockedSide, false, 1.0);
+    }
+
+    #[test]
+    fn a_precondition_has_to_hold_once_before_the_condition_counts() {
+        let late = 2000.0;
+
+        let mut never_blocked = runner_with_skills(vec![blocked_then_late_skill()]);
+        prepare(&mut never_blocked);
+        never_blocked.position = late;
+        never_blocked.process_skill_activations(&FieldView::at_gate(), 2400.0);
+        assert!(never_blocked.used_skills.is_empty());
+
+        // Blocked in the middle phase, free again by the time the skill fires.
+        let mut blocked = runner_with_skills(vec![blocked_then_late_skill()]);
+        prepare(&mut blocked);
+        hold_side_block(&mut blocked, 800.0);
+        assert!(blocked.used_skills.is_empty(), "its own window is ahead");
+        blocked.position = late;
+        blocked.process_skill_activations(&FieldView::at_gate(), 2400.0);
+        assert_eq!(blocked.used_skills, ["100511"]);
+
+        // Blocked, but outside the phase the precondition names.
+        let mut too_late = runner_with_skills(vec![blocked_then_late_skill()]);
+        prepare(&mut too_late);
+        hold_side_block(&mut too_late, late);
+        assert!(too_late.used_skills.is_empty());
+    }
+
+    #[test]
+    fn a_skill_with_no_random_placement_arms_every_window() {
+        let mut skill = target_speed_skill(
+            "100512",
+            SkillRarity::Unique,
+            "distance_rate<=10@distance_rate>=90",
+        );
+        skill.alternatives[0].cooldown_time = Some(5_000_000.0);
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+        let windows: Vec<(f64, f64)> = r
+            .pending_skills
+            .iter()
+            .map(|pending| (pending.trigger.start, pending.trigger.end))
+            .collect();
+        assert_eq!(windows, [(0.0, 240.0), (2160.0, 2400.0)]);
     }
 
     #[test]
@@ -2618,7 +3580,7 @@ mod tests {
             r.pending_skills.len()
         );
         assert!(r.pending_skills.iter().all(|p| p.cooldown == Some(30.0)));
-        r.activate_random_gold_skill(4, 2400.0);
+        r.activate_random_gold_skill(4, 2400.0, None);
         assert_eq!(
             r.skills_activated_count, 1,
             "duplicate windows must not create duplicate random-gold candidates"
@@ -2642,6 +3604,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 30000.0,
+                base_duration_usage: None,
                 cooldown_time: Some(5_000_000.0),
                 condition: "phase>=1".to_owned(),
                 precondition: None,
@@ -2652,9 +3615,69 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn random_gold_summon_ignores_the_golds_own_distance_condition() {
+        // The report: "564 Escapades" fired in a mile while the runner owned
+        // Dominator, a medium-only gold. A gold whose condition cannot hold on
+        // this course never arms, so pulling candidates from the armed set made
+        // it impossible to summon. The summon reads the loadout instead.
+        let mut r = runner_with_skills(vec![
+            random_gold_skill("910071", 10_000.0),
+            target_speed_skill("201151", SkillRarity::Gold, "distance_type==3"),
+        ]);
+        // Nothing armed: this course is long, so a medium-only gold has no window.
+        r.pending_skills.clear();
+        r.activate_random_gold_skill(1, 2400.0, None);
+
+        assert!(
+            r.pending_skill_removal.contains("201151"),
+            "the summoned gold must fire despite its own distance condition"
+        );
+    }
+
+    #[test]
+    fn random_gold_summon_skips_a_gold_that_already_fired() {
+        let mut r = runner_with_skills(vec![
+            random_gold_skill("910071", 10_000.0),
+            target_speed_skill("201151", SkillRarity::Gold, "distance_type==3"),
+        ]);
+        // Fired on its own: logged as used, never marked for removal.
+        r.used_skills.push("201151".to_owned());
+        r.activate_random_gold_skill(1, 2400.0, None);
+
+        assert_eq!(
+            r.used_skills,
+            ["201151"],
+            "the used gold must not fire again"
+        );
+    }
+
+    #[test]
+    fn golds_that_summon_golds_each_fire_once() {
+        let summoner = |id| Skill {
+            rarity: SkillRarity::Gold,
+            ..random_gold_skill(id, 20_000.0)
+        };
+        let mut r = runner_with_skills(vec![
+            summoner("200011"),
+            summoner("200012"),
+            summoner("200013"),
+        ]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+
+        let first = r.pending_skills[0].clone();
+        r.activate_skill(&first, 2400.0, None);
+
+        let mut used = r.used_skills.clone();
+        used.sort();
+        assert_eq!(used, ["200011", "200012", "200013"]);
     }
 
     #[test]
@@ -2677,7 +3700,7 @@ mod tests {
                 .find(|skill| skill.skill_id.as_str() == "910071")
                 .expect("the activating skill is armed")
                 .clone();
-            r.activate_skill(&pending, 2400.0);
+            r.activate_skill(&pending, 2400.0, None);
 
             assert_eq!(
                 r.pending_skill_removal.len(),
@@ -2705,7 +3728,7 @@ mod tests {
             .find(|skill| skill.skill_id.as_str() == "910071")
             .expect("the activating skill is armed")
             .clone();
-        r.activate_skill(&pending, 2400.0);
+        r.activate_skill(&pending, 2400.0, None);
 
         let activated = r
             .target_speed_skills_active
@@ -2776,5 +3799,231 @@ mod tests {
 
         skill.alternatives[0].cooldown_time = None;
         assert_eq!(build(&skill)[0].cooldown, None);
+    }
+
+    /// A 3 s Target Speed skill carrying a raw `ability_time_usage` code.
+    fn duration_skill(id: &str, usage: Option<i32>) -> Skill {
+        let mut skill = target_speed_skill(id, SkillRarity::Unique, "phase>=2");
+        skill.alternatives[0].base_duration_usage = usage;
+        skill
+    }
+
+    /// Arm and fire the runner's first pending skill where it stands.
+    fn fire_first_pending(r: &mut Runner, field: &FieldView, course_distance: f64) {
+        let trigger = r.pending_skills[0].trigger;
+        r.position = trigger.start + 0.5;
+        r.process_skill_activations(field, course_distance);
+    }
+
+    /// A stamina policy whose remaining HP is a fixed value, so HP-scaled
+    /// durations can be exercised without running the stamina model.
+    struct FixedHealth(f64);
+
+    impl StaminaPolicy for FixedHealth {
+        fn init(&mut self, _stats: &StaminaStats) {}
+        fn tick(&mut self, _state: &RaceStateSlice, _dt: f64) {}
+        fn has_remaining_health(&self) -> bool {
+            true
+        }
+        fn health_ratio_remaining(&self) -> f64 {
+            0.5
+        }
+        fn recover(&mut self, _modifier: f64) {}
+        fn get_last_spurt_pair(
+            &mut self,
+            _state: &RaceStateSlice,
+            max_speed: f64,
+            _base_target_speed2: f64,
+        ) -> (f64, f64) {
+            (-1.0, max_speed)
+        }
+        fn is_max_spurt(&self) -> bool {
+            false
+        }
+        fn current_health(&self) -> f64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn duration_usage_scales_the_timer_from_remaining_hp() {
+        // Duration scaling is applied on top of the usual course-distance
+        // scaling: 3 s on a 2400 m course is 7.2 s at 1x, times the HP tier.
+        let mut r = runner_with_skills(vec![duration_skill("100741", Some(3))]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        // 3500 HP is the top short-band tier (4x).
+        r.health_policy = Box::new(FixedHealth(3600.0));
+
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+
+        let timer = r.target_speed_skills_active[0].duration_timer.t;
+        assert!((timer + 3.0 * 2.4 * 4.0).abs() < 1e-9, "got {timer}");
+    }
+
+    #[test]
+    fn duration_usage_reads_the_long_hp_band_table_too() {
+        let mut r = runner_with_skills(vec![duration_skill("100741", Some(7))]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        // 2000 HP is 2.5x on the long (Matikane) bands, 1.5x on the short ones.
+        r.health_policy = Box::new(FixedHealth(2000.0));
+
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+
+        let timer = r.target_speed_skills_active[0].duration_timer.t;
+        assert!((timer + 3.0 * 2.4 * 2.5).abs() < 1e-9, "got {timer}");
+    }
+
+    #[test]
+    fn duration_usage_without_a_code_keeps_the_base_duration() {
+        let mut r = runner_with_skills(vec![duration_skill("100741", None)]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+
+        let timer = r.target_speed_skills_active[0].duration_timer.t;
+        assert!((timer + 3.0 * 2.4).abs() < 1e-9, "got {timer}");
+    }
+
+    #[test]
+    fn distance_diff_top_duration_scales_with_the_gap_to_the_leader() {
+        let mut r = runner_with_skills(vec![duration_skill("110521", Some(2))]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        let trigger = r.pending_skills[0].trigger;
+        r.position = trigger.start + 0.5;
+
+        // 50 m behind the leader is the formula's 1.6x cap.
+        let field = FieldView {
+            leader_position: Some(r.position + 50.0),
+            ..FieldView::at_gate()
+        };
+        r.process_skill_activations(&field, 2400.0);
+
+        let timer = r.target_speed_skills_active[0].duration_timer.t;
+        assert!((timer + 3.0 * 2.4 * 1.6).abs() < 1e-9, "got {timer}");
+    }
+
+    /// Fire a Lyrical Journey-shaped skill (0.25 Target Speed, usage 19) with the
+    /// leader `gap` meters ahead and return the applied Target Speed modifier.
+    fn fire_distance_diff_top_value(gap: f64, resolution: ConditionResolution) -> f64 {
+        let mut skill = target_speed_skill("100571", SkillRarity::Unique, "phase>=2");
+        skill.alternatives[0].effects[0].modifier = 2500.0;
+        skill.alternatives[0].effects[0].value_usage = Some(19);
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        r.condition_resolution = resolution;
+        let trigger = r.pending_skills[0].trigger;
+        r.position = trigger.start + 0.5;
+        let field = FieldView {
+            leader_position: Some(r.position + gap),
+            ..FieldView::at_gate()
+        };
+        r.process_skill_activations(&field, 2400.0);
+        r.target_speed_skills_active[0].modifier
+    }
+
+    #[test]
+    fn distance_diff_top_value_reads_the_real_gap_in_contested_and_maxes_in_vacuum() {
+        let contested = ConditionResolution::Dynamic;
+        assert!((fire_distance_diff_top_value(19.0, contested) - 0.25).abs() < 1e-9);
+        assert!((fire_distance_diff_top_value(20.0, contested) - 0.35).abs() < 1e-9);
+        // Vacuum's leader is synthetic, so the bonus applies even right on it.
+        let vacuum = ConditionResolution::Static;
+        assert!((fire_distance_diff_top_value(0.0, vacuum) - 0.35).abs() < 1e-9);
+    }
+
+    #[test]
+    fn late_corner_overtakes_count_only_corner_passes_from_the_late_race() {
+        let mut r = runner_with_skills(vec![]);
+        prepare(&mut r);
+        // 1600 m: the late race starts at 1066 m.
+        let (distance, final_corner) = (1600.0, Some(875.0));
+        for (position, on_corner) in [
+            (500.0, true),
+            (1200.0, false),
+            (1200.0, true),
+            (1500.0, true),
+        ] {
+            r.position = position;
+            r.observe_overtakes(Some(3), Some(4), distance, final_corner, on_corner);
+        }
+        assert_eq!(r.overtakes_late_corner, 2);
+    }
+
+    /// Fire a Firelight-shaped skill (0.35 Target Speed, usage 11) after
+    /// `overtakes` late-race corner passes and return the applied modifier.
+    fn fire_late_corner_overtake_value(overtakes: i64, resolution: ConditionResolution) -> f64 {
+        let mut skill = target_speed_skill("110341", SkillRarity::Unique, "phase>=2");
+        skill.alternatives[0].effects[0].modifier = 3500.0;
+        skill.alternatives[0].effects[0].value_usage = Some(11);
+        let mut r = runner_with_skills(vec![skill]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        r.condition_resolution = resolution;
+        r.overtakes_late_corner = overtakes;
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+        r.target_speed_skills_active[0].modifier
+    }
+
+    #[test]
+    fn late_corner_overtake_value_reads_the_count_in_contested_and_maxes_in_vacuum() {
+        let contested = ConditionResolution::Dynamic;
+        assert!((fire_late_corner_overtake_value(1, contested) - 0.35).abs() < 1e-9);
+        assert!((fire_late_corner_overtake_value(3, contested) - 0.42).abs() < 1e-9);
+        // Vacuum's passes are against a synthetic field: always the top tier.
+        let vacuum = ConditionResolution::Static;
+        assert!((fire_late_corner_overtake_value(0, vacuum) - 0.4375).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_overtake_extends_an_increment_order_up_duration_three_times() {
+        let mut r = runner_with_skills(vec![duration_skill("100531", Some(4))]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+
+        let base = 3.0 * 2.4;
+        assert!((r.target_speed_skills_active[0].duration_timer.t + base).abs() < 1e-9);
+
+        // Five improving ticks, but only three overtakes may extend the timer
+        // (+1 s scaled by course distance each: 2.4 s here).
+        for order in (0..5).rev() {
+            let field = FieldView {
+                self_previous_order: Some(order + 2),
+                self_order: Some(order + 1),
+                ..FieldView::at_gate()
+            };
+            r.process_skill_activations(&field, 2400.0);
+        }
+
+        let active = &r.target_speed_skills_active[0];
+        assert!((active.duration_timer.t + (base + 3.0 * 2.4)).abs() < 1e-9);
+        assert_eq!(active.overtake_extensions, Some(3));
+    }
+
+    #[test]
+    fn a_worse_or_unchanged_order_does_not_extend_the_duration() {
+        let mut r = runner_with_skills(vec![duration_skill("100531", Some(4))]);
+        prepare(&mut r);
+        r.wit_checks_enabled = false;
+        fire_first_pending(&mut r, &FieldView::at_gate(), 2400.0);
+        let base = 3.0 * 2.4;
+
+        for (previous, current) in [(3, 3), (2, 4)] {
+            let field = FieldView {
+                self_previous_order: Some(previous),
+                self_order: Some(current),
+                ..FieldView::at_gate()
+            };
+            r.process_skill_activations(&field, 2400.0);
+        }
+
+        let active = &r.target_speed_skills_active[0];
+        assert!((active.duration_timer.t + base).abs() < 1e-9);
+        assert_eq!(active.overtake_extensions, Some(0));
     }
 }

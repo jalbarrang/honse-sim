@@ -29,6 +29,7 @@ This repository is a Rust workspace for deterministic Uma Musume race simulation
 | Run quick gates | `./scripts/quality-gates.sh --quick` |
 | Run full gates | `./scripts/quality-gates.sh` |
 | Score captured races (local only) | `cargo test -p honse-sim-wasm --test capture_accuracy -- --ignored --nocapture` |
+| Trace one current-speed effect per tick | `cargo test -p honse-sim --test speed_trace -- --ignored --nocapture` |
 | Accept a new accuracy baseline | `UPDATE_ACCURACY_BASELINE=1 cargo test -p honse-sim-wasm --test capture_accuracy -- --ignored` |
 
 ## Rules
@@ -37,7 +38,8 @@ This repository is a Rust workspace for deterministic Uma Musume race simulation
 - **Crate publication:** Publish only `honse-sim` to crates.io. Keep `honse-sim-wasm` configured with `publish = false`.
 - **Contribution licensing:** Do not accept external code contributions until the project has an approved contributor agreement with relicensing permission.
 - **Shared version:** Use `workspace.package.version` for the Rust crate, WASM adapter, npm package, Git tag, and GitHub Release.
-- **Mechanics source:** Treat `docs/race-mechanics/` as the mechanics reference: `README.md` indexes the chapters and `GLOBAL.md` distils what is live on the Global release. Update them with cited evidence when behavior changes. `honse-sim-wasm/tests/capture_accuracy.rs` and its baseline record what the captured races measured, with the fixtures and the command behind each number.
+- **Mechanics source:** `docs/race-mechanics/GLOBAL.md` is the lookup spec (formulas, thresholds, coefficients) and `docs/race-mechanics/chapters/` the reasoning behind them. Both are upstream: `chapters/` is generated from `archive/race-mechanics.md` by `split_guide.py`, so edit neither by hand — fix the archive and re-run the script, or record the decision in the ledger below.
+- **Local dispositions:** Record what this repository decides about a mechanic in `docs/triage-ledger.md`, not in the vendored reference. The `race-mechanics/` tree is re-synced wholesale from upstream and has already dropped project-local annotations once; decisions made there do not survive a re-sync. The ledger sits outside it for that reason. Add an entry when a report settles a mechanic, or when the engine deliberately reads the reference one way.
 - **Shared kernel:** Keep `honse-sim/src/primitives/` independent of field ownership and engine orchestration. Engines resolve `FieldInputs` before they call the runner step kernel.
 - **Tick consistency:** Build contested inputs from one field snapshot per tick so all runners observe the same pre-update state.
 - **Round determinism:** Reset reusable state in `prepare_round`. A round must depend only on its inputs and seed.
@@ -46,6 +48,7 @@ This repository is a Rust workspace for deterministic Uma Musume race simulation
 - **Generated npm package:** Use `scripts/package-npm.sh`. Preserve the `uma_sim_wasm` entry point and asset names. Generated files under `honse-sim-wasm/pkg/` are not source files.
 - **Release safety:** Do not publish, tag, or create a GitHub Release outside the manual release workflow. The first crates.io publish uses the bootstrap token; later releases use OIDC.
 - **Capture accuracy:** `honse-sim-wasm/tests/capture_accuracy.rs` replays real game races and gates against `baseline.json`. It is a local harness (`#[ignore]`, run with `--ignored`), not a CI gate. Run it before and after a mechanics change; a change that moves the scores on purpose must update the baseline in the same change and say why. Fixtures come from torena-hub's `pnpm run race:fixture`, never by hand.
+- **Speed trace:** `honse-sim/tests/speed_trace.rs` is the local probe for speed-modifier reports. It prints target speed, current speed, the live current-speed modifier, and true velocity per tick around an effect's activation and expiry, then gates the expiry step. Reach for it (or copy its shape) before theorising about a "the uma speeds up or slows down instantly" report; its env knobs cover effect type, value, duration, trigger position, and course distance.
 - **Delegated verification:** Re-run the relevant Cargo gates and inspect risky diffs before accepting delegated work.
 
 ## Key paths
@@ -55,7 +58,8 @@ honse-sim/src/primitives/  shared domain, formulas, runner kernel, skills, stami
 honse-sim/src/contested/   contested field aggregate and use cases
 honse-sim/src/vacuum/      synthetic comparison aggregate and use cases
 honse-sim-wasm/            external DTO and WebAssembly adapter
-docs/race-mechanics/       mechanics reference: chapters, Global distillation, archive
+docs/race-mechanics/       vendored mechanics reference (upstream, re-synced)
+docs/triage-ledger.md      what this repository decides about a mechanic, with evidence
 docs/simulation/           engine design patterns
 scripts/                   local quality, package, release, and hook scripts
 honse-sim-wasm/tests/fixtures/captures/  real game races (engine input + decoded replay) and the accuracy baseline

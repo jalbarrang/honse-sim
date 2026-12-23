@@ -14,6 +14,7 @@
 
 use crate::shared_kernel::ids::{RunnerId, SkillId};
 use crate::stamina::ledger::StaminaLedger;
+use crate::stamina::policy::SpeedContributions;
 
 // `ActiveEffectView` is a pure projection value object; it was extracted into
 // the shared primitives module (ADR-0005 step 4) alongside the effect-log reconciliation
@@ -202,6 +203,15 @@ pub trait RunnerObservation {
     /// Total current-speed modifier (added to `current_speed` for true velocity).
     fn current_speed_modifier(&self) -> f64 {
         0.0
+    }
+    /// The speed this runner owes to mechanics this tick, broken out by source.
+    fn speed_contributions(&self) -> SpeedContributions {
+        SpeedContributions::default()
+    }
+    /// Gap in metres to the runner blocking this one in front, when one is close
+    /// enough to cap its speed.
+    fn front_block_gap(&self) -> Option<f64> {
+        None
     }
     /// Self-cast duration effects currently active.
     fn active_effects(&self) -> Vec<ActiveEffectView> {

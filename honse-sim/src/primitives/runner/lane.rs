@@ -28,7 +28,7 @@ const SIDE_BLOCK_DISTANCE: f64 = 1.05;
 /// Normal-mode rule 2: the lane a pace-down runner steers to.
 /// ASSUMPTION: read as meters. The doc's lane unit is the course width, but
 /// 0.18 widths (2.0 m) parks the paced-down runner inside the bunch and caps
-/// the field behind it (capture accuracy harness, lane units).
+/// the field behind it (capture-findings § Lane units).
 const PACE_DOWN_LANE: f64 = 0.18;
 /// Normal-mode rule 4: the inward drift per update in early and mid race, in
 /// course widths.
@@ -89,42 +89,67 @@ pub enum LaneMode {
 /// ahead within the visible distance, and across within a cone whose width
 /// grows from two horse lanes at zero distance to 13.5 at the limit.
 pub fn is_visible(me: &LaneSelf, other: &RunnerSnapshot, course: &LaneCourse) -> bool {
-    let distance_gap = other.position - me.position;
+    in_view(
+        other.position - me.position,
+        other.current_lane - me.current_lane,
+        course.horse_lane,
+    )
+}
+
+fn in_view(distance_gap: f64, lane_gap: f64, horse_lane: f64) -> bool {
     if !(0.0..=VISIBLE_DISTANCE).contains(&distance_gap) {
         return false;
     }
-    let half_width = ((distance_gap / VISIBLE_DISTANCE) * 11.5 * course.horse_lane
-        + 2.0 * course.horse_lane)
-        / 2.0;
-    (other.current_lane - me.current_lane).abs() <= half_width
+    let half_width =
+        ((distance_gap / VISIBLE_DISTANCE) * 11.5 * horse_lane + 2.0 * horse_lane) / 2.0;
+    lane_gap.abs() <= half_width
 }
 
-/// The runners worth overtaking (mechanics § Overtake Targets): visible, 1 to
-/// 20 m ahead, catchable within 15 s at the current speed difference, and
-/// either slower by target speed or blocked and slower than the runner's own
-/// target. The closest front blocker is always one.
+/// Whether `other` is worth overtaking for `chaser` (mechanics § Overtake
+/// Targets): visible, 1 to 20 m ahead, catchable within 15 s at the current
+/// speed difference, and either slower by target speed or blocked and slower
+/// than the chaser's own target. The closest front blocker is always one.
+pub fn is_overtake_target(
+    chaser: &RunnerSnapshot,
+    front_blocker: Option<RunnerId>,
+    other: &RunnerSnapshot,
+    horse_lane: f64,
+) -> bool {
+    if front_blocker == Some(other.id) {
+        return true;
+    }
+    let distance_gap = other.position - chaser.position;
+    let lane_gap = other.current_lane - chaser.current_lane;
+    if !(1.0..=VISIBLE_DISTANCE).contains(&distance_gap)
+        || !in_view(distance_gap, lane_gap, horse_lane)
+    {
+        return false;
+    }
+    let speed_gap = chaser.current_speed - other.current_speed;
+    let catchable = speed_gap > 0.0 && distance_gap / speed_gap < 15.0;
+    let slower = other.target_speed < chaser.target_speed
+        || (other.is_front_blocked && other.current_speed < chaser.target_speed);
+    catchable && slower
+}
+
+/// The runners worth overtaking; [`is_overtake_target`] has the rule.
 pub fn overtake_targets<'a>(
     me: &LaneSelf,
     others: &'a [RunnerSnapshot],
     course: &LaneCourse,
 ) -> Vec<&'a RunnerSnapshot> {
+    let chaser = RunnerSnapshot {
+        id: me.id,
+        position: me.position,
+        current_lane: me.current_lane,
+        current_speed: me.current_speed,
+        target_speed: me.target_speed,
+        is_front_blocked: me.front_blocker.is_some(),
+    };
     others
         .iter()
         .filter(|other| other.id != me.id)
-        .filter(|other| {
-            if me.front_blocker == Some(other.id) {
-                return true;
-            }
-            let distance_gap = other.position - me.position;
-            if !(1.0..=VISIBLE_DISTANCE).contains(&distance_gap) || !is_visible(me, other, course) {
-                return false;
-            }
-            let speed_gap = me.current_speed - other.current_speed;
-            let catchable = speed_gap > 0.0 && distance_gap / speed_gap < 15.0;
-            let slower = other.target_speed < me.target_speed
-                || (other.is_front_blocked && other.current_speed < me.target_speed);
-            catchable && slower
-        })
+        .filter(|other| is_overtake_target(&chaser, me.front_blocker, other, course.horse_lane))
         .collect()
 }
 

@@ -102,7 +102,7 @@ fn to_threshold_stat(v: i32) -> Result<ThresholdStat, DtoError> {
     }
 }
 
-fn to_strategy(v: i32) -> Result<Strategy, DtoError> {
+pub(crate) fn to_strategy(v: i32) -> Result<Strategy, DtoError> {
     match v {
         1 => Ok(Strategy::FrontRunner),
         2 => Ok(Strategy::PaceChaser),
@@ -113,7 +113,7 @@ fn to_strategy(v: i32) -> Result<Strategy, DtoError> {
     }
 }
 
-fn to_mood(v: i32) -> Result<Mood, DtoError> {
+pub(crate) fn to_mood(v: i32) -> Result<Mood, DtoError> {
     match v {
         -2 => Ok(Mood::Awful),
         -1 => Ok(Mood::Bad),
@@ -445,6 +445,11 @@ pub struct WasmRawEffect {
     /// `missingPreAppliedMultiplier`.
     #[serde(default)]
     pub pre_applied_multiplier: Option<f64>,
+    /// Selector value for the targets that need one: `UmaId` names an uma,
+    /// `AheadOfPosition` a placing (`skill_data.target_value_*`). `None` when
+    /// the selector needs none.
+    #[serde(default)]
+    pub target_details: Option<i32>,
 }
 
 impl WasmRawEffect {
@@ -457,6 +462,7 @@ impl WasmRawEffect {
             value_usage: self.value_usage,
             value_level_usage: self.value_level_usage,
             pre_applied_multiplier: self.pre_applied_multiplier,
+            target_details: self.target_details,
         })
     }
 }
@@ -467,6 +473,10 @@ impl WasmRawEffect {
 pub struct WasmSkillAlternative {
     /// Base duration (×10000 units).
     pub base_duration: f64,
+    /// `skill_data.ability_time_usage_*`: how the duration is scaled from race
+    /// state at activation. `None`/`1` is Direct. One code per alternative.
+    #[serde(default)]
+    pub base_duration_usage: Option<i32>,
     /// Optional cooldown.
     #[serde(default)]
     pub cooldown_time: Option<f64>,
@@ -513,7 +523,7 @@ fn to_skill_level(v: Option<u8>) -> Result<u8, DtoError> {
 }
 
 impl WasmSkillInput {
-    fn into_domain(self) -> Result<Skill, DtoError> {
+    pub(crate) fn into_domain(self) -> Result<Skill, DtoError> {
         let skill_id = self.skill_id;
         let level = to_skill_level(self.level)?;
         let alternatives = self
@@ -539,6 +549,7 @@ impl WasmSkillInput {
                 }
                 Ok(SkillAlternative {
                     base_duration: alternative.base_duration,
+                    base_duration_usage: alternative.base_duration_usage,
                     cooldown_time: alternative.cooldown_time,
                     condition: alternative.condition,
                     precondition: alternative.precondition,
@@ -696,6 +707,7 @@ pub fn build_skill_support_report(
 
             let domain = SkillAlternative {
                 base_duration: alternative.base_duration,
+                base_duration_usage: alternative.base_duration_usage,
                 cooldown_time: alternative.cooldown_time,
                 condition: alternative.condition.clone(),
                 precondition: alternative.precondition.clone(),
@@ -807,6 +819,10 @@ pub struct WasmCreateRunner {
     /// Betting popularity rank (1 = most popular). `0`/omitted = unknown.
     #[serde(default)]
     pub popularity: i64,
+    /// Career fan count. Omitted/`null` = unknown, which leaves the fan-scaled
+    /// skill effects (usage 12) at the top tier their data was extracted at.
+    #[serde(default)]
+    pub fans: Option<i64>,
     /// CM/LoH team grouping (1-based). Omitted/`null` = no team. Must stay
     /// `Option` so a present-but-`undefined` key deserializes to `None`.
     #[serde(default)]
@@ -859,6 +875,9 @@ impl WasmCreateRunner {
             mood: to_mood(self.mood)?,
             strategy: to_strategy(self.strategy)?,
             popularity: self.popularity,
+            // A negative fan count is not a tier anyone can be in; treat it as
+            // unknown rather than clamping it into the bottom tier.
+            fans: self.fans.and_then(|fans| u32::try_from(fans).ok()),
             team: self.team,
             aptitudes: self.aptitudes.into_domain()?,
             stats: self.stats.into(),
@@ -941,18 +960,25 @@ pub struct WasmRaceParameters {
     pub time_of_day: i32,
     /// Grade (numeric).
     pub grade: i32,
-    /// Assumed field size the order bands are expressed against. Vacuum runs
-    /// hold a single runner, so without this the engine would judge the bands
-    /// against a field of one. Absent falls back to the real field.
+    /// The field the order-rate bands are a percentage of. Vacuum runs hold a
+    /// single runner, so without this the engine would judge the bands against a
+    /// field of one. Absent falls back to the real field.
     #[serde(default)]
     pub num_umas: Option<u32>,
-    /// Per-phase assumed order bands `[[lo, hi]; 4]` (vacuum mode only).
+    /// Per-phase assumed order **rate** bands `[[lo, hi]; 4]`, in percent of the
+    /// field (0..=100), for vacuum mode only. Percentages rather than positions
+    /// because a skill's own `order_rate` is a percentage: the band keeps its
+    /// meaning when the field size changes, and the engine renders it.
+    ///
+    /// The key is deliberately not `orderRanges`: a caller still sending
+    /// positions is then ignored (absent means unconstrained) rather than having
+    /// its 6th-of-nine read as 6%.
     #[serde(default)]
-    pub order_ranges: Option<[[u32; 2]; 4]>,
+    pub order_rate_ranges: Option<[[u32; 2]; 4]>,
 }
 
 impl WasmRaceParameters {
-    fn to_domain(&self) -> Result<RaceParameters, DtoError> {
+    pub(crate) fn to_domain(&self) -> Result<RaceParameters, DtoError> {
         Ok(RaceParameters {
             ground: to_ground(self.ground)?,
             weather: to_weather(self.weather)?,
@@ -960,11 +986,13 @@ impl WasmRaceParameters {
             time_of_day: to_time_of_day(self.time_of_day)?,
             grade: to_grade(self.grade)?,
             num_umas: self.num_umas,
-            order_ranges: self
-                .order_ranges
+            order_rate_ranges: self
+                .order_rate_ranges
                 .map(|bands| bands.map(|[lo, hi]| (lo, hi))),
+            sampled_order_trajectory: None,
             skill_id: None,
             strategy_counts: None,
+            favorite_strategy: None,
             common_skills: None,
         })
     }
@@ -1656,15 +1684,25 @@ fn collected_to_js(data: &CollectedData) -> Result<js_sys::Array, JsError> {
         for trace in &round.focus {
             let mut time: Vec<f64> = Vec::with_capacity(trace.samples.len());
             let mut position: Vec<f64> = Vec::with_capacity(trace.samples.len());
-            let mut speed: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut velocity: Vec<f64> = Vec::with_capacity(trace.samples.len());
             let mut lane: Vec<f64> = Vec::with_capacity(trace.samples.len());
             let mut health: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut position_keep: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut downhill: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut dueling: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut spot_struggle: Vec<f64> = Vec::with_capacity(trace.samples.len());
+            let mut front_block_gap: Vec<f64> = Vec::with_capacity(trace.samples.len());
             for sample in &trace.samples {
                 time.push(sample.time);
                 position.push(sample.position);
-                speed.push(sample.speed);
+                velocity.push(sample.velocity);
                 lane.push(sample.lane);
                 health.push(sample.health);
+                position_keep.push(sample.position_keep_speed);
+                downhill.push(sample.downhill_speed);
+                dueling.push(sample.dueling_speed);
+                spot_struggle.push(sample.spot_struggle_speed);
+                front_block_gap.push(sample.front_block_gap);
             }
 
             let meta = FocusTraceMeta {
@@ -1674,9 +1712,14 @@ fn collected_to_js(data: &CollectedData) -> Result<js_sys::Array, JsError> {
             let object = to_js(&meta)?;
             set_f32_series(&object, "time", &time)?;
             set_f32_series(&object, "position", &position)?;
-            set_f32_series(&object, "speed", &speed)?;
+            set_f32_series(&object, "velocity", &velocity)?;
             set_f32_series(&object, "lane", &lane)?;
             set_f32_series(&object, "health", &health)?;
+            set_f32_series(&object, "positionKeepSpeed", &position_keep)?;
+            set_f32_series(&object, "downhillSpeed", &downhill)?;
+            set_f32_series(&object, "duelingSpeed", &dueling)?;
+            set_f32_series(&object, "spotStruggleSpeed", &spot_struggle)?;
+            set_f32_series(&object, "frontBlockGap", &front_block_gap)?;
             focus.push(&object);
         }
 
@@ -1776,6 +1819,11 @@ pub struct WasmStaminaLedger {
     pub recovery_procs: u32,
     /// Max HP for this run.
     pub max_hp: f64,
+    /// What the same ticks would have cost with every status modifier at 1.0:
+    /// the speeds the runner actually held, with no downhill or pace-down
+    /// discount and none of the rushed, spot-struggle or dueling penalties.
+    /// `totalSpent - runningSpent` is the whole multiplier effect, exactly.
+    pub running_spent: f64,
     /// HP left over when the last-spurt decision was made, after the spurt's
     /// own cost. Negative is the deficit to a full spurt. Absent when the
     /// policy never reached the decision.
@@ -1803,6 +1851,7 @@ impl From<&StaminaLedger> for WasmStaminaLedger {
             total_drained_by_effects: l.total_drained_by_effects,
             recovery_procs: l.recovery_procs,
             max_hp: l.max_hp,
+            running_spent: l.running_spent,
             spurt_margin: l.spurt_margin,
             spurt_hp_required: l.spurt_hp_required,
         }
@@ -2196,6 +2245,8 @@ pub struct WasmSkillRankEntry {
     pub median: f64,
     /// Per-sample bashin deltas, ascending.
     pub results: Vec<f64>,
+    /// Sampling races in which the candidate skill activated at least once.
+    pub fires: u32,
 }
 
 /// The serialized ranking result (one entry per candidate).
@@ -2220,6 +2271,7 @@ impl WasmSkillRankData {
                     max: entry.max,
                     median: entry.median,
                     results: entry.results.clone(),
+                    fires: entry.fires,
                 })
                 .collect(),
         }
@@ -2656,14 +2708,14 @@ mod tests {
                 "season": 1,
                 "timeOfDay": 1,
                 "grade": 100,
-                "orderRanges": [[1, 1], [1, 1], [3, 4], [1, 1]]
+                "orderRateRanges": [[0, 0], [0, 0], [28, 39], [0, 0]]
             }"#,
         )
         .expect("parse");
 
         assert_eq!(
-            with_bands.to_domain().expect("domain").order_ranges,
-            Some([(1, 1), (1, 1), (3, 4), (1, 1)])
+            with_bands.to_domain().expect("domain").order_rate_ranges,
+            Some([(0, 0), (0, 0), (28, 39), (0, 0)])
         );
     }
 
@@ -2673,14 +2725,25 @@ mod tests {
             r#"{"ground": 1, "weather": 1, "season": 1, "timeOfDay": 1, "grade": 100}"#,
         )
         .expect("parse");
-        assert_eq!(absent.to_domain().expect("domain").order_ranges, None);
+        assert_eq!(absent.to_domain().expect("domain").order_rate_ranges, None);
 
         // `present-but-undefined` keys arrive as null across the JS boundary.
         let undefined: WasmRaceParameters = serde_json::from_str(
-            r#"{"ground": 1, "weather": 1, "season": 1, "timeOfDay": 1, "grade": 100, "orderRanges": null}"#,
+            r#"{"ground": 1, "weather": 1, "season": 1, "timeOfDay": 1, "grade": 100, "orderRateRanges": null}"#,
         )
         .expect("parse");
-        assert_eq!(undefined.to_domain().expect("domain").order_ranges, None);
+        assert_eq!(
+            undefined.to_domain().expect("domain").order_rate_ranges,
+            None
+        );
+
+        // A caller still spelling the key the old way is ignored, not misread:
+        // 6th-of-nine as 6 percent would put the runner at the front.
+        let legacy: WasmRaceParameters = serde_json::from_str(
+            r#"{"ground": 1, "weather": 1, "season": 1, "timeOfDay": 1, "grade": 100, "orderRanges": [[6, 9], [6, 9], [6, 9], [6, 9]]}"#,
+        )
+        .expect("parse");
+        assert_eq!(legacy.to_domain().expect("domain").order_rate_ranges, None);
     }
 
     #[test]
@@ -2757,10 +2820,10 @@ mod tests {
 
     #[test]
     fn skill_input_accepts_direct_unmodeled_effect_and_preserves_modeled_effects() {
-        // Pace Chaser Savvy ○ (201532) bundles its modeled Wisdom Up effect
-        // (type 5) with a Direct vision effect (type 8) that the engine does
-        // not model. The DTO must admit the supported Direct policy so the
-        // domain can intentionally drop only the unmodeled effect.
+        // A Savvy-shaped skill bundles a modeled Wisdom Up effect (type 5) with
+        // an effect the engine has no type for. The DTO must admit the supported
+        // Direct policy so the domain can intentionally drop only the unmodeled
+        // effect.
         let dto: WasmSkillInput = serde_json::from_str(
             r#"{
                 "skillId": "201532",
@@ -2770,7 +2833,7 @@ mod tests {
                     "condition": "running_style==2",
                     "effects": [
                         { "modifier": 400000, "target": 1, "type": 5, "valueUsage": 1, "valueLevelUsage": 1 },
-                        { "modifier": 50000, "target": 1, "type": 8, "valueUsage": 1, "valueLevelUsage": 1 }
+                        { "modifier": 50000, "target": 1, "type": 502, "valueUsage": 1, "valueLevelUsage": 1 }
                     ]
                 }]
             }"#,
@@ -2779,7 +2842,7 @@ mod tests {
 
         let skill = dto.into_domain().expect("201532-shaped skill converts");
         let effects = build_skill_effects(&skill.alternatives[0], 1);
-        assert_eq!(effects.len(), 1, "the unmodeled vision effect is skipped");
+        assert_eq!(effects.len(), 1, "the unmodeled carnival effect is skipped");
         assert_eq!(
             effects[0].effect_type,
             honse_sim::skills::effect::SkillType::WisdomUp
@@ -2829,7 +2892,7 @@ mod tests {
 
     #[test]
     fn skill_input_drops_unsupported_value_usage_effect_and_keeps_the_skill() {
-        // Usage 19 has no tier table we can cite, so it stays unmodeled. It must
+        // Usage 22 is not modeled yet, so it stays unmodeled. It must
         // cost only its own effect: rejecting the skill took
         // the whole payload down with it, and an r5 unique is force-included in
         // its runner's set, so a runner whose unique carried one could never be
@@ -2843,16 +2906,16 @@ mod tests {
                     "condition": "phase>=2",
                     "effects": [
                         { "modifier": 2500, "target": 1, "type": 27, "valueUsage": 1 },
-                        { "modifier": 500, "target": 1, "type": 27, "valueUsage": 19 }
+                        { "modifier": 500, "target": 1, "type": 27, "valueUsage": 22 }
                     ]
                 }]
             }"#,
         )
         .expect("skill input deserializes");
 
-        let skill = dto.into_domain().expect("210081 converts despite usage 19");
+        let skill = dto.into_domain().expect("210081 converts despite usage 22");
         let effects = build_skill_effects(&skill.alternatives[0], 1);
-        assert_eq!(effects.len(), 1, "only the usage-19 effect is dropped");
+        assert_eq!(effects.len(), 1, "only the usage-22 effect is dropped");
         // The kept effect is the base 0.25, never the unmodeled component folded
         // in: coercing an unmapped usage to Direct would invent a tier we cannot
         // cite, which is worse than omitting the effect.
@@ -3050,13 +3113,13 @@ mod tests {
                     }]
                 },
                 {
-                    "skillId": "vision-only",
+                    "skillId": "unmodeled-only",
                     "rarity": 1,
                     "alternatives": [{
                         "baseDuration": 10000,
                         "condition": "phase>=1",
                         "effects": [
-                            { "modifier": 500, "target": 1, "type": 8, "valueUsage": 1 }
+                            { "modifier": 500, "target": 1, "type": 502, "valueUsage": 1 }
                         ]
                     }]
                 },
@@ -3095,16 +3158,16 @@ mod tests {
             }]
         );
 
-        assert_eq!(report[1].skill_id, "vision-only");
+        assert_eq!(report[1].skill_id, "unmodeled-only");
         assert!(
             report[1].fully_unmodeled,
-            "nothing is left to simulate once the vision effect is dropped"
+            "nothing is left to simulate once the unmodeled effect is dropped"
         );
         assert_eq!(
             report[1].dropped_effects[0].reason,
             WasmUnmodeledReason::UnmodeledEffectType
         );
-        assert_eq!(report[1].dropped_effects[0].value, 8);
+        assert_eq!(report[1].dropped_effects[0].value, 502);
     }
 
     #[test]
@@ -3504,6 +3567,50 @@ mod tests {
         .expect("contested compare params deserialize with both fill fields");
         let domain = dto.into_domain().expect("params convert to domain");
         assert_eq!(domain.fill_to, Some(11));
+    }
+
+    #[test]
+    fn create_runner_carries_the_fan_count_and_reads_a_negative_as_unknown() {
+        let known: WasmCreateRunner = serde_json::from_str(
+            r#"{
+                "outfitId": "test-outfit",
+                "name": "Alpha",
+                "mood": 0,
+                "strategy": 1,
+                "aptitudes": { "distance": 1, "strategy": 1, "surface": 1 },
+                "stats": { "speed": 900, "stamina": 800, "power": 700, "guts": 600, "wit": 500 },
+                "fans": 160000
+            }"#,
+        )
+        .expect("runner with fans parses");
+        assert_eq!(known.into_domain().expect("converts").fans, Some(160_000));
+
+        let unset: WasmCreateRunner = serde_json::from_str(
+            r#"{
+                "outfitId": "test-outfit",
+                "name": "Beta",
+                "mood": 0,
+                "strategy": 1,
+                "aptitudes": { "distance": 1, "strategy": 1, "surface": 1 },
+                "stats": { "speed": 900, "stamina": 800, "power": 700, "guts": 600, "wit": 500 }
+            }"#,
+        )
+        .expect("runner without fans parses");
+        assert_eq!(unset.into_domain().expect("converts").fans, None);
+
+        let negative: WasmCreateRunner = serde_json::from_str(
+            r#"{
+                "outfitId": "test-outfit",
+                "name": "Gamma",
+                "mood": 0,
+                "strategy": 1,
+                "aptitudes": { "distance": 1, "strategy": 1, "surface": 1 },
+                "stats": { "speed": 900, "stamina": 800, "power": 700, "guts": 600, "wit": 500 },
+                "fans": -5
+            }"#,
+        )
+        .expect("negative fans parses");
+        assert_eq!(negative.into_domain().expect("converts").fans, None);
     }
 
     #[test]

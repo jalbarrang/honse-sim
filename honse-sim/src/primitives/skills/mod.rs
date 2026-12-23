@@ -12,6 +12,7 @@ pub mod activated_ledger;
 pub mod activation;
 pub mod condition;
 pub mod debuff;
+pub mod duration_scaling;
 pub mod effect;
 pub mod level_scaling;
 pub mod model;

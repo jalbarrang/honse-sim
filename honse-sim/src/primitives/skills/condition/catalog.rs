@@ -15,14 +15,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::course::model::CourseData;
 use crate::course::phase::{
     assert_is_distance_type, assert_is_phase, is_sorted_by_start, phase_end, phase_start,
 };
 use crate::shared_kernel::language::{strategy_matches, DistanceType, Phase, Strategy};
+use crate::shared_kernel::params::order_at_distance;
 use crate::shared_kernel::region::{Region, RegionList};
 use crate::skills::activation::ActivationSamplePolicy;
 use crate::skills::condition::dynamic::{
-    get_dynamic_condition, register_all_dynamic_conditions, DynamicCondition,
+    bool_num, get_dynamic_condition, register_all_dynamic_conditions, DynamicCondition,
 };
 use crate::skills::condition::operator::CmpKind;
 use crate::skills::condition::{
@@ -74,6 +76,23 @@ fn phase_of(arg: i64) -> Result<Phase, ConditionError> {
 fn distance_type_of(arg: i64) -> Result<DistanceType, ConditionError> {
     assert_is_distance_type(arg as i32)
         .map_err(|_| ConditionError::Invalid("invalid distance type"))
+}
+
+/// The final straight, as a region, or `None` on a course with no straights.
+///
+/// Everything that reads "the last straight" (the zone condition, its onetime
+/// variant, and `compete_fight_count`) goes through here, so none of them can
+/// disagree about where that straight starts or ends.
+fn last_straight_bounds(course: &CourseData) -> Result<Option<Region>, ConditionError> {
+    if !is_sorted_by_start(&course.straights) {
+        return Err(ConditionError::Invalid(
+            "course straights must be sorted by start",
+        ));
+    }
+    Ok(course
+        .straights
+        .last()
+        .map(|straight| Region::new(straight.start, straight.end)))
 }
 
 fn strategy_of(arg: i64) -> Result<Strategy, ConditionError> {
@@ -302,65 +321,71 @@ where
 // order_filter family
 // ============================================================
 
-const PHASES: [Phase; 4] = [
-    Phase::EarlyRace,
-    Phase::MidRace,
-    Phase::LateRace,
-    Phase::LastSpurt,
-];
-
-/// How per-phase satisfiability accumulates across the race.
+/// How the satisfying distances accumulate across the race.
 #[derive(Clone, Copy)]
 enum OrderScan {
-    /// Each phase is judged on its own band.
-    PerPhase,
-    /// `*_continue` conditions also require every earlier phase to hold
-    /// (docs/race-mechanics/:678).
+    /// Each stretch stands on its own: the runner only has to be there then.
+    PerDistance,
+    /// `*_continue` conditions also require every earlier stretch to hold, so a
+    /// band the runner has left stays broken (docs/race-mechanics/chapters/06-skills.md).
     Cumulative,
 }
 
-/// Narrows `p.regions` to the phase windows whose assumed order band can
-/// satisfy the comparison. `band_valid` rejects a malformed band outright;
-/// `satisfiable` decides whether a band admits the comparison.
+/// The stride the trajectory is scanned at, in metres. The runner's order is a
+/// discrete position, so this is the resolution at which a pass *through* a
+/// position becomes an interval rather than a point: finer than any corner or
+/// slope the regions are later intersected with.
+const ORDER_SCAN_STEP_METERS: f64 = 5.0;
+
+/// Narrows `p.regions` to the distances where the runner's order satisfies
+/// `satisfiable`.
 ///
-/// Contiguous satisfiable phases merge into one window, so an unrestricted set
-/// of bands leaves the incoming regions untouched. There is deliberately no
-/// "the runner may move up in the last leg" allowance: with a band per phase
-/// that belongs in the bands, not in the comparator.
-fn order_phase_filter<V, S>(
+/// The order is a trajectory, not a band: it moves between the anchors a round
+/// drew, so the answer is a set of distance intervals rather than a set of
+/// phases. A closing runner therefore passes through a position and satisfies a
+/// window for exactly as long as it is there — the whole point of the model.
+///
+/// Contiguous satisfying stretches merge into one region, and a trajectory that
+/// satisfies everywhere leaves the incoming regions untouched.
+fn order_trajectory_filter<S>(
     p: &ConditionFilterParams<'_>,
     scan: OrderScan,
-    band_valid: V,
     satisfiable: S,
 ) -> FilterResult
 where
-    V: Fn((u32, u32), u32) -> bool,
-    S: Fn((u32, u32), u32) -> bool,
+    S: Fn(u32, u32) -> bool,
 {
-    let (Some(bands), Some(num)) = (p.extra.order_ranges, p.extra.num_umas) else {
+    let (Some(trajectory), Some(num)) = (p.extra.sampled_order_trajectory, p.extra.num_umas) else {
         return pass(p.regions.clone());
     };
-    if !bands.iter().all(|&band| band_valid(band, num)) {
-        return Err(ConditionError::Invalid("Invalid order range"));
-    }
-
-    let mut sat = bands.map(|band| satisfiable(band, num));
-    if let (OrderScan::Cumulative, Some(first_fail)) = (scan, sat.iter().position(|&ok| !ok)) {
-        sat[first_fail..].fill(false);
+    let total = p.course.distance;
+    if total <= 0.0 {
+        return pass(p.regions.clone());
     }
 
     let mut windows: Vec<Region> = Vec::new();
-    for phase in PHASES {
-        if !sat[phase.index()] {
-            continue;
+    let mut held = true;
+
+    for step in 0..=(total / ORDER_SCAN_STEP_METERS).ceil() as usize {
+        let from = (step as f64 * ORDER_SCAN_STEP_METERS).min(total);
+        let to = ((step + 1) as f64 * ORDER_SCAN_STEP_METERS).min(total);
+        let order = order_at_distance(trajectory, from, total);
+        let ok = satisfiable(order, num) && held;
+
+        // `*_continue` conditions ask whether the band *held*, so a single
+        // satisfying stretch cannot revive a broken run.
+        if matches!(scan, OrderScan::Cumulative) && !ok {
+            held = false;
         }
-        let window = Region::new(
-            phase_start(p.course.distance, phase),
-            phase_end(p.course.distance, phase),
-        );
-        match windows.last_mut() {
-            Some(last) if last.end >= window.start => last.end = window.end,
-            _ => windows.push(window),
+
+        if ok && from < total {
+            match windows.last_mut() {
+                Some(last) if last.end >= from => last.end = to,
+                _ => windows.push(Region::new(from, to)),
+            }
+        }
+        if to >= total {
+            break;
         }
     }
 
@@ -372,49 +397,41 @@ where
     }))
 }
 
-/// `order_filter`: position-order conditions resolved against `order_ranges`
-/// and `num_umas`. `get_pos(arg, num_umas)` yields the comparison position.
+/// `order_filter`: position-order conditions resolved against the round's order
+/// trajectory. `get_pos(arg, num_umas)` yields the comparison position.
 fn order_filter<P>(get_pos: P) -> Arc<dyn Condition>
 where
     P: Fn(i64, u32) -> f64 + Send + Sync + Copy + 'static,
 {
-    let any_band = |_: (u32, u32), _: u32| true;
-    let lower_band = |(lo, hi): (u32, u32), _: u32| 1 <= lo && lo <= hi;
-    let upper_band = |(lo, hi): (u32, u32), num: u32| lo <= hi && hi <= num;
     Cond::new(ActivationSamplePolicy::Immediate)
         .eq(move |p| {
-            order_phase_filter(p, OrderScan::PerPhase, any_band, |(lo, hi), num| {
-                let pos = get_pos(p.arg, num);
-                pos >= f64::from(lo) && pos <= f64::from(hi)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) == get_pos(p.arg, num)
             })
         })
         .neq(move |p| {
-            // Satisfiable when the band holds *any* position other than `pos`,
-            // matching the rest of the family. Demanding that the band exclude
-            // `pos` outright would ask whether the inequality is guaranteed,
-            // which rejects every band wide enough to be interesting.
-            order_phase_filter(p, OrderScan::PerPhase, any_band, |(lo, hi), num| {
-                lo != hi || f64::from(lo) != get_pos(p.arg, num)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) != get_pos(p.arg, num)
             })
         })
         .lt(move |p| {
-            order_phase_filter(p, OrderScan::PerPhase, lower_band, |(lo, _), num| {
-                f64::from(lo) < get_pos(p.arg, num)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) < get_pos(p.arg, num)
             })
         })
         .lte(move |p| {
-            order_phase_filter(p, OrderScan::PerPhase, lower_band, |(lo, _), num| {
-                f64::from(lo) <= get_pos(p.arg, num)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) <= get_pos(p.arg, num)
             })
         })
         .gt(move |p| {
-            order_phase_filter(p, OrderScan::PerPhase, upper_band, |(_, hi), num| {
-                get_pos(p.arg, num) < f64::from(hi)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) > get_pos(p.arg, num)
             })
         })
         .gte(move |p| {
-            order_phase_filter(p, OrderScan::PerPhase, upper_band, |(_, hi), num| {
-                get_pos(p.arg, num) <= f64::from(hi)
+            order_trajectory_filter(p, OrderScan::PerDistance, |order, num| {
+                f64::from(order) >= get_pos(p.arg, num)
             })
         })
         .build()
@@ -429,12 +446,9 @@ fn order_in_filter(rate: f64) -> Arc<dyn Condition> {
                     "must be order_rate_inXX_continue==1",
                 ));
             }
-            order_phase_filter(
-                p,
-                OrderScan::Cumulative,
-                |(lo, hi), _| 1 <= lo && lo <= hi,
-                |(lo, _), num| lo <= (rate * f64::from(num)).round() as u32,
-            )
+            order_trajectory_filter(p, OrderScan::Cumulative, |order, num| {
+                f64::from(order) <= (rate * f64::from(num)).round()
+            })
         })
         .build()
 }
@@ -448,12 +462,9 @@ fn order_out_filter(rate: f64) -> Arc<dyn Condition> {
                     "must be order_rate_outXX_continue==1",
                 ));
             }
-            order_phase_filter(
-                p,
-                OrderScan::Cumulative,
-                |(lo, hi), num| lo <= hi && hi <= num,
-                |(_, hi), num| (rate * f64::from(num)).round() as u32 <= hi,
-            )
+            order_trajectory_filter(p, OrderScan::Cumulative, |order, num| {
+                f64::from(order) >= (rate * f64::from(num)).round()
+            })
         })
         .build()
 }
@@ -848,15 +859,9 @@ pub fn build_catalog() -> ConditionCatalog {
         dynamic_or_static(
             Cond::new(ActivationSamplePolicy::Uniform)
                 .gt(|p| {
-                    if !is_sorted_by_start(&p.course.straights) {
-                        return Err(ConditionError::Invalid(
-                            "course straights must be sorted by start",
-                        ));
-                    }
-                    let Some(last_straight) = p.course.straights.last() else {
+                    let Some(bounds) = last_straight_bounds(p.course)? else {
                         return pass(RegionList::new());
                     };
-                    let bounds = Region::new(last_straight.start, last_straight.end);
                     pass(p.regions.rmap(move |r| r.intersect(&bounds)))
                 })
                 .build(),
@@ -1237,19 +1242,20 @@ pub fn build_catalog() -> ConditionCatalog {
                 if p.arg != 1 {
                     return Err(ConditionError::Invalid("must be is_last_straight==1"));
                 }
-                if !is_sorted_by_start(&p.course.straights) {
-                    return Err(ConditionError::Invalid(
-                        "course straights must be sorted by start",
-                    ));
-                }
-                let Some(last_straight) = p.course.straights.last() else {
+                let Some(bounds) = last_straight_bounds(p.course)? else {
                     return pass(RegionList::new());
                 };
-                let bounds = Region::new(last_straight.start, last_straight.end);
                 pass(p.regions.rmap(move |r| r.intersect(&bounds)))
             })
             .build(),
     );
+    // `_onetime` marks a skill that may proc once, not a narrower window: the
+    // game evaluates a zone condition every frame while the runner is inside it,
+    // and the cooldown is what stops a second proc. The TypeScript port instead
+    // pinned the trigger to the straight's first 10 m, which left every skill
+    // that pairs this with an order or gap gate (Eternal Encompassing Shine,
+    // Spooky Scary Happy) testing those gates only as the runner *entered* the
+    // straight — so a late surger still 6th there never fired them at all.
     add(
         "is_last_straight_onetime",
         immediate()
@@ -1259,16 +1265,10 @@ pub fn build_catalog() -> ConditionCatalog {
                         "must be is_last_straight_onetime==1",
                     ));
                 }
-                if !is_sorted_by_start(&p.course.straights) {
-                    return Err(ConditionError::Invalid(
-                        "course straights must be sorted by start",
-                    ));
-                }
-                let Some(last_straight) = p.course.straights.last() else {
+                let Some(bounds) = last_straight_bounds(p.course)? else {
                     return pass(RegionList::new());
                 };
-                let trigger = Region::new(last_straight.start, last_straight.start + 10.0);
-                pass(p.regions.rmap(move |r| r.intersect(&trigger)))
+                pass(p.regions.rmap(move |r| r.intersect(&bounds)))
             })
             .build(),
     );
@@ -1664,7 +1664,13 @@ pub fn build_catalog() -> ConditionCatalog {
     );
     add(
         "running_style_equal_popularity_one",
-        dynamic_or_static(noop_immediate(), "running_style_equal_popularity_one"),
+        value_filter_or_noop(|p| {
+            // The favourite is whoever the caller ranked first (`popularity: 1`),
+            // never a gate number. No ranked field means no constraint, like
+            // the `popularity` token.
+            let favorite = p.extra.favorite_strategy?;
+            Some(bool_num(strategy_matches(p.runner.strategy, favorite)))
+        }),
     );
     add(
         "running_style_temptation_count_nige",
@@ -2182,7 +2188,7 @@ mod tests {
     use crate::shared_kernel::language::{
         Grade, GroundCondition, Mood, Orientation, Season, Surface, TimeOfDay, Weather,
     };
-    use crate::shared_kernel::params::{PhaseOrderRanges, RaceParameters, StatLine};
+    use crate::shared_kernel::params::{OrderTrajectory, RaceParameters, StatLine};
     use crate::skills::condition::dynamic::RunnerView;
     use crate::skills::condition::language::ConditionParser;
     use crate::skills::condition::{ApplyParams, SkillEvalRunner};
@@ -2305,9 +2311,11 @@ mod tests {
             time_of_day: TimeOfDay::Midday,
             grade: Grade::G1,
             num_umas: Some(9),
-            order_ranges: Some([(1, 9); 4]),
+            order_rate_ranges: Some([(0, 100); 4]),
+            sampled_order_trajectory: None,
             skill_id: None,
             strategy_counts: None,
+            favorite_strategy: None,
             common_skills: None,
         }
     }
@@ -2338,7 +2346,11 @@ mod tests {
         .expect("apply")
     }
 
-    fn apply_bands(condition: &str, distance: f64, bands: Option<PhaseOrderRanges>) -> RegionList {
+    fn apply_trajectory(
+        condition: &str,
+        distance: f64,
+        trajectory: Option<OrderTrajectory>,
+    ) -> RegionList {
         let catalog = build_catalog();
         let parser = ConditionParser::new(&catalog);
         let op = parser.parse(condition).expect("parse");
@@ -2346,7 +2358,7 @@ mod tests {
         course.distance = distance;
         let runner = runner();
         let mut extra = params();
-        extra.order_ranges = bands;
+        extra.sampled_order_trajectory = trajectory;
         let regions = whole_course(&course);
         let (out, _) = op
             .apply(&ApplyParams {
@@ -2361,10 +2373,10 @@ mod tests {
     }
 
     #[test]
-    fn bands_are_judged_against_the_assumed_field_not_the_vacuum_field() {
-        // A vacuum run holds one runner. Judging a nine-runner band against
-        // that field rejects it as invalid and kills the whole batch, so the
-        // assumed size has to reach the resolver.
+    fn the_order_trajectory_is_judged_against_the_assumed_field() {
+        // A vacuum run holds one runner while the assumption describes nine, so
+        // the assumed size has to reach the resolver. A one-runner field can only
+        // ever be 1st, so a trajectory drawn for it never reaches 3rd.
         let catalog = build_catalog();
         let parser = ConditionParser::new(&catalog);
         let op = parser.parse("order>=3").expect("parse");
@@ -2372,9 +2384,9 @@ mod tests {
         course.distance = 2000.0;
         let runner = runner();
 
-        let apply = |num_umas: u32| {
+        let apply = |num_umas: u32, trajectory| {
             let mut extra = params();
-            extra.order_ranges = Some([(1, 1), (1, 1), (3, 4), (1, 1)]);
+            extra.sampled_order_trajectory = Some(trajectory);
             extra.num_umas = Some(num_umas);
             op.apply(&ApplyParams {
                 regions: whole_course(&course),
@@ -2383,67 +2395,80 @@ mod tests {
                 extra: &extra,
                 resolution: ConditionResolution::Static,
             })
+            .expect("apply")
         };
 
-        assert!(apply(1).is_err());
-        assert!(apply(9).is_ok());
+        assert!(apply(1, [1, 1, 1, 1, 1]).0.is_empty());
+        assert!(!apply(9, [1, 1, 3, 1, 1]).0.is_empty());
     }
 
     #[test]
-    fn order_neq_asks_whether_the_band_permits_the_inequality() {
-        // A band wide enough to hold another position satisfies `order != 3`;
-        // only a band pinned to exactly 3rd cannot.
-        let wide = apply_bands("order!=3", 2000.0, Some([(1, 9); 4]));
-        assert_eq!(wide.0.len(), 1);
-        assert_eq!(wide.0[0].start, 0.0);
-        assert_eq!(wide.0[0].end, 2000.0);
+    fn order_neq_asks_whether_the_trajectory_ever_leaves_the_position() {
+        // Any stretch spent off 3rd satisfies `order != 3`; only a runner pinned
+        // to 3rd the whole way cannot.
+        let varying = apply_trajectory("order!=3", 2000.0, Some([1, 1, 3, 1, 1]));
+        assert!(!varying.0.is_empty());
 
-        let pinned = apply_bands("order!=3", 2000.0, Some([(3, 3); 4]));
-        assert!(pinned.0.is_empty());
+        let pinned = apply_trajectory("order!=3", 2000.0, Some([3, 3, 3, 3, 3]));
+        assert!(pinned.0.is_empty(), "{:?}", pinned.0);
 
-        let pinned_elsewhere = apply_bands("order!=3", 2000.0, Some([(5, 5); 4]));
-        assert_eq!(pinned_elsewhere.0.len(), 1);
+        let elsewhere = apply_trajectory("order!=3", 2000.0, Some([5, 5, 5, 5, 5]));
+        assert_eq!(elsewhere.0, vec![Region::new(0.0, 2000.0)]);
     }
 
     #[test]
-    fn order_gte_confines_to_the_phases_whose_band_reaches_it() {
-        // Budding Blossom: a front runner sitting 1st all race but 3rd-4th in
-        // late race can still satisfy `order>=3`, but only there.
-        let regions = apply_bands("order>=3", 2000.0, Some([(1, 1), (1, 1), (3, 4), (1, 1)]));
-        assert!(!regions.0.is_empty());
-        let (lo, hi) = (
-            phase_start(2000.0, Phase::LateRace),
-            phase_end(2000.0, Phase::LateRace),
-        );
+    fn order_gte_confines_to_the_stretch_the_trajectory_reaches_it() {
+        // A front runner sitting 1st all race but 3rd entering late race can still
+        // satisfy `order>=3`, but only while it climbs into 3rd and back out.
+        let regions = apply_trajectory("order>=3", 2000.0, Some([1, 1, 3, 1, 1]));
+        assert_eq!(regions.0.len(), 1, "{:?}", regions.0);
+
+        let start = phase_start(2000.0, Phase::LateRace);
+        let first = regions.0[0];
+        // It reaches 3rd before the phase boundary (the climb starts in mid race)
+        // and has left 3rd well before the late phase ends.
+        assert!(first.start < start, "{:?}", first);
+        assert!(first.end > start, "{:?}", first);
         assert!(
-            regions.iter().all(|r| r.start >= lo && r.end <= hi),
-            "regions escaped late race: {:?}",
-            regions.0
+            first.end < phase_end(2000.0, Phase::LateRace) - ORDER_SCAN_STEP_METERS,
+            "a passing runner must not hold the position to the end of the phase: {:?}",
+            first
         );
     }
 
     #[test]
-    fn order_gte_is_unconstrained_without_bands() {
-        let regions = apply_bands("order>=3", 2000.0, None);
+    fn order_gte_is_unconstrained_without_a_trajectory() {
+        let regions = apply_trajectory("order>=3", 2000.0, None);
         assert_eq!(regions.0, vec![Region::new(0.0, 2000.0)]);
     }
 
     #[test]
-    fn order_gte_is_empty_when_no_band_reaches_it() {
-        let regions = apply_bands("order>=3", 2000.0, Some([(1, 1); 4]));
+    fn order_gte_is_empty_when_the_trajectory_never_reaches_it() {
+        let regions = apply_trajectory("order>=3", 2000.0, Some([1, 1, 1, 1, 1]));
         assert!(regions.0.is_empty(), "{:?}", regions.0);
     }
 
     #[test]
-    fn order_rate_in_continue_stops_at_the_first_failing_phase() {
-        // num_umas 9, so in40 -> top 4. Early race sits 6th, so the condition
-        // has already been broken by the time late race gets back inside 4th.
-        let regions = apply_bands(
-            "order_rate_in40_continue==1",
-            2000.0,
-            Some([(6, 6), (1, 1), (1, 1), (1, 1)]),
-        );
+    fn order_rate_in_continue_stops_at_the_first_place_the_band_broke() {
+        // num_umas 9, so in40 -> top 4. The runner starts 6th, so the condition has
+        // already been broken by the time it climbs inside 4th.
+        let regions =
+            apply_trajectory("order_rate_in40_continue==1", 2000.0, Some([6, 1, 1, 1, 1]));
         assert!(regions.0.is_empty(), "{:?}", regions.0);
+
+        // Holding the band from the start keeps it alive.
+        let held = apply_trajectory("order_rate_in40_continue==1", 2000.0, Some([4, 4, 4, 4, 4]));
+        assert!(!held.0.is_empty());
+    }
+
+    #[test]
+    fn order_rate_out_continue_includes_the_place_the_rate_rounds_to() {
+        // num_umas 9, so out70 -> 6th or worse.
+        let sixth = apply_trajectory("order_rate_out70_continue==1", 2000.0, Some([6; 5]));
+        assert_eq!(sixth.0, vec![Region::new(0.0, 2000.0)]);
+
+        let fifth = apply_trajectory("order_rate_out70_continue==1", 2000.0, Some([5; 5]));
+        assert!(fifth.0.is_empty(), "{:?}", fifth.0);
     }
 
     #[test]
@@ -2463,6 +2488,26 @@ mod tests {
         assert!(cond.is_none());
         // phase 2 starts at 2/3 of the race = 1600.
         assert_eq!(regions.0, vec![Region::new(1600.0, 2400.0)]);
+    }
+
+    #[test]
+    fn last_straight_onetime_is_the_whole_last_straight() {
+        // The `onetime` suffix is a once-per-race promise, which the skill's
+        // cooldown enforces; it is not a narrower window. Pinning the trigger to
+        // the straight's first 10 m is what stopped Eternal Encompassing Shine
+        // (order 2-5, gap <= 5 m) from ever firing for a late surger still 6th
+        // at the straight mouth.
+        let (onetime, _) = apply("is_last_straight_onetime==1");
+        assert_eq!(onetime.0, vec![Region::new(2200.0, 2400.0)]);
+
+        let (zone, _) = apply("is_last_straight==1");
+        assert_eq!(onetime.0, zone.0);
+
+        // A gate that can only open mid-straight must not shrink the window, or
+        // the trigger would never reach the frames where it passes.
+        let (gated, cond) = apply("is_last_straight_onetime==1&order_rate<=40");
+        assert!(cond.is_some(), "order_rate stays a live predicate");
+        assert_eq!(gated.0, vec![Region::new(2200.0, 2400.0)]);
     }
 
     #[test]
@@ -2522,6 +2567,40 @@ mod tests {
         // Unknown popularity (0, e.g. mob runners) is treated as no constraint.
         let (unknown, _) = apply_pop("popularity<=3", 0);
         assert_eq!(unknown.0, whole_course(&course()).0);
+    }
+
+    #[test]
+    fn equal_popularity_one_compares_with_the_favorite() {
+        let regions_for = |favorite_strategy: Option<Strategy>| {
+            let catalog = build_catalog();
+            let parser = ConditionParser::new(&catalog);
+            let op = parser
+                .parse("running_style_equal_popularity_one==1")
+                .expect("parse");
+            let course = course();
+            let mut runner = runner();
+            runner.strategy = Strategy::PaceChaser;
+            let extra = RaceParameters {
+                favorite_strategy,
+                ..params()
+            };
+            op.apply(&ApplyParams {
+                regions: whole_course(&course),
+                course: &course,
+                runner: &runner,
+                extra: &extra,
+                resolution: ConditionResolution::Dynamic,
+            })
+            .expect("apply")
+            .0
+        };
+        assert_eq!(
+            regions_for(Some(Strategy::PaceChaser)).0,
+            whole_course(&course()).0
+        );
+        assert!(regions_for(Some(Strategy::EndCloser)).0.is_empty());
+        // No ranked field: no constraint, like `popularity`.
+        assert_eq!(regions_for(None).0, whole_course(&course()).0);
     }
 
     #[test]

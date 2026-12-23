@@ -202,7 +202,9 @@ impl Runner {
     /// `Direct` (value usage `None` or `1`), so the stored modifier is the whole
     /// contribution and this consumes no RNG.
     fn rushed_roll_wit(&self) -> f64 {
-        self.adjusted_stats.wit + self.pending_gate_modifiers(SkillType::WisdomUp)
+        self.adjusted_stats.wit
+            + self.pending_gate_modifiers(SkillType::WisdomUp)
+            + self.pending_gate_modifiers(SkillType::AllStatsUp)
     }
 
     /// Modifiers of `effect_type` carried by pending skills that would already
@@ -470,8 +472,8 @@ impl Runner {
             }
             return;
         }
-        // No strategy exclusion: canon (docs/race-mechanics/ "Dueling")
-        // gates only on final straight, proximity, placement, and HP. Front
+        // No strategy exclusion: canon (docs/race-mechanics/chapters/15-short-mechanics.md
+        // "Dueling") gates only on final straight, proximity, placement, and HP. Front
         // runners that fall back into the pack can duel; the per-strategy
         // `DuelingRates` (front_runner/runaway arms) govern the artificial path.
         if self.health_policy.health_ratio_remaining() < 0.15
@@ -856,6 +858,7 @@ mod tests {
     fn rushed_chance_reads_final_wit_and_type_29_adjustment() {
         use crate::shared_kernel::ids::SkillId;
         use crate::shared_kernel::region::Region;
+        use crate::skills::duration_scaling::DurationScalingPolicy;
         use crate::skills::effect::{SkillRarity, SkillTarget, SkillType};
         use crate::skills::model::{PendingSkill, SkillEffectSpec};
         use crate::skills::value_scaling::ValueScalingPolicy;
@@ -878,7 +881,10 @@ mod tests {
                     base_duration: -1.0,
                     modifier: 60.0,
                     value_scaling: ValueScalingPolicy::Direct,
+                    value_usage: None,
+                    pre_applied_multiplier: None,
                     value_level_usage: Some(1),
+                    target_details: None,
                 },
                 SkillEffectSpec {
                     target: SkillTarget::SelfTarget,
@@ -886,13 +892,18 @@ mod tests {
                     base_duration: -1.0,
                     modifier: -3.0,
                     value_scaling: ValueScalingPolicy::Direct,
+                    value_usage: None,
+                    pre_applied_multiplier: None,
                     value_level_usage: Some(1),
+                    target_details: None,
                 },
             ],
             extra_condition: None,
+            precondition: None,
             target_strategy: None,
             forced: false,
             cooldown: None,
+            duration_scaling: DurationScalingPolicy::Direct,
         });
 
         // Both effects belong to the runner's own gate skill, so the roll reads
@@ -910,6 +921,7 @@ mod tests {
     fn rushed_roll_ignores_pending_wisdom_up_that_fires_later() {
         use crate::shared_kernel::ids::SkillId;
         use crate::shared_kernel::region::Region;
+        use crate::skills::duration_scaling::DurationScalingPolicy;
         use crate::skills::effect::{SkillRarity, SkillTarget, SkillType};
         use crate::skills::model::{PendingSkill, SkillEffectSpec};
         use crate::skills::value_scaling::ValueScalingPolicy;
@@ -928,12 +940,17 @@ mod tests {
                 base_duration: -1.0,
                 modifier: 60.0,
                 value_scaling: ValueScalingPolicy::Direct,
+                value_usage: None,
+                pre_applied_multiplier: None,
                 value_level_usage: None,
+                target_details: None,
             }],
             extra_condition: None,
+            precondition: None,
             target_strategy: None,
             forced: false,
             cooldown: None,
+            duration_scaling: DurationScalingPolicy::Direct,
         });
         assert!(
             (r.rushed_roll_wit() - gate_only).abs() < 1e-12,

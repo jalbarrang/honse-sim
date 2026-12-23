@@ -28,12 +28,38 @@ use honse_sim::vacuum::{
     run_paired_compare_rounds, run_position_compare,
 };
 
+pub mod regions;
+
 use crate::dto::{
     WasmCompareParams, WasmContestedCompareParams, WasmFinishEntry, WasmPairedCompareParams,
     WasmRaceReplayParams, WasmRaceSimParams, WasmSkillRankData, WasmSkillRankParams,
     WasmStaminaBudget, WasmStaminaBudgetParams,
 };
 use crate::observer::JsObserver;
+
+thread_local! {
+    /// The last panic's message, kept for JS to read after the trap.
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Install the panic hook when the module initializes.
+///
+/// A panic compiles to a wasm `unreachable` trap, so JS only sees
+/// `RuntimeError: unreachable` and the message is lost. The hook keeps it for
+/// [`last_panic_message`] to hand back.
+#[wasm_bindgen(start)]
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        LAST_PANIC.with(|slot| *slot.borrow_mut() = Some(info.to_string()));
+    }));
+}
+
+/// Take the last panic's message (location and text), if one happened since
+/// the previous call.
+#[wasm_bindgen(js_name = lastPanicMessage)]
+pub fn last_panic_message() -> Option<String> {
+    LAST_PANIC.with(|slot| slot.borrow_mut().take())
+}
 
 /// Deserialize a JS value into a typed DTO.
 fn from_js<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, JsError> {

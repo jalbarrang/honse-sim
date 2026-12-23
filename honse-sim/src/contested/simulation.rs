@@ -402,6 +402,7 @@ mod tests {
             mood: Mood::Normal,
             strategy,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,
@@ -608,6 +609,7 @@ mod tests {
             level: 1,
             alternatives: vec![SkillAlternative {
                 base_duration: 30000.0,
+                base_duration_usage: None,
                 cooldown_time: None,
                 condition: "distance_rate_after_random==50".to_owned(),
                 precondition: None,
@@ -618,6 +620,7 @@ mod tests {
                     value_usage: None,
                     value_level_usage: None,
                     pre_applied_multiplier: None,
+                    target_details: None,
                 }],
             }],
         }

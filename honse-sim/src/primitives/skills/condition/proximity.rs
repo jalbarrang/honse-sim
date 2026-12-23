@@ -4,24 +4,17 @@
 //! runners (ahead, behind, in adjacent lanes) using the snapshots exposed by
 //! [`RunnerView`].
 
+use crate::race_support::in_vision_cone;
 use crate::skills::condition::dynamic::{
-    bool_num, compare, register_dynamic_condition, DynamicCondition, RunnerSnapshot, RunnerView,
+    bool_num, compare, held_for, register_dynamic_condition, DynamicCondition, RunnerSnapshot,
+    RunnerView,
 };
+use crate::skills::condition::timers::TimedState;
 
 const NEAR_DISTANCE_METERS: f64 = 3.0;
 const BASHIN_METERS: f64 = 2.5;
 const NEAR_COUNT_LANE_MULTIPLIER: f64 = 3.0;
 const SURROUNDED_LANE_MULTIPLIER: f64 = 1.0;
-const NEAR_LANE_TIME_LANE_MULTIPLIER: f64 = 1.0;
-const VISIBLE_DISTANCE_METERS: f64 = 20.0;
-const VISIBLE_LANE_MULTIPLIER: f64 = 11.5;
-
-/// Which side relative to the observing runner a predicate considers.
-#[derive(Clone, Copy)]
-enum Direction {
-    Behind,
-    Infront,
-}
 
 fn lane_threshold(runner: &dyn RunnerView, multiplier: f64) -> f64 {
     runner.horse_lane() * multiplier
@@ -73,27 +66,6 @@ fn nearest_runner_infront(runner: &dyn RunnerView) -> Option<RunnerSnapshot> {
         }
     }
     nearest
-}
-
-fn has_near_lane_runner(runner: &dyn RunnerView, direction: Direction) -> bool {
-    let threshold = lane_threshold(runner, NEAR_LANE_TIME_LANE_MULTIPLIER);
-    runner.other_snapshots().iter().any(|snapshot| {
-        let in_direction = match direction {
-            Direction::Behind => is_behind_of(runner, snapshot),
-            Direction::Infront => is_ahead_of(runner, snapshot),
-        };
-        in_direction
-            && within_distance(runner, snapshot, NEAR_DISTANCE_METERS)
-            && within_lane(runner, snapshot, threshold)
-    })
-}
-
-fn near_lane_time(runner: &dyn RunnerView, direction: Direction) -> f64 {
-    if has_near_lane_runner(runner, direction) {
-        runner.accumulate_time()
-    } else {
-        0.0
-    }
 }
 
 /// Register every proximity dynamic condition.
@@ -171,32 +143,42 @@ pub fn register_proximity_conditions() {
         })
     });
 
-    register_dynamic_condition("behind_near_lane_time", |arg, cmp| {
+    // Whether the next runner behind sits closer to the inner fence.
+    register_dynamic_condition("is_behind_in", |arg, cmp| {
         DynamicCondition::new(move |r| {
-            compare(near_lane_time(r, Direction::Behind), arg as f64, cmp)
+            let behind_is_inside = nearest_runner_behind(r)
+                .is_some_and(|behind| behind.current_lane < r.current_lane());
+            compare(bool_num(behind_is_inside), arg as f64, cmp)
         })
+    });
+
+    register_dynamic_condition("behind_near_lane_time", |arg, cmp| {
+        held_for(TimedState::NearBehind, arg, cmp)
     });
     register_dynamic_condition("behind_near_lane_time_set1", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(near_lane_time(r, Direction::Behind), arg as f64, cmp)
-        })
+        held_for(TimedState::NearBehindSet1, arg, cmp)
     });
     register_dynamic_condition("infront_near_lane_time", |arg, cmp| {
-        DynamicCondition::new(move |r| {
-            compare(near_lane_time(r, Direction::Infront), arg as f64, cmp)
-        })
+        held_for(TimedState::NearInfront, arg, cmp)
     });
 
     register_dynamic_condition("visiblehorse", |arg, cmp| {
         DynamicCondition::new(move |r| {
-            let threshold = lane_threshold(r, VISIBLE_LANE_MULTIPLIER);
+            // The same cone the gaze debuffs target through — docs/
+            // race-mechanics/chapters/07-lane.md § Vision. It was a constant
+            // 11.5 HL window before vision skills were modeled; reading the
+            // runner's live visible distance is what makes Clairvoyance and
+            // Illusionist move this count.
             let count = r
                 .other_snapshots()
                 .iter()
                 .filter(|s| {
-                    let longitudinal = s.position - r.position();
-                    (0.0..=VISIBLE_DISTANCE_METERS).contains(&longitudinal)
-                        && within_lane(r, s, threshold)
+                    in_vision_cone(
+                        s.position - r.position(),
+                        s.current_lane - r.current_lane(),
+                        r.horse_lane(),
+                        r.visible_distance(),
+                    )
                 })
                 .count();
             compare(count as f64, arg as f64, cmp)
@@ -214,7 +196,6 @@ mod tests {
     struct TestRunner {
         position: f64,
         current_lane: f64,
-        accumulate_time: f64,
         snapshots: Vec<RunnerSnapshot>,
     }
 
@@ -227,9 +208,6 @@ mod tests {
         }
         fn horse_lane(&self) -> f64 {
             1.0
-        }
-        fn accumulate_time(&self) -> f64 {
-            self.accumulate_time
         }
         fn other_snapshots(&self) -> &[RunnerSnapshot] {
             &self.snapshots
@@ -309,25 +287,17 @@ mod tests {
     }
 
     #[test]
-    fn infront_near_lane_time_uses_elapsed_time() {
+    fn is_behind_in_reads_the_lane_of_the_next_runner_behind() {
         register_proximity_conditions();
-        let factory = get_dynamic_condition("infront_near_lane_time").expect("registered");
-        let cond = factory(1, CmpKind::Gte);
-
-        let near = TestRunner {
+        let cond = get_dynamic_condition("is_behind_in").expect("registered")(1, CmpKind::Eq);
+        let with = |snapshots| TestRunner {
             position: 100.0,
-            accumulate_time: 3.0,
-            snapshots: vec![snap(102.0, 0.0)],
-            ..Default::default()
+            current_lane: 2.0,
+            snapshots,
         };
-        assert!(cond.eval(&near));
-
-        let far = TestRunner {
-            position: 100.0,
-            accumulate_time: 3.0,
-            snapshots: vec![snap(102.0, 5.0)],
-            ..Default::default()
-        };
-        assert!(!cond.eval(&far));
+        assert!(cond.eval(&with(vec![snap(98.0, 1.0), snap(90.0, 5.0)])));
+        assert!(!cond.eval(&with(vec![snap(98.0, 5.0), snap(90.0, 1.0)])));
+        // Runners ahead never count, and nobody behind means no.
+        assert!(!cond.eval(&with(vec![snap(102.0, 1.0)])));
     }
 }

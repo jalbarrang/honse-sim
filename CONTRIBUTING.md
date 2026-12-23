@@ -18,7 +18,8 @@ External code contributions require a project-approved contributor agreement tha
 | `honse-sim/src/contested/` | Live-field orchestration and race telemetry. |
 | `honse-sim/src/vacuum/` | Synthetic comparison orchestration. |
 | `honse-sim-wasm/` | Serde and `wasm-bindgen` boundary. |
-| `docs/race-mechanics/` | Mechanics reference: chapters, Global distillation, archive. |
+| `docs/race-mechanics/` | Vendored mechanics reference: chapter book plus the Global lookup spec. |
+| `docs/triage-ledger.md` | What this repository decides about a mechanic, with evidence. |
 | `scripts/` | Quality, package, release-validation, and Git hook scripts. |
 
 The `honse-sim` package is the only crates.io package. Keep its shared kernel independent of engine orchestration. Keep `honse-sim-wasm` configured with `publish = false`.
@@ -48,11 +49,11 @@ Run the full local gate before you push.
 
 ## Mechanics changes
 
-Read [`docs/race-mechanics/`](docs/race-mechanics/) and [`docs/race-mechanics/GLOBAL.md`](docs/race-mechanics/GLOBAL.md) before you change race behavior.
+Read [`docs/race-mechanics/GLOBAL.md`](docs/race-mechanics/GLOBAL.md) and the relevant chapter under [`docs/race-mechanics/chapters/`](docs/race-mechanics/chapters/) before you change race behavior.
 
 Add or update tests for each mechanics change. Use deterministic seeds and assert the domain result, not incidental log text.
 
-Update the mechanics documentation in the same change when new evidence changes a formula or rule. Cite the source and mark assumptions explicitly.
+Update the triage ledger in the same change when new evidence changes a formula or rule. Cite the source and mark assumptions explicitly; the `race-mechanics/` tree is upstream and re-synced wholesale.
 
 The contested engine must build inputs from one immutable field snapshot per tick. Each round must depend only on its inputs and seed. Reset reusable state in `prepare_round`.
 

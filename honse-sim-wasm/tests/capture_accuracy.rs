@@ -6,7 +6,7 @@
 //! gate and start delay) plus the replay the server handed the client. A
 //! downstream exports them with `pnpm run race:fixture` in torena-hub.
 //!
-//! Two runs per fixture, each over `ACCURACY_SAMPLES` seeds (default 8; raise
+//! Two runs per fixture, each over `ACCURACY_SAMPLES` seeds (default 40; raise
 //! it when investigating one race, `ACCURACY_FIXTURE=<substring>` narrows the
 //! set):
 //!
@@ -41,7 +41,7 @@ use uma_sim_wasm::dto::{WasmForcedRegion, WasmRaceSimParams};
 const TICK_SECONDS: f64 = 1.0 / 15.0;
 /// `SimulateEventType.SKILL` in both the game replay and `RaceReplay`.
 const EVENT_SKILL: i8 = 3;
-const DEFAULT_SAMPLES: usize = 8;
+const DEFAULT_SAMPLES: usize = 40;
 /// Slack on the regression gate, so float noise across platforms never trips it.
 const FINISH_TIME_TOLERANCE: f64 = 0.02;
 const TRAJECTORY_TOLERANCE: f64 = 0.25;

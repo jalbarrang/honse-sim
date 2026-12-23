@@ -27,9 +27,11 @@ use std::collections::{HashMap, HashSet};
 use crate::shared_kernel::ids::{RunnerId, SkillId};
 use crate::shared_kernel::language::{DistanceType, Mood, Phase, Strategy};
 use crate::shared_kernel::math::Timer;
-use crate::shared_kernel::params::StatLine;
+use crate::shared_kernel::params::{OrderTrajectory, StatLine};
 use crate::shared_kernel::rng::Prng;
 use crate::skills::condition::approximate::ApproximateCondition;
+use crate::skills::condition::timers::ConditionTimers;
+use crate::skills::condition::ConditionResolution;
 use crate::skills::effect::{PositionKeepState, SkillTarget, SkillType};
 use crate::skills::model::{
     ActiveSkill, ActiveTargetedSkill, PendingSkill, PendingTargetedSkill, Skill, SkillTrigger,
@@ -123,6 +125,9 @@ pub struct Runner {
     /// Static for the race; read by the `popularity` skill condition under the
     /// contested resolution only (vacuum ignores it).
     pub popularity: i64,
+    /// Career fan count. Static for the race; read by the value scaling of
+    /// effects whose `ability_value_usage` is 12 (career fans).
+    pub fans: Option<u32>,
     /// CM/LoH team grouping (1-based). `None` = no team. Read by the external
     /// debuff coordinator: teammates are excluded from debuff effects.
     pub team: Option<i32>,
@@ -278,6 +283,8 @@ pub struct Runner {
     pub is_side_blocked: bool,
     /// Runner blocking this one in front this tick, if known.
     pub front_blocker: Option<RunnerId>,
+    /// Gap in metres to that blocker, when the field found one.
+    pub front_block_gap: Option<f64>,
     /// Whether this runner is overtaking this tick (telemetry).
     pub is_overtaking: bool,
     /// Which target-lane rule set is in force (live field only).
@@ -300,6 +307,32 @@ pub struct Runner {
     pub order_min_since_grace: Option<i64>,
     /// Worst (highest) finishing order held since the `*_continue` grace period.
     pub order_max_since_grace: Option<i64>,
+
+    /// Unbroken runs of the field states `*_time` conditions measure. Folded
+    /// once per tick by the contested engine; idle in a synthetic field.
+    pub condition_timers: ConditionTimers,
+
+    // --- overtakes per region (`change_order_up_*` conditions) ---
+    /// Runners passed in each race phase, indexed by `Phase::index()`.
+    ///
+    /// The game's `change_order_up_*` conditions ask *how many* places a runner
+    /// made up in a stretch of the race, not whether she is gaining this
+    /// instant, so the count has to be accumulated. Kept per phase rather than
+    /// per condition token so a token for a phase the data gains later already
+    /// has its number: `change_order_up_middle` reads the mid entry,
+    /// `change_order_up_end_after` sums late + last spurt.
+    ///
+    /// Folded once per tick by `observe_overtakes`.
+    pub overtakes_by_phase: [i64; 4],
+    /// Runners passed since the final corner began, for
+    /// `change_order_up_finalcorner_after`.
+    ///
+    /// Not a phase: the final corner starts inside the late race, so this is a
+    /// distance boundary and is counted separately.
+    pub overtakes_final_corner: i64,
+    /// Runners passed on any corner from the late race on, for Firelight's
+    /// value scaling (usage 11). A corner pass in the last spurt counts too.
+    pub overtakes_late_corner: i64,
 
     // --- hills ---
     /// Resolved hill segments (sorted by start).
@@ -468,6 +501,11 @@ pub struct Runner {
     pub change_lane_skills_active: Vec<ActiveSkill>,
     /// Active self acceleration effects.
     pub acceleration_skills_active: Vec<ActiveSkill>,
+    /// Active self vision effects (effect type 8), held in metres of visible
+    /// distance relative to the 20 m base.
+    pub visible_distance_skills_active: Vec<ActiveSkill>,
+    /// Vision granted for the whole race, in metres (the Savvy skills).
+    pub permanent_visible_distance: f64,
     /// Active targeted target-speed effects.
     pub targeted_target_speed_active: Vec<ActiveTargetedSkill>,
     /// Active targeted current-speed effects.
@@ -478,6 +516,14 @@ pub struct Runner {
     pub targeted_lane_movement_skills_active: Vec<ActiveTargetedSkill>,
     /// Active targeted change-lane effects.
     pub targeted_change_lane_skills_active: Vec<ActiveTargetedSkill>,
+    /// Active targeted vision effects received from another runner.
+    pub targeted_visible_distance_active: Vec<ActiveTargetedSkill>,
+
+    /// How this round's engine resolves conditions, set in `on_prepare`. Value
+    /// scaling reads it too: under [`ConditionResolution::Static`] (vacuum) the
+    /// field is synthetic, so field-dependent value bonuses (usage 19) assume
+    /// their best tier instead of the synthetic gap.
+    pub condition_resolution: ConditionResolution,
 
     // --- skill activation tracking ---
     /// Total skills activated this round.
@@ -522,6 +568,14 @@ pub struct Runner {
     /// which `on_prepare` resets or leaves untouched each round — so rebuilding
     /// it per round was pure overhead that scaled with the runner's skill count.
     pub compiled_skill_triggers: Option<Vec<SkillTrigger>>,
+    /// The assumed order bands `compiled_skill_triggers` was built against.
+    ///
+    /// Vacuum rounds draw one position per phase from those bands, so the bands
+    /// are part of the trigger cache's context after all: a round whose draw
+    /// differs must rebuild, or the first round's draw would decide every later
+    /// round's order conditions. Contested rounds supply no bands, so this stays
+    /// `None` and the cache never invalidates there.
+    pub compiled_order_ranges: Option<OrderTrajectory>,
     /// Pending targeted skills awaiting their trigger.
     pub pending_targeted_skills: Vec<PendingTargetedSkill>,
     /// Skill ids flagged for removal next activation pass.
@@ -601,9 +655,11 @@ pub mod test_support {
             time_of_day: TimeOfDay::Midday,
             grade: Grade::G1,
             num_umas: Some(9),
-            order_ranges: None,
+            order_rate_ranges: None,
+            sampled_order_trajectory: None,
             skill_id: None,
             strategy_counts: None,
+            favorite_strategy: None,
             common_skills: None,
         }
     }
@@ -648,6 +704,7 @@ pub mod test_support {
             mood: Mood::Normal,
             strategy,
             popularity: 0,
+            fans: None,
             team: None,
             aptitudes: RunnerAptitudes {
                 distance: Aptitude::A,

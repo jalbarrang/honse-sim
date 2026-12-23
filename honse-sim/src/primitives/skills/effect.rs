@@ -26,6 +26,8 @@ pub enum SkillType {
     WisdomUp = 5,
     /// Changes the runner's position-keep strategy.
     ChangeStrategy = 6,
+    /// Widens or narrows the runner's field of view, in metres, for its duration.
+    VisibleDistance = 8,
     /// Modifies the runner's HP (heal or stamina drain).
     Recovery = 9,
     /// Multiplies the runner's starting delay.
@@ -46,6 +48,9 @@ pub enum SkillType {
     RushedChance = 29,
     /// Increases acceleration toward top speed.
     Accel = 31,
+    /// Raises all five stats by the same amount (evolved Concentration:
+    /// Perfect Boost `102602211`, Perfect ♪ Order Up! `103102111`).
+    AllStatsUp = 32,
     /// Triggers when the runner changes lanes.
     ChangeLane = 35,
     /// Activates a random gold skill (Summer Goldship unique).
@@ -97,6 +102,7 @@ impl TryFrom<i32> for SkillType {
             4 => SkillType::GutsUp,
             5 => SkillType::WisdomUp,
             6 => SkillType::ChangeStrategy,
+            8 => SkillType::VisibleDistance,
             9 => SkillType::Recovery,
             10 => SkillType::MultiplyStartDelay,
             13 => SkillType::RushedDuration,
@@ -107,6 +113,7 @@ impl TryFrom<i32> for SkillType {
             28 => SkillType::LaneMovementSpeed,
             29 => SkillType::RushedChance,
             31 => SkillType::Accel,
+            32 => SkillType::AllStatsUp,
             35 => SkillType::ChangeLane,
             37 => SkillType::ActivateRandomGold,
             42 => SkillType::ExtendEvolvedDuration,

@@ -16,7 +16,7 @@
 //! is why it lives in `primitives` rather than in either engine: any consumer of
 //! either engine gets the same numbers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -301,6 +301,9 @@ pub struct LedgerSummary {
     pub recovery_procs: f64,
     /// Max HP for the run.
     pub max_hp: f64,
+    /// What the same ticks would have cost with every status modifier at 1.0.
+    /// `total_spent - running_spent` is the whole multiplier effect, exactly.
+    pub running_spent: f64,
 }
 
 /// Ledger sums plus the number of contributing rounds.
@@ -317,7 +320,7 @@ struct LedgerAccumulator {
 /// The summable numeric fields of a ledger, in the order [`LedgerSummary`]
 /// declares them. The two spurt-decision facts are per-run, not attributions,
 /// and are read as their own sample spreads instead of a batch mean.
-const LEDGER_FIELDS: usize = 12;
+const LEDGER_FIELDS: usize = 13;
 
 impl LedgerAccumulator {
     fn add(&mut self, ledger: &StaminaLedger) {
@@ -334,6 +337,7 @@ impl LedgerAccumulator {
             ledger.total_drained_by_effects,
             f64::from(ledger.recovery_procs),
             ledger.max_hp,
+            ledger.running_spent,
         ]);
     }
 
@@ -374,6 +378,7 @@ impl LedgerAccumulator {
             total_drained_by_effects: field(9),
             recovery_procs: field(10),
             max_hp: field(11),
+            running_spent: field(12),
         })
     }
 }
@@ -385,15 +390,27 @@ pub struct SkillActivationSummary {
     /// Share of samples the skill fired in, as a percentage.
     pub rate: f64,
     /// Median distance of the first activation, in metres.
-    pub median_start: f64,
-    /// Median distance the effect covered, in metres.
-    pub median_duration: f64,
+    ///
+    /// Absent when the skill fired without leaving a window on its own runner.
+    /// An opponent-facing debuff puts its effect on the runner it hit, which is
+    /// that runner's telemetry, so the caster reports a rate and nothing else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_start: Option<f64>,
+    /// Median distance the effect covered, in metres. Absent for the same
+    /// reason as [`Self::median_start`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_duration: Option<f64>,
     /// Share of samples (0-1) the skill was active during each
     /// [`ACTIVATION_BIN_METERS`] stretch, indexed from the start line.
     pub occupancy: Vec<f64>,
 }
 
 /// One skill's running tally across the batch.
+///
+/// `samples` is presence, credited once per sample the skill fired in; the
+/// windows (`starts`, `durations`, `bin_hits`) are credited separately from the
+/// effects it landed on its own runner, and are empty for a skill that never
+/// did.
 ///
 /// `bin_hits` counts samples, not activations: a bin is credited once per sample
 /// however many times the skill re-fired inside it, so the counts divide into
@@ -407,13 +424,17 @@ struct ActivationAccumulator {
 }
 
 impl ActivationAccumulator {
-    fn add(&mut self, logs: &[SkillEffectLog]) {
-        if logs.is_empty() {
-            return;
-        }
-
+    /// Credit this sample: the skill fired, whoever the effect landed on.
+    fn mark_fired(&mut self) {
         self.samples += 1;
+    }
 
+    /// Record where the effect ran on the caster.
+    ///
+    /// Optional on top of [`Self::mark_fired`]: a debuff cast on another runner
+    /// leaves no window here, so such a skill keeps its rate and reports no
+    /// start, duration or occupancy instead of a window at zero.
+    fn add_windows(&mut self, logs: &[SkillEffectLog]) {
         // Duration comes from the first activation only: a skill that fires
         // twice has two separate effects, and summing them would report a
         // duration no single proc ever had.
@@ -489,12 +510,9 @@ fn bin_of(distance: f64) -> usize {
     }
 }
 
-/// Median of an unsorted list, or 0 for an empty one.
-fn median_of(values: &[f64]) -> f64 {
-    let Some(distribution) = SampleDistribution::from_values(values.to_vec()) else {
-        return 0.0;
-    };
-    distribution.median
+/// Median of an unsorted list, absent for an empty one.
+fn median_of(values: &[f64]) -> Option<f64> {
+    SampleDistribution::from_values(values.to_vec()).map(|distribution| distribution.median)
 }
 
 /// One runner's half of the batch.
@@ -593,11 +611,29 @@ impl RunnerSummary {
     }
 
     fn record_activations(&mut self, round: &CompareRoundData) {
-        for (skill_id, logs) in &round.skill_activations {
+        // Presence comes from `used_skills`, not from the effect log. A skill is
+        // logged there only when it lands an effect on its own runner, and an
+        // opponent-facing debuff (Intense Gaze, the Hesitant family) lands on
+        // someone else's round entirely — so reading presence off the log alone
+        // reports every debuff the runner owns as never fired.
+        //
+        // Rounds assembled without `used_skills` (hand-built fixtures) fall back
+        // to the log, which is why the union below is per round rather than a
+        // switch between the two sources. It is a set because a cooldown skill
+        // appears once per activation, and the rate counts rounds.
+        let used: BTreeSet<&str> = round.used_skills.iter().map(String::as_str).collect();
+        for &skill_id in &used {
             self.activations
-                .entry(skill_id.clone())
+                .entry(skill_id.to_owned())
                 .or_default()
-                .add(logs);
+                .mark_fired();
+        }
+        for (skill_id, logs) in &round.skill_activations {
+            let accumulator = self.activations.entry(skill_id.clone()).or_default();
+            if !used.contains(skill_id.as_str()) {
+                accumulator.mark_fired();
+            }
+            accumulator.add_windows(logs);
         }
     }
 
@@ -1006,9 +1042,73 @@ mod tests {
         let data = summary.finish();
         let profile = data.uma1.activations.get("200011").unwrap();
         assert_eq!(profile.rate, 100.0);
-        assert_eq!(profile.median_start, 10.0);
-        assert_eq!(profile.median_duration, 50.0);
+        assert_eq!(profile.median_start, Some(10.0));
+        assert_eq!(profile.median_duration, Some(50.0));
         // Bins 0..=2 are covered by 10m..60m; each credited once.
         assert_eq!(profile.occupancy, vec![1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_debuff_cast_on_another_runner_still_counts_as_fired() {
+        // Intense Gaze applies a Current Speed debuff to another runner, so the
+        // only record on the caster's round is the activation itself. Reporting
+        // the rate off the effect log made every such skill read as 0%.
+        let mut summary = CompareSummary::new();
+        let mut round_a = round(1, vec![0.0]);
+        round_a.used_skills = vec!["201512".to_string()];
+        summary.observe(&round_a, &round(2, vec![0.0])).unwrap();
+        summary
+            .observe(&round(1, vec![0.0]), &round(2, vec![0.0]))
+            .unwrap();
+
+        let data = summary.finish();
+        let profile = data.uma1.activations.get("201512").unwrap();
+        assert_eq!(profile.rate, 50.0);
+        // No window landed on the caster, so there is nothing to position.
+        assert_eq!(profile.median_start, None);
+        assert_eq!(profile.median_duration, None);
+        assert!(profile.occupancy.is_empty());
+    }
+
+    #[test]
+    fn a_skill_that_fires_twice_in_a_round_counts_once() {
+        let mut summary = CompareSummary::new();
+        let mut round_a = round(1, vec![0.0]);
+        round_a.used_skills = vec!["200331".to_string(), "200331".to_string()];
+        summary.observe(&round_a, &round(2, vec![0.0])).unwrap();
+
+        assert_eq!(summary.finish().uma1.activations["200331"].rate, 100.0);
+    }
+
+    #[test]
+    fn a_skill_in_both_channels_counts_once() {
+        // Every self-cast duration skill is in `used_skills` and has a window;
+        // crediting both would report a rate above 100%.
+        let mut summary = CompareSummary::new();
+        let mut round_a = round(1, vec![0.0]);
+        round_a.used_skills = vec!["200011".to_string()];
+        round_a.skill_activations.insert(
+            "200011".to_string(),
+            vec![SkillEffectLog {
+                execution_id: "0".to_string(),
+                skill_id: "200011".to_string(),
+                start: 10.0,
+                end: 60.0,
+                perspective: crate::projection::EffectPerspective::SelfCast,
+                effect_type: 27,
+                effect_target: 1,
+            }],
+        );
+        summary.observe(&round_a, &round(2, vec![0.0])).unwrap();
+
+        let profile = summary
+            .finish()
+            .uma1
+            .activations
+            .get("200011")
+            .cloned()
+            .unwrap();
+        assert_eq!(profile.rate, 100.0);
+        assert_eq!(profile.median_start, Some(10.0));
     }
 }

@@ -43,8 +43,6 @@ pub struct SpeedModifiers {
     pub current_speed: CompensatedAccumulator,
     /// Acceleration modifier accumulator.
     pub accel: CompensatedAccumulator,
-    /// One-frame acceleration impulse (reset to zero each tick).
-    pub one_frame_accel: f64,
     /// Duration scaling applied to special skills.
     pub special_skill_duration_scaling: f64,
 }
@@ -56,7 +54,6 @@ impl SpeedModifiers {
             target_speed: CompensatedAccumulator::new(0.0),
             current_speed: CompensatedAccumulator::new(0.0),
             accel: CompensatedAccumulator::new(0.0),
-            one_frame_accel: 0.0,
             special_skill_duration_scaling: 1.0,
         }
     }
@@ -203,6 +200,18 @@ impl Runner {
         // skips, so the band starts recording at the documented 5-second mark
         // rather than 5 seconds after the gate opens for this runner.
         self.observe_order_history(field_inputs.skill_triggers.field.self_order);
+        // Overtake counts feed `change_order_up_*`, which asks how many places a
+        // runner made up in a phase. Folded from the same snapshot, before the
+        // skills that read them run.
+        self.observe_overtakes(
+            field_inputs.skill_triggers.field.self_order,
+            field_inputs.skill_triggers.field.self_previous_order,
+            ctx.course.distance,
+            ctx.course.corners.last().map(|corner| corner.start),
+            ctx.course.corners.iter().any(|corner| {
+                (corner.start..corner.start + corner.length).contains(&self.position)
+            }),
+        );
 
         if self.condition_timer.t >= 0.0 {
             self.tick_conditions(ctx.course.horse_lane);
@@ -282,8 +291,6 @@ impl Runner {
             self.modifiers.accel.add(-24.0);
         }
 
-        self.modifiers.one_frame_accel = 0.0;
-
         // ---- finish ----
         if !self.finished && self.position >= ctx.course.distance {
             self.finished = true;
@@ -341,11 +348,13 @@ impl Runner {
         advance_skill_timers(&mut self.acceleration_skills_active, dt);
         advance_skill_timers(&mut self.lane_movement_skills_active, dt);
         advance_skill_timers(&mut self.change_lane_skills_active, dt);
+        advance_skill_timers(&mut self.visible_distance_skills_active, dt);
         advance_targeted_skill_timers(&mut self.targeted_target_speed_active, dt);
         advance_targeted_skill_timers(&mut self.targeted_current_speed_active, dt);
         advance_targeted_skill_timers(&mut self.targeted_acceleration_active, dt);
         advance_targeted_skill_timers(&mut self.targeted_lane_movement_skills_active, dt);
         advance_targeted_skill_timers(&mut self.targeted_change_lane_skills_active, dt);
+        advance_targeted_skill_timers(&mut self.targeted_visible_distance_active, dt);
     }
 
     /// Advance every registered approximate condition one tick.
@@ -601,6 +610,7 @@ impl Runner {
 
         self.is_side_blocked = side_blocked;
         self.front_blocker = field_inputs.front_block.map(|block| block.id);
+        self.front_block_gap = field_inputs.front_block.map(|block| block.distance_gap);
         self.is_overtaking = overtake;
     }
 
@@ -674,6 +684,7 @@ impl Runner {
         self.move_toward_target_lane(neighbors, field_inputs, course, &lane_course, dt);
         self.is_side_blocked = field_inputs.side_blocked;
         self.front_blocker = field_inputs.front_block.map(|block| block.id);
+        self.front_block_gap = field_inputs.front_block.map(|block| block.distance_gap);
         self.is_overtaking = self.lane_mode == LaneMode::Overtake;
     }
 
@@ -818,6 +829,7 @@ impl Runner {
         self.force_in_speed = 0.0;
         self.is_side_blocked = false;
         self.front_blocker = None;
+        self.front_block_gap = None;
         self.is_overtaking = false;
         self.lane_mode = crate::runner::lane::LaneMode::Normal;
         self.overtake_linger_left = 0.0;
@@ -992,13 +1004,17 @@ mod tests {
     use crate::runner::test_support::{
         test_course, test_race_params, test_runner, test_whole_course,
     };
+    use crate::shared_kernel::ids::SkillId;
     use crate::shared_kernel::language::Strategy;
+    use crate::shared_kernel::math::Timer;
     use crate::shared_kernel::params::RaceParameters;
     use crate::shared_kernel::region::RegionList;
     use crate::shared_kernel::rng::Xoshiro256StarStar;
     use crate::skills::condition::catalog::build_catalog;
     use crate::skills::condition::language::ConditionParser;
     use crate::skills::condition::{ConditionCatalog, ConditionResolution};
+    use crate::skills::effect::{SkillTarget, SkillType};
+    use crate::skills::model::ActiveSkill;
 
     /// Owned prerequisites for building a `PrepareContext` in tests.
     struct Prereqs {
@@ -1160,6 +1176,87 @@ mod tests {
         }
         assert!(released);
         assert!(r.current_speed >= 0.85 * ctx.base_speed - 1e-6);
+    }
+
+    /// True velocity: the speed the runner actually travels at, i.e. the
+    /// integrator's `current_speed` plus the live current-speed modifiers.
+    fn true_speed(r: &Runner) -> f64 {
+        r.current_speed + r.modifiers.current_speed.total()
+    }
+
+    /// Arm one active current-speed effect by hand, shaped like a skill effect
+    /// already resolved and applied (`modifier` in m/s, `duration` in seconds).
+    fn arm_current_speed_effect(
+        r: &mut Runner,
+        modifier: f64,
+        duration: f64,
+        effect_type: SkillType,
+    ) {
+        r.modifiers.current_speed.add(modifier);
+        r.current_speed_skills_active.push(ActiveSkill {
+            skill_id: SkillId::new("100001"),
+            duration_timer: Timer::new(-duration),
+            modifier,
+            effect_target: SkillTarget::SelfTarget,
+            effect_type,
+            natural_deceleration: effect_type == SkillType::CurrentSpeedWithNaturalDeceleration,
+            overtake_extensions: None,
+        });
+    }
+
+    /// The true-speed jump on the tick an armed current-speed effect expires,
+    /// with the runner still accelerating in the early race.
+    fn expiry_jump(modifier: f64, effect_type: SkillType) -> f64 {
+        let (mut r, course) = prepared(Strategy::PaceChaser);
+        let field = FieldView::at_gate();
+        let fi = test_field_inputs(&field);
+        let ctx = update_ctx(&course);
+        let dt = 1.0 / 15.0;
+
+        // One tick past the gate, then a 1 s effect: it expires while the
+        // runner is still climbing toward its early-race target speed.
+        r.on_update(dt, &fi, &ctx);
+        arm_current_speed_effect(&mut r, modifier, 1.0, effect_type);
+        let mut before = true_speed(&r);
+        for _ in 0..30 {
+            r.on_update(dt, &fi, &ctx);
+            let after = true_speed(&r);
+            if r.current_speed_skills_active.is_empty() {
+                assert!(r.current_speed < r.target_speed, "still accelerating");
+                return after - before;
+            }
+            before = after;
+        }
+        panic!("the armed effect never expired");
+    }
+
+    #[test]
+    fn natural_deceleration_keeps_true_speed_continuous_on_expiry() {
+        // Mechanics § Current Speed With Natural Deceleration: when the buff
+        // expires its modifier moves into the runner's own current speed, so
+        // true speed does not step down — the ordinary deceleration rule walks
+        // it back to target instead. A runner still accelerating toward target
+        // feels no drop at all.
+        let buff = 0.35;
+        let jump = expiry_jump(buff, SkillType::CurrentSpeedWithNaturalDeceleration);
+        assert!(
+            jump > -0.1,
+            "expiry dropped true speed by {} m/s (buff {buff} m/s)",
+            -jump
+        );
+    }
+
+    #[test]
+    fn plain_current_speed_debuff_expiry_reverses_instantly() {
+        // The counterpart: a plain current-speed debuff has no natural
+        // deceleration. Losing it restores the runner's speed in one step.
+        let debuff = -0.5;
+        let jump = expiry_jump(debuff, SkillType::CurrentSpeed);
+        assert!(
+            jump > 0.4,
+            "expiry restored only {jump} m/s of a {} m/s debuff",
+            -debuff
+        );
     }
 
     #[test]

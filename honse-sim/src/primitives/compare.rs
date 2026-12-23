@@ -15,12 +15,11 @@ use crate::stamina::ledger::StaminaLedger;
 // the shared primitives module (ADR-0005 step 4). Re-exported below so existing
 // `application::collectors::{SkillEffectLog, EffectPerspective}` paths (and the
 // WASM DTO layer) keep resolving.
-use crate::projection::{close_all, count_effects, reconcile_effects, OpenLogRef};
+use crate::projection::{
+    close_all, count_effects, reconcile_effects, OpenLogRef, ACTIVE_EFFECT_TYPES,
+};
 pub use crate::projection::{EffectPerspective, SkillEffectLog};
 use crate::shared_kernel::ids::RunnerId;
-
-/// Duration-based effect types (tracked as position ranges, not point events).
-const ACTIVE_EFFECT_TYPES: [i32; 6] = [21, 22, 27, 28, 31, 35];
 
 /// Rich per-runner, per-round data (port of TS `CollectedRunnerRoundData`).
 #[derive(Debug, Clone, Default, PartialEq)]

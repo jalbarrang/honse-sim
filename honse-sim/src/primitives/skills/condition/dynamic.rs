@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Once, RwLock};
 
 use crate::shared_kernel::language::Strategy;
 use crate::skills::condition::operator::CmpKind;
+use crate::skills::condition::timers::TimedState;
 
 /// A point-in-time snapshot of another runner, as observed during a tick.
 ///
@@ -39,8 +40,6 @@ pub struct ActiveRunner {
     pub position: f64,
     /// Running style.
     pub strategy: Strategy,
-    /// Gate (post) number; gate `0` marks the popularity-one runner.
-    pub gate: i64,
     /// Whether the runner is currently rushed (temptation).
     pub is_rushed: bool,
     /// Whether the runner is currently in a duel.
@@ -71,6 +70,11 @@ pub fn compare(value: f64, arg: f64, cmp: CmpKind) -> bool {
         CmpKind::Gt => value > arg,
         CmpKind::Gte => value >= arg,
     }
+}
+
+/// A condition on how long `state` has held without a break, in seconds.
+pub fn held_for(state: TimedState, arg: i64, cmp: CmpKind) -> DynamicCondition {
+    DynamicCondition::new(move |r| compare(r.seconds_held(state), arg as f64, cmp))
 }
 
 /// Map a boolean predicate to the `0`/`1` numeric value the engine compares.
@@ -165,6 +169,12 @@ pub trait RunnerView {
     fn horse_lane(&self) -> f64 {
         0.0
     }
+    /// How far the runner can see right now, in metres: the 20 m base plus every
+    /// active vision effect it cast or received
+    /// ([`VISIBLE_DISTANCE_METERS`](crate::race_support::VISIBLE_DISTANCE_METERS)).
+    fn visible_distance(&self) -> f64 {
+        crate::race_support::VISIBLE_DISTANCE_METERS
+    }
     /// The course section length (`course.distance / 24`).
     fn section_length(&self) -> f64 {
         0.0
@@ -184,6 +194,11 @@ pub trait RunnerView {
     /// Whether the runner is currently rushed (temptation).
     fn is_rushed(&self) -> bool {
         false
+    }
+    /// How many times the runner has been rushed this race, the current one
+    /// included.
+    fn times_rushed(&self) -> i64 {
+        0
     }
     /// Whether the runner is currently dueling.
     fn is_dueling(&self) -> bool {
@@ -206,6 +221,24 @@ pub trait RunnerView {
     /// period, if that period has elapsed.
     fn order_max_since_grace(&self) -> Option<i64> {
         None
+    }
+    /// Runners passed in the middle phase (`change_order_up_middle`).
+    fn overtakes_middle(&self) -> i64 {
+        0
+    }
+    /// Runners passed from the late race's start to the finish
+    /// (`change_order_up_end_after`), which spans the late race and the last spurt.
+    fn overtakes_from_late(&self) -> i64 {
+        0
+    }
+    /// Runners passed since the final corner began
+    /// (`change_order_up_finalcorner_after`).
+    fn overtakes_final_corner(&self) -> i64 {
+        0
+    }
+    /// Seconds `state` has held without a break, zero while it does not hold.
+    fn seconds_held(&self, _state: TimedState) -> f64 {
+        0.0
     }
     /// The number of runners in the race.
     fn num_umas(&self) -> i64 {

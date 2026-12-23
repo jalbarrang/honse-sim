@@ -10,6 +10,7 @@
 //! [`FieldInputs`](crate::runner::physics::FieldInputs) from this support.
 
 use crate::pacing::select_pacer;
+use crate::runner::lane::is_overtake_target;
 use crate::runner::physics::{FrontBlock, RunnerSnapshot};
 use crate::runner::skills::FieldView;
 use crate::runner::Runner;
@@ -17,6 +18,7 @@ use crate::shared_kernel::ids::RunnerId;
 use crate::shared_kernel::language::{strategy_matches, Strategy};
 use crate::shared_kernel::rng::Prng;
 use crate::skills::condition::dynamic::{ActiveRunner, RunnerSnapshot as DynRunnerSnapshot};
+use crate::skills::condition::timers::TimedState;
 use crate::skills::effect::SkillTarget;
 
 /// Dense per-runner finishing order, indexed by runner id.
@@ -122,14 +124,23 @@ pub struct SnapEntry {
     pub is_front_blocked: bool,
     /// Immutable running style.
     pub strategy: Strategy,
-    /// Starting gate.
-    pub gate: i64,
     /// Whether the runner is rushed.
     pub is_rushed: bool,
     /// Whether the runner is dueling.
     pub is_dueling: bool,
     /// Bitmask of positive self-applied effect types activated so far.
     pub activated_advantage_effect_types: u64,
+    /// This runner's current visible distance in metres (20 m base plus any
+    /// active vision effect), read by the vision-cone target selector.
+    pub visible_distance: f64,
+    /// CM/LoH team this runner belongs to, for `AllAllies` targeting.
+    pub team: Option<i32>,
+    /// Whether this runner has already used a recovery skill, for the
+    /// `UsedRecovery` selector.
+    pub used_recovery: bool,
+    /// This runner's uma id (`100302` → `1003`), matched against `UmaId`'s
+    /// `target_details`.
+    pub uma_id: i32,
 }
 
 /// The aggregate's running pacer + finishing-order state, threaded across frames.
@@ -208,10 +219,13 @@ pub fn build_field_snapshot(
             target_speed: r.target_speed,
             is_front_blocked: r.front_blocker.is_some(),
             strategy: r.strategy,
-            gate: r.gate,
             is_rushed: r.is_rushed,
             is_dueling: r.is_dueling,
             activated_advantage_effect_types: r.activated_advantage_effect_types,
+            visible_distance: r.visible_distance(),
+            team: r.team,
+            used_recovery: r.heals_activated_count > 0,
+            uma_id: r.uma_id.parse().unwrap_or_default(),
         })
         .collect();
 
@@ -334,11 +348,42 @@ pub fn refill_field_view(view: &mut FieldView, self_id: RunnerId, snapshot: &Fie
             is_self: e.id == self_id,
             position: e.position,
             strategy: e.strategy,
-            gate: e.gate,
             is_rushed: e.is_rushed,
             is_dueling: e.is_dueling,
             activated_advantage_effect_types: e.activated_advantage_effect_types,
         }));
+}
+
+/// How far a uma can see, in metres, before vision skills move it.
+///
+/// docs/race-mechanics/chapters/07-lane.md § Vision: "Visible distance starts at
+/// 20 m and is only modified by skills". This is the base; the live value is
+/// [`Runner::visible_distance`](crate::runner::Runner::visible_distance), which
+/// adds every active vision effect (type 8) on the runner.
+pub const VISIBLE_DISTANCE_METERS: f64 = 20.0;
+
+/// Lane reach of the vision cone at the far edge, in horse lanes.
+const VISIBLE_LANE_REACH: f64 = 11.5;
+
+/// Whether a runner `gap` metres ahead and `lane_gap` metres off the caster's
+/// lane sits inside its vision cone (docs/race-mechanics/chapters/07-lane.md §
+/// Vision):
+///
+/// ```text
+/// DistanceGap <= VisibleDistance
+/// abs(LaneGap)  <= ((DistanceGap / VisibleDistance) * 11.5 HL + 2 HL) / 2
+/// ```
+///
+/// Ahead-only: the cone widens from 1 horse lane at the caster to 6.75 at 20 m,
+/// which is how the engine already reads visibility for the `visiblehorse`
+/// condition — the transcribed lane test alone would also admit a hair-thin lobe
+/// behind the caster, which the cone does not have.
+pub fn in_vision_cone(gap: f64, lane_gap: f64, horse_lane: f64, visible_distance: f64) -> bool {
+    if visible_distance <= 0.0 || !(0.0..=visible_distance).contains(&gap) {
+        return false;
+    }
+    let half_width = ((gap / visible_distance) * VISIBLE_LANE_REACH + 2.0) / 2.0 * horse_lane;
+    lane_gap.abs() <= half_width
 }
 
 /// Resolve the target runner ids for an external debuff emitted by `source_id`,
@@ -347,22 +392,27 @@ pub fn refill_field_view(view: &mut FieldView, self_id: RunnerId, snapshot: &Fie
 ///
 /// Only the targets reachable by the self-activation routing path are modeled:
 /// `EnemyStrategy` (the Hesitant family) and `KakariStrategy` (the Frenzied
-/// family) both match opponents of the derived running style; `All`, and the
-/// position-relative `AheadOfSelf`/`BehindSelf`. Other selectors (`InFov`,
-/// `UmaId`, `UsedRecovery`, `AheadOfPosition`, `KakariAhead`/`KakariBehind`, ally
-/// targets) are not yet routed from a live cast — manual debuff injection remains
-/// their path.
+/// family) both match opponents of the derived running style; `All`, the vision
+/// cone behind `InFov` (the gaze family), the position-relative
+/// `AheadOfSelf`/`BehindSelf`, the kakari (rushed) pairs, `UsedRecovery`, and
+/// `AllAllies` (teammates).
+///
+/// `UmaId` and `AheadOfPosition` read their value from `target_details` — the
+/// uma the effect names, and the placing it looks ahead of. An effect that says
+/// `UmaId` without a value is a no-op rather than a guess.
 pub fn resolve_debuff_targets(
     snapshot: &FieldSnapshot,
     source_id: RunnerId,
     target: SkillTarget,
     target_strategy: Option<Strategy>,
+    target_details: Option<i32>,
+    horse_lane: f64,
 ) -> Vec<RunnerId> {
-    let source_pos = snapshot
-        .entries
-        .iter()
-        .find(|e| e.id == source_id)
-        .map(|e| e.position);
+    let source = snapshot.entries.iter().find(|e| e.id == source_id);
+    let source_pos = source.map(|e| e.position);
+    let source_lane = source.map(|e| e.current_lane);
+    let source_vision = source.map(|e| e.visible_distance);
+    let source_team = source.and_then(|e| e.team);
     snapshot
         .entries
         .iter()
@@ -372,8 +422,43 @@ pub fn resolve_debuff_targets(
                 target_strategy.is_some_and(|s| strategy_matches(e.strategy, s))
             }
             SkillTarget::All => true,
+            // Teammates only. The caster is already excluded above; the data
+            // pairs every ally effect with the caster's own, so "all your
+            // teammates" never includes the caster itself.
+            SkillTarget::AllAllies => source_team.is_some() && e.team == source_team,
+            // Field of view (target 4) is the gaze family: 八方にらみ and the
+            // 威圧感 pair, whose in-game text is "all enemies in your field of
+            // view". It is the vision cone, not "whoever is ahead".
+            SkillTarget::InFov => match (source_pos, source_lane, source_vision) {
+                (Some(position), Some(lane), Some(vision)) => in_vision_cone(
+                    e.position - position,
+                    e.current_lane - lane,
+                    horse_lane,
+                    vision,
+                ),
+                _ => false,
+            },
             SkillTarget::AheadOfSelf => source_pos.is_some_and(|p| e.position > p),
             SkillTarget::BehindSelf => source_pos.is_some_and(|p| e.position < p),
+            // The kakari (temptation) pairs: the Trick family, whose in-game
+            // text is "girls ahead/behind you that are distracted". Distracted
+            // is the rushed state (mechanics § Temptation).
+            SkillTarget::KakariAhead => e.is_rushed && source_pos.is_some_and(|p| e.position > p),
+            SkillTarget::KakariBehind => e.is_rushed && source_pos.is_some_and(|p| e.position < p),
+            // "If an enemy character uses a recovery skill": whoever has healed
+            // this race, whoever that is.
+            SkillTarget::UsedRecovery => e.used_recovery,
+            // The uma the effect names (`skill_data.target_value` holds the uma
+            // id, e.g. 1002 for Silence Suzuka).
+            SkillTarget::UmaId => target_details.is_some_and(|id| e.uma_id == id),
+            // Ahead of a placing: the value names the placing, so position N-1
+            // and up are ahead of it. Ever Supreme's "first four girls" carries 5.
+            SkillTarget::AheadOfPosition => target_details.is_some_and(|placing| {
+                snapshot
+                    .order
+                    .get(e.id)
+                    .is_some_and(|order| order < i64::from(placing))
+            }),
             _ => false,
         })
         .map(|e| e.id)
@@ -393,16 +478,32 @@ pub fn front_blocking_runner(
     snapshots: &[RunnerSnapshot],
     horse_lane: f64,
 ) -> Option<FrontBlock> {
+    front_block_at(
+        runner.id,
+        runner.position,
+        runner.current_lane,
+        snapshots,
+        horse_lane,
+    )
+}
+
+fn front_block_at(
+    id: RunnerId,
+    position: f64,
+    lane: f64,
+    snapshots: &[RunnerSnapshot],
+    horse_lane: f64,
+) -> Option<FrontBlock> {
     snapshots
         .iter()
-        .filter(|snapshot| snapshot.id != runner.id)
+        .filter(|snapshot| snapshot.id != id)
         .filter_map(|snapshot| {
-            let distance_gap = snapshot.position - runner.position;
+            let distance_gap = snapshot.position - position;
             if distance_gap <= 0.0 || distance_gap >= FRONT_BLOCK_DISTANCE {
                 return None;
             }
             let lane_reach = (1.0 - 0.6 * distance_gap / FRONT_BLOCK_DISTANCE) * 0.75 * horse_lane;
-            let lane_gap = (snapshot.current_lane - runner.current_lane).abs();
+            let lane_gap = (snapshot.current_lane - lane).abs();
             (lane_gap <= lane_reach).then_some(FrontBlock {
                 id: snapshot.id,
                 distance_gap,
@@ -424,6 +525,107 @@ pub fn has_side_blocking_runner(
             && (snapshot.position - runner.position).abs() < SIDE_BLOCK_DISTANCE
             && (snapshot.current_lane - runner.current_lane).abs() < 2.0 * horse_lane
     })
+}
+
+/// Who is chasing whom this tick, as bitmasks over runner ids.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OvertakeTargeting {
+    /// Runners that are an overtake target of someone.
+    pub targeted: u64,
+    /// Runners that have at least one overtake target.
+    pub targeting: u64,
+}
+
+/// Resolve every runner's overtake targets (mechanics § Overtake Targets) from
+/// the frozen field.
+pub fn overtake_targeting(snapshots: &[RunnerSnapshot], horse_lane: f64) -> OvertakeTargeting {
+    let mut result = OvertakeTargeting::default();
+    for chaser in snapshots {
+        let front_blocker = front_block_at(
+            chaser.id,
+            chaser.position,
+            chaser.current_lane,
+            snapshots,
+            horse_lane,
+        )
+        .map(|block| block.id);
+        for other in snapshots {
+            if other.id != chaser.id && is_overtake_target(chaser, front_blocker, other, horse_lane)
+            {
+                result.targeted |= 1_u64 << other.id.0;
+                result.targeting |= 1_u64 << chaser.id.0;
+            }
+        }
+    }
+    result
+}
+
+/// `(meters, horse lanes)` window of `behind_near_lane_time` and
+/// `infront_near_lane_time`.
+const NEAR_LANE_WINDOW: (f64, f64) = (2.5, 1.0);
+/// The wider window of `behind_near_lane_time_set1`.
+const NEAR_LANE_SET1_WINDOW: (f64, f64) = (5.0, 2.7);
+
+/// Fold this tick's field into the runner's [`ConditionTimers`].
+///
+/// Blocking reuses what the step already resolved, so a "blocked for 2 s" skill
+/// and the lane movement agree on who is blocked. The near-lane checks look only
+/// at the runner exactly one place away, and restart when the runner's own
+/// placement changes (mechanics § Conditions).
+///
+/// [`ConditionTimers`]: crate::skills::condition::timers::ConditionTimers
+pub fn observe_condition_timers(
+    runner: &mut Runner,
+    snapshot: &FieldSnapshot,
+    targeting: OvertakeTargeting,
+    blocked_front: bool,
+    blocked_side: bool,
+    horse_lane: f64,
+    dt: f64,
+) {
+    let bit = 1_u64 << runner.id.0;
+    let order = snapshot.order.get(runner.id);
+    let previous_order = snapshot.previous_order.get(runner.id);
+    let (position, lane) = (runner.position, runner.current_lane);
+
+    let near = |place_offset: i64, (max_distance, max_lanes): (f64, f64)| {
+        order.is_some_and(|order| {
+            snapshot.entries.iter().any(|entry| {
+                entry.id != runner.id
+                    && snapshot.order.get(entry.id) == Some(order + place_offset)
+                    && (entry.position - position).abs() < max_distance
+                    && (entry.current_lane - lane).abs() < max_lanes * horse_lane
+            })
+        })
+    };
+    let near_infront = near(-1, NEAR_LANE_WINDOW);
+    let near_behind = near(1, NEAR_LANE_WINDOW);
+    let near_behind_set1 = near(1, NEAR_LANE_SET1_WINDOW);
+
+    let timers = &mut runner.condition_timers;
+    if previous_order.is_some() && order != previous_order {
+        timers.restart(TimedState::NearInfront);
+        timers.restart(TimedState::NearBehind);
+        timers.restart(TimedState::NearBehindSet1);
+    }
+    if matches!((order, previous_order), (Some(now), Some(before)) if now < before) {
+        timers.restart(TimedState::HasOvertakeTarget);
+    }
+    for (state, held) in [
+        (TimedState::BlockedFront, blocked_front),
+        (TimedState::BlockedSide, blocked_side),
+        (TimedState::BlockedAll, blocked_front && blocked_side),
+        (TimedState::IsOvertakeTarget, targeting.targeted & bit != 0),
+        (
+            TimedState::HasOvertakeTarget,
+            targeting.targeting & bit != 0,
+        ),
+        (TimedState::NearInfront, near_infront),
+        (TimedState::NearBehind, near_behind),
+        (TimedState::NearBehindSet1, near_behind_set1),
+    ] {
+        timers.observe(state, held, dt);
+    }
 }
 
 /// Whether `runner` is overtaking another runner (pushes the target lane out).
@@ -484,6 +686,7 @@ pub fn assign_gates(fixed: &[Option<i64>], gate_count: usize, rng: &mut dyn Prng
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::test_support::test_runner;
 
     fn entry(id: u32, position: f64, strategy: Strategy) -> SnapEntry {
         SnapEntry {
@@ -494,11 +697,38 @@ mod tests {
             target_speed: 20.0,
             is_front_blocked: false,
             strategy,
-            gate: 0,
             is_rushed: false,
             is_dueling: false,
             activated_advantage_effect_types: 0,
+            visible_distance: VISIBLE_DISTANCE_METERS,
+            team: None,
+            used_recovery: false,
+            uma_id: 0,
         }
+    }
+
+    /// Course horse lane width used by the geometric selectors.
+    const HORSE_LANE: f64 = 1.5;
+
+    /// Selector-only shim over [`super::resolve_debuff_targets`]: these tests ask
+    /// which runners a selector picks, not how a lane width or a selector value
+    /// was supplied, so both stay at their defaults here. Tests that exercise
+    /// either call the real function.
+    fn resolve_debuff_targets(
+        snapshot: &FieldSnapshot,
+        source_id: RunnerId,
+        target: SkillTarget,
+        target_strategy: Option<Strategy>,
+        horse_lane: f64,
+    ) -> Vec<RunnerId> {
+        super::resolve_debuff_targets(
+            snapshot,
+            source_id,
+            target,
+            target_strategy,
+            None,
+            horse_lane,
+        )
     }
 
     fn snapshot(entries: Vec<SnapEntry>) -> FieldSnapshot {
@@ -536,6 +766,7 @@ mod tests {
             RunnerId(0),
             SkillTarget::EnemyStrategy,
             Some(Strategy::FrontRunner),
+            HORSE_LANE,
         );
         assert_eq!(ids(got), vec![RunnerId(1), RunnerId(2)]);
     }
@@ -554,6 +785,7 @@ mod tests {
             RunnerId(0),
             SkillTarget::EnemyStrategy,
             Some(Strategy::FrontRunner),
+            HORSE_LANE,
         );
         assert_eq!(got, vec![RunnerId(1)]);
     }
@@ -564,7 +796,13 @@ mod tests {
             entry(0, 100.0, Strategy::LateSurger),
             entry(1, 120.0, Strategy::FrontRunner),
         ]);
-        let got = resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::EnemyStrategy, None);
+        let got = resolve_debuff_targets(
+            &snap,
+            RunnerId(0),
+            SkillTarget::EnemyStrategy,
+            None,
+            HORSE_LANE,
+        );
         assert!(got.is_empty());
     }
 
@@ -580,17 +818,253 @@ mod tests {
                 &snap,
                 RunnerId(0),
                 SkillTarget::All,
-                None
+                None,
+                HORSE_LANE
             )),
             vec![RunnerId(1), RunnerId(2)]
         );
         assert_eq!(
-            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::AheadOfSelf, None),
+            resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::AheadOfSelf,
+                None,
+                HORSE_LANE
+            ),
             vec![RunnerId(1)]
         );
         assert_eq!(
-            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::BehindSelf, None),
+            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::InFov, None, HORSE_LANE),
+            vec![RunnerId(1)]
+        );
+        assert_eq!(
+            resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::BehindSelf,
+                None,
+                HORSE_LANE
+            ),
             vec![RunnerId(2)]
+        );
+    }
+
+    #[test]
+    fn the_vision_cone_widens_with_distance_and_stops_at_twenty_metres() {
+        // docs/race-mechanics/chapters/07-lane.md § Vision: 1 horse lane wide at
+        // the caster, 6.75 at the 20 m edge. Horse lane = 1.5 m here.
+        let base = VISIBLE_DISTANCE_METERS;
+        assert!(in_vision_cone(0.0, 1.4, HORSE_LANE, base));
+        assert!(!in_vision_cone(0.0, 1.6, HORSE_LANE, base));
+        // 10 m out the window is 3.875 HL ≈ 5.81 m wide each side.
+        assert!(in_vision_cone(10.0, 5.8, HORSE_LANE, base));
+        assert!(!in_vision_cone(10.0, 6.0, HORSE_LANE, base));
+        // The edge itself is in view; past it nothing is.
+        assert!(in_vision_cone(20.0, 10.1, HORSE_LANE, base));
+        assert!(!in_vision_cone(20.01, 0.0, HORSE_LANE, base));
+        // Nothing behind the caster is.
+        assert!(!in_vision_cone(-0.5, 0.0, HORSE_LANE, base));
+    }
+
+    #[test]
+    fn a_widened_view_reaches_further_and_a_narrowing_one_shorter() {
+        // Clairvoyance adds 15 m; Illusionist takes 10 m off.
+        let widened = VISIBLE_DISTANCE_METERS + 15.0;
+        let narrowed = VISIBLE_DISTANCE_METERS - 10.0;
+        assert!(in_vision_cone(30.0, 0.0, HORSE_LANE, widened));
+        assert!(!in_vision_cone(
+            30.0,
+            0.0,
+            HORSE_LANE,
+            VISIBLE_DISTANCE_METERS
+        ));
+        assert!(!in_vision_cone(15.0, 0.0, HORSE_LANE, narrowed));
+        assert!(in_vision_cone(9.0, 0.0, HORSE_LANE, narrowed));
+        // A view narrowed to nothing sees nothing, however close the target.
+        assert!(!in_vision_cone(0.0, 0.0, HORSE_LANE, 0.0));
+    }
+
+    #[test]
+    fn in_fov_hits_only_the_runners_inside_the_cone() {
+        let mut caster = entry(0, 100.0, Strategy::EndCloser);
+        caster.current_lane = 0.0;
+        let mut near = entry(1, 112.0, Strategy::FrontRunner);
+        near.current_lane = 1.0; // 12 m ahead, alongside: in view
+        let mut far = entry(2, 140.0, Strategy::FrontRunner);
+        far.current_lane = 0.0; // 40 m ahead: past the 20 m edge
+        let mut wide = entry(3, 110.0, Strategy::FrontRunner);
+        wide.current_lane = 8.0; // 10 m ahead but 8 m across: outside the cone
+        let mut behind = entry(4, 92.0, Strategy::FrontRunner);
+        behind.current_lane = 0.0; // directly behind: not in view
+
+        let snap = snapshot(vec![caster, near, far, wide, behind]);
+        let got = resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::InFov, None, HORSE_LANE);
+        assert_eq!(got, vec![RunnerId(1)]);
+    }
+
+    #[test]
+    fn a_widened_view_catches_a_runner_outside_the_base_cone() {
+        // 25 m ahead is out of view at the 20 m base and in view at 30 m, which
+        // is what a +10 m vision skill buys the caster.
+        let mut caster = entry(0, 100.0, Strategy::EndCloser);
+        caster.visible_distance = 30.0;
+        let mut rival = entry(1, 125.0, Strategy::FrontRunner);
+        rival.current_lane = 2.0;
+
+        let snap = snapshot(vec![caster, rival]);
+        assert_eq!(
+            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::InFov, None, HORSE_LANE),
+            vec![RunnerId(1)]
+        );
+
+        // Same geometry with the base view: nothing is in sight.
+        let mut plain = entry(0, 100.0, Strategy::EndCloser);
+        plain.visible_distance = VISIBLE_DISTANCE_METERS;
+        let mut rival = entry(1, 125.0, Strategy::FrontRunner);
+        rival.current_lane = 2.0;
+        let snap = snapshot(vec![plain, rival]);
+        assert!(
+            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::InFov, None, HORSE_LANE)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn all_allies_targets_teammates_only() {
+        let mut caster = entry(0, 100.0, Strategy::LateSurger);
+        caster.team = Some(1);
+        let mut teammate = entry(1, 120.0, Strategy::FrontRunner);
+        teammate.team = Some(1);
+        let mut opponent = entry(2, 110.0, Strategy::FrontRunner);
+        opponent.team = Some(2);
+        let teamless = entry(3, 105.0, Strategy::PaceChaser);
+
+        let snap = snapshot(vec![caster, teammate, opponent, teamless]);
+        assert_eq!(
+            resolve_debuff_targets(&snap, RunnerId(0), SkillTarget::AllAllies, None, HORSE_LANE),
+            vec![RunnerId(1)]
+        );
+    }
+
+    #[test]
+    fn the_kakari_pairs_need_a_rushed_target_on_their_side() {
+        let mut ahead_rushed = entry(1, 120.0, Strategy::FrontRunner);
+        ahead_rushed.is_rushed = true;
+        let ahead_calm = entry(2, 118.0, Strategy::FrontRunner);
+        let mut behind_rushed = entry(3, 80.0, Strategy::PaceChaser);
+        behind_rushed.is_rushed = true;
+        let behind_calm = entry(4, 82.0, Strategy::PaceChaser);
+        let snap = snapshot(vec![
+            entry(0, 100.0, Strategy::LateSurger),
+            ahead_rushed,
+            ahead_calm,
+            behind_rushed,
+            behind_calm,
+        ]);
+
+        assert_eq!(
+            resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::KakariAhead,
+                None,
+                HORSE_LANE
+            ),
+            vec![RunnerId(1)]
+        );
+        assert_eq!(
+            resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::KakariBehind,
+                None,
+                HORSE_LANE
+            ),
+            vec![RunnerId(3)]
+        );
+    }
+
+    #[test]
+    fn used_recovery_targets_whoever_has_healed() {
+        let healer = entry(1, 120.0, Strategy::FrontRunner);
+        let mut healed = healer;
+        healed.used_recovery = true;
+        let snap = snapshot(vec![
+            entry(0, 100.0, Strategy::LateSurger),
+            healed,
+            entry(2, 90.0, Strategy::PaceChaser),
+        ]);
+
+        assert_eq!(
+            resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::UsedRecovery,
+                None,
+                HORSE_LANE
+            ),
+            vec![RunnerId(1)]
+        );
+    }
+
+    #[test]
+    fn uma_id_targets_the_runner_it_names() {
+        // `target_details` is the uma id (`skill_data.target_value`), e.g. 1002
+        // for Silence Suzuka.
+        let mut named = entry(1, 120.0, Strategy::FrontRunner);
+        named.uma_id = 1002;
+        let other = entry(2, 110.0, Strategy::FrontRunner);
+        let snap = snapshot(vec![entry(0, 100.0, Strategy::LateSurger), named, other]);
+
+        assert_eq!(
+            super::resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::UmaId,
+                None,
+                Some(1002),
+                HORSE_LANE
+            ),
+            vec![RunnerId(1)]
+        );
+        // Without the selector value the effect lands on nobody rather than on a
+        // guess.
+        assert!(super::resolve_debuff_targets(
+            &snap,
+            RunnerId(0),
+            SkillTarget::UmaId,
+            None,
+            None,
+            HORSE_LANE
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn ahead_of_position_targets_the_placings_inside_it() {
+        // Ever Supreme carries 5 and its text is "the first four girls": ahead of
+        // the fifth placing means orders 1..=4.
+        let mut snap = snapshot(vec![
+            entry(0, 100.0, Strategy::LateSurger),
+            entry(1, 130.0, Strategy::FrontRunner),
+            entry(2, 120.0, Strategy::PaceChaser),
+            entry(3, 110.0, Strategy::PaceChaser),
+            entry(4, 95.0, Strategy::EndCloser),
+        ]);
+        for (id, order) in [(1u32, 1i64), (2, 2), (3, 4), (4, 5)] {
+            snap.order.insert(RunnerId(id), order);
+        }
+
+        assert_eq!(
+            ids(super::resolve_debuff_targets(
+                &snap,
+                RunnerId(0),
+                SkillTarget::AheadOfPosition,
+                None,
+                Some(5),
+                HORSE_LANE
+            )),
+            vec![RunnerId(1), RunnerId(2), RunnerId(3)]
         );
     }
 
@@ -614,5 +1088,100 @@ mod tests {
         let mut gates = assign_gates(&[None; 9], 9, &mut rng);
         gates.sort_unstable();
         assert_eq!(gates, (0..9).collect::<Vec<i64>>());
+    }
+
+    fn field(places: &[(u32, f64, f64)], previous: &[(u32, i64)]) -> FieldSnapshot {
+        let mut snap = snapshot(
+            places
+                .iter()
+                .map(|&(id, position, _)| entry(id, position, Strategy::PaceChaser))
+                .collect(),
+        );
+        for (slot, &(id, _, lane)) in places.iter().enumerate() {
+            snap.entries[slot].current_lane = lane;
+            snap.order.insert(RunnerId(id), slot as i64 + 1);
+        }
+        snap.previous_order = previous
+            .iter()
+            .map(|&(id, order)| (RunnerId(id), order))
+            .collect();
+        snap
+    }
+
+    fn observe(runner: &mut Runner, snap: &FieldSnapshot, targeting: OvertakeTargeting) {
+        observe_condition_timers(runner, snap, targeting, false, false, HORSE_LANE, 1.0);
+    }
+
+    #[test]
+    fn near_lane_timers_restart_when_the_runner_changes_place() {
+        let mut runner = test_runner(0, Strategy::PaceChaser);
+        runner.position = 100.0;
+        // Runner 1 sits 2 m back in the same lane.
+        let second = field(
+            &[(9, 150.0, 0.0), (0, 100.0, 0.0), (1, 98.0, 0.0)],
+            &[(0, 2)],
+        );
+        for _ in 0..4 {
+            observe(&mut runner, &second, OvertakeTargeting::default());
+        }
+        let held = |runner: &Runner, state| runner.condition_timers.seconds_held(state);
+        assert_eq!(held(&runner, TimedState::NearBehind), 3.0);
+        assert_eq!(held(&runner, TimedState::NearInfront), 0.0);
+
+        let gained = field(&[(0, 100.0, 0.0), (1, 98.0, 0.0)], &[(0, 2)]);
+        observe(&mut runner, &gained, OvertakeTargeting::default());
+        assert_eq!(held(&runner, TimedState::NearBehind), 0.0);
+    }
+
+    #[test]
+    fn near_lane_checks_only_the_runner_one_place_away() {
+        let mut runner = test_runner(0, Strategy::PaceChaser);
+        runner.position = 100.0;
+        // Next in order is wide (3 lanes); the one behind them is in lane.
+        let snap = field(
+            &[(0, 100.0, 0.0), (1, 99.0, 3.0 * HORSE_LANE), (2, 98.0, 0.0)],
+            &[(0, 1)],
+        );
+        for _ in 0..3 {
+            observe(&mut runner, &snap, OvertakeTargeting::default());
+        }
+        let timers = runner.condition_timers;
+        assert_eq!(timers.seconds_held(TimedState::NearBehind), 0.0);
+        assert_eq!(timers.seconds_held(TimedState::NearBehindSet1), 0.0);
+
+        // 4 m and 2 lanes back is outside the plain window, inside `_set1`.
+        let wide = field(&[(0, 100.0, 0.0), (1, 96.0, 2.0 * HORSE_LANE)], &[(0, 1)]);
+        for _ in 0..3 {
+            observe(&mut runner, &wide, OvertakeTargeting::default());
+        }
+        let timers = runner.condition_timers;
+        assert_eq!(timers.seconds_held(TimedState::NearBehind), 0.0);
+        assert_eq!(timers.seconds_held(TimedState::NearBehindSet1), 2.0);
+    }
+
+    #[test]
+    fn overtake_timers_separate_the_chaser_from_the_target() {
+        let mut ahead = entry(0, 105.0, Strategy::PaceChaser);
+        ahead.current_speed = 19.0;
+        ahead.target_speed = 19.0;
+        let mut snap = snapshot(vec![ahead, entry(1, 100.0, Strategy::PaceChaser)]);
+        let targeting = overtake_targeting(&proximity_snapshots(&snap), HORSE_LANE);
+        assert_eq!((targeting.targeted, targeting.targeting), (0b01, 0b10));
+
+        let mut chaser = test_runner(1, Strategy::PaceChaser);
+        chaser.position = 100.0;
+        snap.order.insert(RunnerId(1), 3);
+        snap.previous_order.insert(RunnerId(1), 3);
+        for _ in 0..3 {
+            observe(&mut chaser, &snap, targeting);
+        }
+        let held = |runner: &Runner, state| runner.condition_timers.seconds_held(state);
+        assert_eq!(held(&chaser, TimedState::HasOvertakeTarget), 2.0);
+        assert_eq!(held(&chaser, TimedState::IsOvertakeTarget), 0.0);
+
+        // Gaining a place ends "no order up".
+        snap.order.insert(RunnerId(1), 2);
+        observe(&mut chaser, &snap, targeting);
+        assert_eq!(held(&chaser, TimedState::HasOvertakeTarget), 0.0);
     }
 }
