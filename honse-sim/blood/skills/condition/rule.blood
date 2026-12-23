@@ -14,11 +14,9 @@ pub fn Cmp.holds(cmp: Cmp, value: f64, arg: f64) -> bool {
     }
 }
 
-/// Whether field-dependent conditions read the live field or fall back to a random window.
 @derive(Copy, Eq)
 pub enum Resolution { Dynamic, Static }
 
-/// What a condition may ask about the runner before the race starts.
 @derive(Copy, Eq)
 pub struct EvalRunner {
     pub base_stats: StatLine
@@ -28,10 +26,8 @@ pub struct EvalRunner {
 }
 
 pub enum ConditionError {
-    /// The condition has no meaning for this comparison.
     Unsupported,
     Invalid(str),
-    /// One side samples a straight, the other every corner.
     StraightVsAllCorner,
 }
 
@@ -43,7 +39,6 @@ pub fn ConditionError.message(e: ConditionError) -> str {
     }
 }
 
-/// A number known before the race.
 @derive(Copy, Eq)
 pub enum Fact {
     BasePower, BaseSpeed, BaseStamina, BaseGuts, BaseWit, Motivation, Popularity,
@@ -54,23 +49,18 @@ pub enum Fact {
     OwnersOfThisSkill,
 }
 
-/// How a condition narrows the course.
 @derive(Copy, Eq)
 pub enum Rule {
-    /// Always holds.
     Pass,
     Fact(Fact),
-    /// A live number checked while the race runs. `scale` divides the argument first.
     Live { metric: Metric, allow: Allow, scale: f64 },
     RandomLot,
     UsedSkill,
     UsedThisSkill,
     LastSpurt, LastSpurtCase, LaneType, BadStart, GoodStart, HpEmpty, AnySkillUsed, HealUsed,
     AccumulateTime,
-    /// Shifts windows past the distance a runner covers in the argument's seconds.
     AfterSeconds,
     OrderPlace, OrderRate, OrderInTop(f64), OrderOutOfTop(f64),
-    /// The slice of the course where rushing can happen, sections 2 to 9 of 24.
     RushSections,
     AllCorners, Corner, CornerRandom, FinalCorner, FinalCornerLaterHalf, FinalCornerRandom, AfterFinalCorner,
     LastStraight, LastStraightEntry, LastStraightRandom, LastStraightBattle,
@@ -83,7 +73,6 @@ pub enum Rule {
     DistanceType, BasisDistance, DirtGrade, RunningStyle, Abroad, ExistsSkill,
 }
 
-/// The comparisons a live condition accepts.
 @derive(Copy, Eq)
 pub enum Allow { Gte, LteGte, EqLteGte }
 
@@ -95,16 +84,13 @@ priv fn allows(a: Allow, cmp: Cmp) -> bool {
     }
 }
 
-/// One entry of the condition catalog.
 @derive(Copy, Eq)
 pub struct Condition {
     pub rule: Rule
     pub policy: SamplePolicy = .Immediate
-    /// What replaces `rule` when the live field is there to ask.
     pub live: Option<Metric> = .None
 }
 
-/// Skills whose phase window runs 10 m past the phase end.
 const PHASE_OVERRUN_SKILLS: [str; 9] = [
     "100591", "900591", "110261", "910261", "110191", "910191", "120451", "920451", "101502121",
 ]
@@ -112,7 +98,6 @@ const PHASE_OVERRUN_METERS: f64 = 10.0
 const DIRT_GRADE_TRACKS: [u32; 4] = [10101, 10103, 10104, 10105]
 const LATE_START_DELAY_SECONDS: f64 = 0.08
 
-/// The windows a condition leaves, and the check it still needs while the race runs.
 pub struct Narrowed {
     pub windows: Vec<Window>
     pub live: Option<Live> = .None
@@ -120,7 +105,6 @@ pub struct Narrowed {
 
 priv fn copy_windows(windows: [Window]) -> Vec<Window> { [w for w in windows] }
 
-/// Everything a condition reads apart from its own argument.
 priv fn fact_value(fact: Fact, course: CourseData, who: EvalRunner, race: RaceParameters) -> Option<f64> {
     match fact {
         .BasePower => .Some(who.base_stats.power.to_f64())
@@ -129,7 +113,6 @@ priv fn fact_value(fact: Fact, course: CourseData, who: EvalRunner, race: RacePa
         .BaseGuts => .Some(who.base_stats.guts.to_f64())
         .BaseWit => .Some(who.base_stats.wit.to_f64())
         .Motivation => .Some((who.mood.value() + 3).to_f64())
-        // Betting rank, 1 for the favourite. 0 means nobody supplied one, which passes.
         .Popularity => if who.popularity > 0 { .Some(who.popularity.to_f64()) } else { .None }
         .CornerCount => .Some(course.corners.len().to_f64())
         .CourseDistance => .Some(course.distance)
@@ -204,9 +187,7 @@ priv fn slope_windows(course: CourseData, uphill: bool) -> Vec<Window> {
     out
 }
 
-/// Corners numbered 1 to 4 count back from the finish, so `corner==4` is the last one on any
-/// course, and a longer course repeats the numbers. 0 means everywhere that is not a corner.
-priv fn numbered_corners(number: i64, course: CourseData) -> Vec<Window> {
+priv fn corners_counted_from_finish(number: i64, course: CourseData) -> Vec<Window> {
     let out: Vec<Window> = []
     if number == 0 {
         let last_end: f64 = 0.0
@@ -228,7 +209,6 @@ priv fn numbered_corners(number: i64, course: CourseData) -> Vec<Window> {
     out
 }
 
-/// The slope windows for 1 (uphill), 2 (downhill) or 0 (flat).
 priv fn slope_type_windows(kind: i64, course: CourseData) -> Vec<Window> {
     if kind != 0 { return slope_windows(course, kind == 1) }
     let out: Vec<Window> = []
@@ -242,7 +222,6 @@ priv fn slope_type_windows(kind: i64, course: CourseData) -> Vec<Window> {
     out
 }
 
-/// Drops the part of each window a runner passes in its first `seconds`.
 priv fn after_seconds(windows: [Window], seconds: f64, course: CourseData) -> Vec<Window> {
     if seconds <= 0.0 { return copy_windows(windows) }
     let base_speed = 20.0 - (course.distance - 2000.0) / 1000.0
@@ -256,7 +235,6 @@ priv fn after_seconds(windows: [Window], seconds: f64, course: CourseData) -> Ve
     out
 }
 
-/// Keeps the phases whose place range can satisfy an order condition.
 priv fn order_windows(
     rule: Rule, cmp: Cmp, arg: i64, windows: [Window], course: CourseData, race: RaceParameters,
 ) -> Vec<Window> fails { ConditionError } {
@@ -268,8 +246,6 @@ priv fn order_windows(
         .OrderOutOfTop(rate) => (rate * field.to_f64()).round()
         _ => arg.to_f64()
     }
-    // `==1` on a top or out-of-top rule asks the same as a comparison against the cut-off place,
-    // except that one failing phase rules out every later one.
     let cumulative = rule is .OrderInTop(_) || rule is .OrderOutOfTop(_)
     let asked = if rule is .OrderInTop(_) { Cmp.Lte } else if rule is .OrderOutOfTop(_) { Cmp.Gte } else { cmp }
     for r in ranges {
@@ -313,7 +289,6 @@ priv fn order_windows(
     clip_each(windows, kept)
 }
 
-/// The stretch a `==` geometry rule allows.
 priv fn geometry(rule: Rule, arg: i64, course: CourseData) -> Vec<Window> fails { ConditionError } {
     let length = course.distance
     match rule {
@@ -407,7 +382,6 @@ priv fn geometry(rule: Rule, arg: i64, course: CourseData) -> Vec<Window> fails 
             out
         }
         _ => {
-            // What is left takes part of a phase, sometimes only its straights.
             let phase = phase_of(arg)?
             let from = phase_start(length, phase)
             let to = phase_end(length, phase)
@@ -423,7 +397,6 @@ priv fn geometry(rule: Rule, arg: i64, course: CourseData) -> Vec<Window> fails 
     }
 }
 
-/// The stretch `phase <cmp> arg` allows.
 priv fn phase_window(cmp: Cmp, arg: i64, course: CourseData, race: RaceParameters) -> Window fails { ConditionError } {
     if cmp == .Neq { fail ConditionError.Unsupported }
     let length = course.distance
@@ -449,7 +422,6 @@ priv fn phase_window(cmp: Cmp, arg: i64, course: CourseData, race: RaceParameter
     }
 }
 
-/// Whether a yes-or-no rule about the race holds.
 priv fn race_check(
     rule: Rule, cmp: Cmp, arg: i64, course: CourseData, who: EvalRunner, race: RaceParameters,
 ) -> bool fails { ConditionError } {
@@ -493,7 +465,6 @@ priv fn race_check(
     }
 }
 
-/// Applies `condition <cmp> arg` to `windows`.
 pub fn Condition.narrow(
     c: Condition, cmp: Cmp, arg: i64, windows: [Window],
     course: CourseData, who: EvalRunner, race: RaceParameters, resolution: Resolution,
@@ -560,15 +531,11 @@ pub fn Condition.narrow(
             need(arg == 0 || arg == 1, "must be is_badstart==0 or ==1")?
             live_check(copy_windows(windows), .StartDelay, if arg == 1 { .Gt } else { .Lte }, LATE_START_DELAY_SECONDS)
         }
-        // A good start is the absence of a late one.
         .GoodStart => {
             if !eq { fail ConditionError.Unsupported }
             need(arg == 0 || arg == 1, "must be is_goodstart==0 or ==1")?
             live_check(copy_windows(windows), .StartDelay, if arg == 1 { .Lte } else { .Gt }, LATE_START_DELAY_SECONDS)
         }
-        // Lanes are measured from the inner fence, so a runner is on the inner side while it sits in
-        // the inner half of the course. The half-width split is an assumption: no source pins the
-        // game's boundary, and the data only ever compares against 0.
         .LaneType => {
             if !eq { fail ConditionError.Unsupported }
             need(arg == 0 || arg == 1, "must be lane_type==0 or ==1")?
@@ -604,7 +571,7 @@ pub fn Condition.narrow(
         .Corner => {
             if cmp != .Eq && cmp != .Neq { fail ConditionError.Unsupported }
             need_sorted_corners(course)?
-            let corners = numbered_corners(arg, course)
+            let corners = corners_counted_from_finish(arg, course)
             Narrowed { windows: if eq { clip_each(windows, corners) } else { subtract_windows(windows, corners) } }
         }
         .AfterFinalCorner => {

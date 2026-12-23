@@ -1,9 +1,7 @@
 namespace honse
 
-/// Where inside its allowed windows a skill's trigger lands.
 @derive(Copy, Eq)
 pub enum SamplePolicy {
-    /// The first window, as soon as the runner reaches it.
     Immediate,
     Random,
     CornerRandom,
@@ -12,7 +10,6 @@ pub enum SamplePolicy {
     Erlang { k: u32, lambda: f64 },
     LogNormal { mu: f64, sigma: f64 },
     Uniform,
-    /// A position the caller pinned.
     Fixed(f64),
 }
 
@@ -33,8 +30,6 @@ priv fn kind_of(p: SamplePolicy) -> PolicyKind {
     }
 }
 
-/// Picks the policy for two conditions that must both hold: the more specific one wins. `None` when
-/// one asks for a straight and the other for every corner.
 pub fn SamplePolicy.reconcile(a: SamplePolicy, b: SamplePolicy) -> Option<SamplePolicy> {
     let mine = kind_of(a)
     if mine == .Fixed { return .Some(a) }
@@ -52,11 +47,8 @@ pub fn SamplePolicy.reconcile(a: SamplePolicy, b: SamplePolicy) -> Option<Sample
     }
 }
 
-/// Length of the trigger a random policy places, in meters.
 const TRIGGER_LENGTH: f64 = 10.0
 
-/// Draws `samples` trigger lists from `windows`. The number and order of draws are part of the
-/// contract: a seed replays only if they never change.
 pub fn SamplePolicy.sample(p: SamplePolicy, windows: [Window], samples: u64, mut rng: Rng) -> Vec<Vec<Window>> {
     let out: Vec<Vec<Window>> = []
     if p is .Fixed(at) {
@@ -83,14 +75,12 @@ pub fn SamplePolicy.sample(p: SamplePolicy, windows: [Window], samples: u64, mut
     out
 }
 
-/// A whole trigger at a uniform offset inside `w`.
 priv fn place_in(w: Window, mut rng: Rng) -> Window {
     let span = std.f64.max(w.length() - TRIGGER_LENGTH, 0.0)
     let start = w.start + rng.uniform(span.to_u32()).to_f64()
     Window { start, end: start + TRIGGER_LENGTH }
 }
 
-/// Picks a window with probability proportional to its length, then a spot inside it.
 priv fn sample_by_length(windows: [Window], samples: u64, mut rng: Rng, mut out: Vec<Vec<Window>>) {
     let total: f64 = 0.0
     for w in windows { total += w.length() }
@@ -109,7 +99,6 @@ priv fn sample_by_length(windows: [Window], samples: u64, mut rng: Rng, mut out:
     }
 }
 
-/// Up to four triggers in running order, each at or after the corner the previous one used.
 priv fn place_corner_triggers(windows: [Window], mut rng: Rng) -> Vec<Window> {
     let candidates: Vec<Window> = [w for w in windows]
     candidates.sort_by { a, b => cmp_f64(a.start, b.start) }
@@ -159,7 +148,6 @@ priv fn sample_distribution(p: SamplePolicy, windows: [Window], samples: u64, mu
     }
 }
 
-/// Stretches the draws so the smallest lands on 0 and the largest on `upper`.
 priv fn normalize(draws: [f64], min: f64, max: f64, upper: f64) -> Vec<f64> {
     let range = max - min
     let out: Vec<f64> = Vec.with_capacity(draws.len())
@@ -172,7 +160,6 @@ priv fn log_normal_draws(mu: f64, sigma: f64, upper: f64, samples: u64, mut rng:
     let min = std.f64.INFINITY
     let max: f64 = 0.0
     for _ in 0..((samples + 1) / 2) {
-        // Box-Muller in polar form: reject points outside the unit circle.
         let x: f64 = 0.0
         let y: f64 = 0.0
         let r2: f64 = 0.0
@@ -205,7 +192,6 @@ priv fn erlang_draws(k: u32, lambda: f64, upper: f64, samples: u64, mut rng: Rng
         draws.push(n)
     }
     if samples == 1 {
-        // One draw has no spread to stretch, so scale it against a fixed tail instead.
         return [(upper * std.f64.min(draws[0] / 18.0, 1.0)).floor()]
     }
     normalize(draws, min, max, upper)

@@ -77,6 +77,7 @@ Versions up to 0.13.0 were written in Rust. crates.io gets no new versions.
 
 - [`docs/race-mechanics/`](docs/race-mechanics/) contains the detailed mechanics model.
 - [`docs/race-mechanics/GLOBAL.md`](docs/race-mechanics/GLOBAL.md) contains formulas and known limitations.
+- [`docs/simulation/decisions.md`](docs/simulation/decisions.md) explains the decisions behind the code, which has no comments.
 - [`docs/simulation/patterns.md`](docs/simulation/patterns.md) describes how the engine runs a race.
 
 Race mechanics are reverse-engineered and can contain errors. Update the mechanics documentation and cite the source when new evidence changes an implemented rule.

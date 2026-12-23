@@ -1,13 +1,7 @@
 namespace honse
 
-/// A condition and the token skill data spells it with.
 priv struct Entry { name: str, condition: Condition }
 
-/// Every condition token the engine understands, sorted by name so a lookup can bisect.
-///
-/// `rule` narrows the course before the race. `policy` says where inside the result the trigger
-/// lands. `live` replaces the rule in a real field, where the race itself can answer; without it the
-/// rule and policy stand in with a plausible random window.
 const CATALOG: [Entry; 139] = [
     Entry { name: "accumulatetime", condition: Condition { rule: .AccumulateTime } },
     Entry { name: "activate_count_all", condition: Condition { rule: .Live { metric: .SkillsUsed, allow: .LteGte, scale: 1.0 } } },
@@ -150,7 +144,6 @@ const CATALOG: [Entry; 139] = [
     Entry { name: "weather", condition: Condition { rule: .Fact(.Weather) } },
 ]
 
-/// Looks a condition up by its token.
 pub fn find_condition(name: str) -> Option<Condition> {
     let lo: u64 = 0
     let hi = CATALOG.len()
@@ -165,5 +158,4 @@ pub fn find_condition(name: str) -> Option<Condition> {
     .None
 }
 
-/// Every known token, sorted.
 pub fn known_condition_tokens() -> Vec<str> { [e.name.clone() for e in CATALOG] }

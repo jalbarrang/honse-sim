@@ -1,17 +1,12 @@
 namespace honse
 
-/// How much to keep about each runner.
 @derive(Copy, Eq)
 pub enum Detail {
-    /// Positions only.
     Positions,
-    /// Motion and the runner's own skills.
     Skills,
-    /// Everything.
     Full,
 }
 
-/// What one runner did in one round. The series hold a value per tick.
 pub struct RunnerRound {
     pub runner_id: u32
     pub time: Vec<f64> = []
@@ -41,7 +36,6 @@ pub struct RunnerRound {
     pub finish_position: f64 = 0.0
 }
 
-/// One round, as the runners being compared ran it. The first runner is the primary one.
 pub struct Round { pub seed: u64, pub runners: Vec<RunnerRound> }
 
 priv struct Track {
@@ -53,7 +47,6 @@ priv struct Track {
     landed: u64 = 0
 }
 
-/// Runs a round and records the first `focus` runners.
 pub fn Race.record_round(mut race: Race, seed: u64, round: u64, focus: u64, detail: Detail) -> Round {
     race.prepare_round(seed, round)
     let tracks: Vec<Track> = []
@@ -105,8 +98,7 @@ priv fn follow(mut t: Track, r: Runner, field: Field, distance: f64, detail: Det
     }
 }
 
-/// Cuts a span at the finish. An end below zero means it was still open.
-priv fn clip_span(start: f64, end: f64, distance: f64) -> (f64, f64) {
+priv fn clip_span_to_finish(start: f64, end: f64, distance: f64) -> (f64, f64) {
     (std.f64.min(start, distance), std.f64.min(if end >= 0.0 { end } else { distance }, distance))
 }
 
@@ -126,14 +118,13 @@ priv fn conclude(mut t: Track, r: Runner, distance: f64, detail: Detail) {
             start: std.f64.min(s.start, distance), end: std.f64.min(end, distance), state: s.state,
         })
     }
-    if r.dueling_start >= 0.0 { t.round.dueling = .Some(clip_span(r.dueling_start, r.dueling_end, distance)) }
+    if r.dueling_start >= 0.0 { t.round.dueling = .Some(clip_span_to_finish(r.dueling_start, r.dueling_end, distance)) }
     if r.spot_struggle_start is .Some(start) {
-        t.round.spot_struggle = .Some(clip_span(start, r.spot_struggle_end, distance))
+        t.round.spot_struggle = .Some(clip_span_to_finish(start, r.spot_struggle_end, distance))
     }
     if r.fully_charged_span is .Some(span) {
-        // Still charged at the line, the span ends where the runner stands.
         let end = if span.1 >= 0.0 { span.1 } else { r.position }
-        t.round.fully_charged = .Some(clip_span(span.0, end, distance))
+        t.round.fully_charged = .Some(clip_span_to_finish(span.0, end, distance))
         t.round.fully_charged_accel = .Some(r.fully_charged_accel)
     }
     t.round.has_achieved_full_spurt = r.has_achieved_full_spurt

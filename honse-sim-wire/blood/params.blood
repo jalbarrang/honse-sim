@@ -1,7 +1,5 @@
 namespace honse_wire
 
-// Reads and checks what a caller sends. The engine never sees a value these functions refused.
-
 priv fn known<T>(move found: Option<T>, kind: str, code: i32) -> T fails { CallError } {
     let .Some(value) = move found else { fail CallError { message: "invalid $kind code: $code" } }
     value
@@ -18,12 +16,10 @@ priv fn rewarded_stat_of(code: i32) -> honse.ThresholdStat fails { CallError } {
     known(honse.ThresholdStat.from_code(code), "courseSetStatus", code)?
 }
 
-/// Every kind of unique skill counts as one rarity.
 priv fn rarity_of(code: i32) -> honse.SkillRarity fails { CallError } {
     known(honse.SkillRarity.from_code(if code == 4 || code == 5 { 3 } else { code }), "rarity", code)?
 }
 
-/// The data writes a plain self effect as target 0.
 priv fn target_of(code: i32) -> Option<honse.SkillTarget> { honse.SkillTarget.from_code(if code == 0 { 1 } else { code }) }
 
 priv fn read_course(v: Value) -> honse.CourseData fails { CallError } {
@@ -105,7 +101,6 @@ priv fn read_number_map(v: Value) -> Map<str, f64> fails { CallError } {
     out
 }
 
-/// The settings, or the defaults for the ones a caller leaves out.
 priv fn read_settings(params: Value) -> honse.SimulationSettings fails { CallError } {
     let .Some(v) = params.find("settings") else { return honse.SimulationSettings {} }
     honse.SimulationSettings {
@@ -129,7 +124,6 @@ priv fn read_settings(params: Value) -> honse.SimulationSettings fails { CallErr
     }
 }
 
-/// An effect as sent, before anything is known about it.
 @derive(Copy)
 priv struct SentEffect { target: i32, effect: honse.RawEffect }
 
@@ -148,15 +142,12 @@ priv fn read_effect(v: Value) -> SentEffect fails { CallError } {
     }
 }
 
-/// A skill as sent. `dropped` lists effects nobody could be targeted with, as (alternative, effect,
-/// target), and `kept` says where each effect that stayed used to be.
 pub struct SentSkill {
     pub skill: honse.Skill
     pub dropped: Vec<(u64, u64, i32)>
     pub kept: Vec<Vec<u64>>
 }
 
-/// Only recoveries can be rolled at random.
 priv fn check_usage(skill_id: str, alternative: u64, index: u64, effect: honse.RawEffect) fails { CallError } {
     if honse.ValueScaling.from_usage(effect.value_usage) != .Some(.MultiplyRandom) { return }
     let .Some(kind) = honse.SkillType.from_code(effect.effect_type) else { return }
@@ -167,8 +158,6 @@ priv fn check_usage(skill_id: str, alternative: u64, index: u64, effect: honse.R
     }
 }
 
-/// Reads a skill. With `strict` off it accepts a level or a rarity the engine does not know, since a
-/// report on a whole pool must not stop at one skill.
 priv fn read_sent_skill(v: Value, strict: bool) -> SentSkill fails { CallError } {
     let skill_id = v.field("skillId")?.as_text()?
     let rarity = v.field("rarity")?.as_i32()?
@@ -183,7 +172,6 @@ priv fn read_sent_skill(v: Value, strict: bool) -> SentSkill fails { CallError }
         let places: Vec<u64> = []
         let all = sent[a].field("effects")?.as_list() { x => read_effect(x)? }?
         for e in 0..all.len() {
-            // Look at the target first, so an effect that is dropped cannot refuse the whole skill.
             if target_of(all[e].target).is_none() {
                 dropped.push((a, e, all[e].target))
                 continue
@@ -220,12 +208,10 @@ priv fn read_skill(v: Value) -> honse.Skill fails { CallError } {
     sent.skill.clone()
 }
 
-/// Skills for a coverage report.
 pub fn read_skill_pool(v: Value) -> Vec<SentSkill> fails { CallError } { v.as_list() { x => read_sent_skill(x, false)? }? }
 
 priv const PER_GREEN_USED: i32 = 14
 
-/// A scripted debuff has no caster, so its strength cannot depend on one.
 priv fn read_injected(v: Value) -> honse.InjectedDebuff fails { CallError } {
     let skill = read_skill(v.field("skill")?)?
     for a in 0..skill.alternatives.len() {
@@ -289,7 +275,6 @@ priv fn read_runner(v: Value) -> honse.CreateRunner fails { CallError } {
     }
 }
 
-/// The course, the conditions, the settings and the field, which every run takes.
 pub fn read_setup(v: Value) -> honse.RaceSetup fails { CallError } {
     honse.RaceSetup {
         settings: read_settings(v)?
@@ -329,14 +314,12 @@ pub fn read_dueling_rates(params: Value) -> honse.DuelingRates fails { CallError
     }
 }
 
-/// `fillTo`, or 9 for the older `fillMobs: true`.
 pub fn read_fill_to(v: Value) -> Option<u64> fails { CallError } {
     let size = v.optional("fillTo") { x => x.as_u64()? }?
     if size.is_some() { return size }
     if read_flag(v, "fillMobs", false)? { .Some(9) } else { .None }
 }
 
-/// The setup of a skill ranking, which names one `runner` instead of a field.
 pub fn read_rank_setup(v: Value) -> honse.RaceSetup fails { CallError } {
     honse.RaceSetup {
         settings: read_settings(v)?
@@ -355,7 +338,6 @@ pub fn read_candidates(v: Value) -> Vec<honse.RankCandidate> fails { CallError }
     }?
 }
 
-/// Which skill a comparison follows and how to score it.
 pub struct Tracking {
     pub skill_id: str
     pub fallback: honse.FallbackEffect
@@ -379,7 +361,6 @@ pub fn read_tracking(v: Value) -> Tracking fails { CallError } {
     }
 }
 
-/// The rounds of an earlier run, cut down to the primary runner.
 pub fn read_baseline(v: Value) -> Vec<honse.Round> fails { CallError } { v.list("rounds") { x => read_baseline_round(x)? }? }
 
 priv fn read_baseline_round(v: Value) -> honse.Round fails { CallError } {

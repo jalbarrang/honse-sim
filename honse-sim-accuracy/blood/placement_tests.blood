@@ -1,17 +1,9 @@
 namespace honse_accuracy
 
-// Where random skills fire, compared with two other simulators (see each file's `source`). Neither
-// is the game, so this checks a shape: even inside a phase or a straight, and an equal chance for
-// every corner whatever its length.
-//
-// A bucket may differ by 6% or by three standard errors of the reference, whichever is more. A big
-// reference makes a strict test, and a small one cannot fail on its own noise.
-
 const PLACEMENT_DIR: str = "honse-sim/tests/fixtures/placement"
 const DRAWS: u64 = 1000000
 const BATCH: u64 = 4000
 const SEED: u64 = 203497510
-/// How much of ours a bucket may hold when the reference has nothing there.
 const MISSING_SHARE: f64 = 0.002
 const TOLERANCE: f64 = 0.06
 const CORNER_RATIO_TOLERANCE: f64 = 0.01
@@ -21,7 +13,6 @@ priv struct PlacementCase {
     skill_id: str
     policy: honse.SamplePolicy
     regions: Vec<honse.Window>
-    /// How often the reference first fired in each bucket.
     seen: Vec<f64>
     total: f64
 }
@@ -71,13 +62,10 @@ priv fn first_draws(c: PlacementCase, bucket: f64) -> Vec<f64> {
     out
 }
 
-/// A region's first bucket and its last 10m read low in the reference, which writes the position one
-/// tick after a skill fires.
 priv fn is_comparable(regions: [honse.Window], low: f64, bucket: f64) -> bool {
     regions.any() { r => low >= r.start + bucket - 1e-9 && low + bucket <= r.end - 10.0 + 1e-9 }
 }
 
-/// The average count of the buckets well inside a region, and their sum.
 priv fn density(counts: [f64], r: honse.Window, bucket: f64) -> (f64, f64) {
     let from = ((r.start + bucket) / bucket).ceil().to_u64()
     let to = ((r.end - bucket) / bucket).floor().to_u64()
@@ -86,7 +74,7 @@ priv fn density(counts: [f64], r: honse.Window, bucket: f64) -> (f64, f64) {
     (sum / (to - from).to_f64(), sum)
 }
 
-priv fn drift(c: PlacementCase, bucket: f64) -> Vec<str> {
+priv fn shape_problems(c: PlacementCase, bucket: f64) -> Vec<str> {
     let ours = first_draws(c, bucket)
     let out: Vec<str> = []
     for i in 0..ours.len() {
@@ -103,8 +91,6 @@ priv fn drift(c: PlacementCase, bucket: f64) -> Vec<str> {
             out.push("${c.skill_id}: ${fixed(low, 0)}m share ${fixed(share, 5)}, reference ${fixed(theirs, 5)}")
         }
     }
-    // Per bucket, an equal chance per corner looks almost the same as a chance by length. The ratio
-    // between two corners tells them apart.
     if c.policy == .AllCornerRandom && c.regions.len() == 2 {
         let mine = density(ours, c.regions[1], bucket).0 / density(ours, c.regions[0], bucket).0
         let left = density(c.seen, c.regions[0], bucket)
@@ -130,7 +116,7 @@ test "random skills land where the reference simulators put them" {
             let skills = root.list("skills") { v => read_case(v, buckets)? }?
             for c in skills {
                 cases += 1
-                for p in drift(c, bucket) { problems.push(p.clone()) }
+                for p in shape_problems(c, bucket) { problems.push(p.clone()) }
             }
         }
         assert cases > 0

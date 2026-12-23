@@ -14,7 +14,6 @@ test "everyone finishes, in the order of their times" (seed: u64) {
     for i in 1..order.len() { assert order[i].finish_time >= order[i - 1].finish_time }
 }
 
-// Reused state must not leak from one round into the next.
 test "a round depends only on its seed" {
     let reused = mixed_race()
     run_round(mut reused, 11)
@@ -51,7 +50,6 @@ test "gates are all different and a fixed gate is kept" (seed: u64) {
     assert gates == [0, 1, 2, 3, 4, 5, 6, 7, 8]
 }
 
-/// Runs one tick with a debuff the first runner just cast.
 priv fn tick_with_debuff(mut race: Race, effect: ResolvedEffect, style: Strategy) {
     race.runners[0].emitted_debuffs.push(EmittedDebuff { skill_id: "200851", effect, target_strategy: .Some(style) })
     race.tick(TICK_SECONDS)

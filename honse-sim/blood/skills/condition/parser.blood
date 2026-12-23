@@ -1,6 +1,5 @@
 namespace honse
 
-/// A parsed condition: comparisons joined by `&` and `@` (or).
 pub enum Op {
     Compare { condition: Condition, cmp: Cmp, arg: i64 },
     And { left: Op, right: Op, policy: SamplePolicy },
@@ -37,7 +36,6 @@ pub fn ParseError.message(e: ParseError) -> str {
     }
 }
 
-/// The character whose code point is this byte.
 priv fn latin1(c: u8) -> str {
     let bytes: Vec<u8> = []
     if c < 0x80 {
@@ -55,7 +53,6 @@ priv enum Token { Int(i64), Ident(str), Cmp(Cmp), And, Or }
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_ident(c: u8) -> bool { (c >= 'a' && c <= 'z') || is_digit(c) || c == '_' }
 
-/// Reads digits from `at`, leaving it past the last one.
 priv fn read_number(input: str, mut at: u64) -> i64 {
     let value: i64 = 0
     while at < input.len() && is_digit(input.byte(at)) {
@@ -123,7 +120,6 @@ priv fn binding_power(t: Token) -> u8 {
 
 priv enum Node { Int(i64), Condition(Condition), Op(Op) }
 
-/// Parses a skill's condition string.
 pub fn parse_condition(input: str) -> Op fails { ParseError } {
     let tokens = tokenize(input)?
     let at: u64 = 0
@@ -133,7 +129,6 @@ pub fn parse_condition(input: str) -> Op fails { ParseError } {
     }
 }
 
-/// Pratt parsing: operators that bind tighter than `power` join the left side.
 priv fn expression(tokens: [Token], mut at: u64, power: u8) -> Node fails { ParseError } {
     if at >= tokens.len() { fail ParseError.UnexpectedEof }
     let left: Node = match tokens[at] {
@@ -186,7 +181,6 @@ pub fn Op.policy(op: Op) -> SamplePolicy {
     }
 }
 
-/// Narrows `windows` to where the whole condition can hold.
 pub fn Op.narrow(
     op: Op, windows: [Window], course: CourseData, who: EvalRunner, race: RaceParameters, resolution: Resolution,
 ) -> Narrowed fails { ConditionError } {
@@ -200,8 +194,6 @@ pub fn Op.narrow(
         .Or { left, right, .. } => {
             let a = left.narrow(windows, course, who, race, resolution)?
             let b = right.narrow(windows, course, who, race, resolution)?
-            // Two `corner_random` branches are tried in order: take the first the course satisfies
-            // instead of sampling both corners.
             if a.live.is_none() && b.live.is_none()
                 && left.policy() == .CornerRandom && right.policy() == .CornerRandom {
                 return if a.windows.is_empty() { b } else { a }
@@ -212,7 +204,6 @@ pub fn Op.narrow(
     }
 }
 
-/// Combines two live checks. A missing check always holds.
 priv fn join_live(move a: Option<Live>, move b: Option<Live>, both: bool) -> Option<Live> {
     match move a {
         .None => if both { b } else { if b.is_none() { .None } else { .Some(always_live()) } }

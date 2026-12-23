@@ -1,6 +1,5 @@
 namespace honse_wire
 
-/// Turns JSON into the value the npm package would have sent, for tools that run without a browser.
 pub fn value_from_json(c: std.json.Cursor) -> Value fails { std.json.Bad } {
     match c.kind()? {
         .Null => .Missing

@@ -1,8 +1,5 @@
 namespace honse
 
-// Duels between real neighbours on the final straight. Two runners must stay close for two seconds.
-// Speed, HP and place only matter on the tick the duel starts.
-
 const MAX_DISTANCE_GAP: f64 = 3.0
 const MAX_SPEED_GAP: f64 = 0.6
 const MAX_LANE_GAP_WIDTHS: f64 = 0.25
@@ -25,8 +22,6 @@ priv struct Duelist {
     eligible: bool
 }
 
-/// Whether `other` keeps this runner's window open. One that already left a duel cannot, one still
-/// dueling can.
 priv fn is_partner(me: Duelist, other: Duelist, max_lane_gap: f64) -> bool {
     other.id != me.id
         && !other.has_dueled
@@ -81,7 +76,6 @@ pub fn run_duels(mut runners: Vec<Runner>, field: Field, course: CourseData) {
                 runners[slot].dueling_start = runners[slot].position
             }
         }
-        // A runner leaves once it is far from everyone who is or was in a duel.
         if me.is_dueling && !me.forced {
             let has_other = false
             let all_far = true

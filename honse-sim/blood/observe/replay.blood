@@ -1,8 +1,5 @@
 namespace honse
 
-// A round in the shape of the game's own replay file.
-
-/// The game shows times 18% longer than its simulation runs.
 const DISPLAY_TIME_SCALE: f64 = 1.18
 const LANE_UNITS_PER_COURSE_WIDTH: f64 = 10000.0
 const MAX_U16: f64 = 65535.0
@@ -44,18 +41,15 @@ pub struct RaceReplay {
     pub events: Vec<ReplayEvent> = []
 }
 
-/// Builds a replay while a round runs. Call `follow` once before the first tick and after each one.
 pub struct ReplayRecorder {
     pub replay: RaceReplay = RaceReplay {}
     priv used: Vec<u64> = []
     priv spurt_start: Vec<Option<f64>> = []
-    /// Who each cast skill has hit, as (source, skill, one bit per target).
     priv hits: Vec<(u32, str, i32)> = []
 }
 
 priv fn units(value: f64) -> u16 { std.f64.clamp(value.round(), 0.0, MAX_U16).to_u16() }
 
-/// How far back the game thinks a rushed runner's style is.
 priv fn temptation_mode(r: Runner) -> i8 {
     if !r.is_rushed { return 0 }
     match r.strategy.base() {
@@ -69,7 +63,6 @@ pub fn ReplayRecorder.follow(mut rec: ReplayRecorder, race: Race) {
     let horses = if rec.replay.frames.is_empty() {
         [ReplayHorseFrame {} for _ in 0..race.runners.len()]
     } else {
-        // Runners already home keep their last frame.
         rec.replay.frames[rec.replay.frames.len() - 1].horses.clone()
     }
     let width = race.course.course_width
@@ -119,19 +112,16 @@ priv fn note_skills(mut rec: ReplayRecorder, r: Runner, time: f32) {
                 if !spent.contains(h) { spent.push(h) }
             }
         }
-        // A skill id outside the game's numbers has nothing a viewer could look up.
         let id = std.num.parse_i64(r.used_skills[i]) ?? continue
         if id > std.i32.MAX.to_i64() || id < std.i32.MIN.to_i64() { continue }
         rec.replay.events.push(ReplayEvent {
             frame_time: time, kind: EVENT_SKILL, params: [r.id.to_i32(), id.to_i32(), -1, 0, mask, 0],
         })
     }
-    // A mask belongs to one tick's casts.
     for h in spent { rec.hits[h] = (std.u32.MAX, "", 0) }
     rec.used[gate] = r.used_skills.len()
 }
 
-/// The rank of a value, highest first. Equal values rank by position.
 priv fn rank_desc(values: [i32], at: u64) -> u8 {
     let rank: u8 = 0
     for i in 0..values.len() {
@@ -140,7 +130,6 @@ priv fn rank_desc(values: [i32], at: u64) -> u8 {
     rank
 }
 
-/// Adds the results once the round is over.
 pub fn ReplayRecorder.finish(mut rec: ReplayRecorder, race: Race) {
     let widest: f32 = 0.0
     for frame in rec.replay.frames {

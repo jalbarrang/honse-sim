@@ -1,6 +1,5 @@
 namespace honse
 
-/// A runner still on the course, as everyone sees it at the start of a tick.
 @derive(Copy, Eq)
 pub struct Rival {
     pub id: u32
@@ -16,12 +15,8 @@ pub struct Rival {
     pub activated_advantage_effect_types: u64
 }
 
-/// The whole field at the start of a tick. Every runner reads this same picture, so it does not
-/// matter who moves first. The default is the field at the gate, where nobody has a place yet.
 pub struct Field {
-    /// Runners still on the course, by id.
     pub runners: Vec<Rival> = []
-    /// The place of each runner, by id. 0 means it has none yet.
     pub places: Vec<i64> = []
     pub previous_places: Vec<i64> = []
     pub pacer: Option<u32> = .None
@@ -30,7 +25,6 @@ pub struct Field {
     pub leader_position: Option<f64> = .None
     pub second_place_position: Option<f64> = .None
     pub last_position: Option<f64> = .None
-    /// Finishers included.
     pub num_total: i64 = 0
     pub only_front_runner: bool = false
 }
@@ -44,8 +38,7 @@ priv fn lookup_place(places: [i64], id: u32) -> Option<i64> {
 pub fn Field.order_of(f: Field, id: u32) -> Option<i64> { lookup_place(f.places, id) }
 pub fn Field.previous_order_of(f: Field, id: u32) -> Option<i64> { lookup_place(f.previous_places, id) }
 
-/// The furthest forward runner that keeps position with exactly this style.
-priv fn furthest(runners: [Runner], style: Strategy) -> Option<u32> {
+priv fn furthest_of_style(runners: [Runner], style: Strategy) -> Option<u32> {
     let best: Option<u32> = .None
     let position = std.f64.NEG_INFINITY
     for r in runners {
@@ -57,16 +50,14 @@ priv fn furthest(runners: [Runner], style: Strategy) -> Option<u32> {
     best
 }
 
-/// Who sets the pace. A front runner does. Without one, whoever set it before keeps the job, and at
-/// the start the most forward style is promoted to front runner.
 priv fn choose_pacer(mut runners: Vec<Runner>, current: Option<u32>) -> Option<u32> {
     for style in [Strategy.Runaway, Strategy.FrontRunner] {
-        let found = furthest(runners, style)
+        let found = furthest_of_style(runners, style)
         if found.is_some() { return found }
     }
     if current.is_some() { return current }
     for style in [Strategy.PaceChaser, Strategy.LateSurger, Strategy.EndCloser] {
-        if furthest(runners, style) is .Some(id) {
+        if furthest_of_style(runners, style) is .Some(id) {
             runners[id.to_u64()].position_keep_strategy = .FrontRunner
             return .Some(id)
         }
@@ -74,8 +65,6 @@ priv fn choose_pacer(mut runners: Vec<Runner>, current: Option<u32>) -> Option<u
     .None
 }
 
-/// Pictures the field. `finished` lists the runners home, in order. They hold the top places, or the
-/// last runner on the course would count as first once the leaders are in.
 pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
     f.pacer = choose_pacer(mut runners, f.pacer)
     f.pacer_position = .None
@@ -134,7 +123,6 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
     f.last_position = if count > 0 { .Some(entries[order[count - 1]].position) } else { .None }
 }
 
-/// The runners an emitted debuff aims at.
 pub fn Field.targets_of(f: Field, source: u32, target: SkillTarget, style: Option<Strategy>) -> Vec<u32> {
     let from: Option<f64> = .None
     for o in f.runners { if o.id == source { from = .Some(o.position) } }
@@ -161,7 +149,6 @@ priv fn is_style(strategy: Strategy, wanted: Option<Strategy>) -> bool {
 const FRONT_BLOCK_DISTANCE: f64 = 2.0
 const SIDE_BLOCK_DISTANCE: f64 = 1.05
 
-/// The closest runner right in front. The blocked width narrows with distance.
 pub fn Field.front_block(f: Field, r: Runner) -> Option<FrontBlock> {
     let best: Option<FrontBlock> = .None
     let best_gap = FRONT_BLOCK_DISTANCE
@@ -196,7 +183,6 @@ pub fn Field.is_overtaking(f: Field, r: Runner) -> bool {
     false
 }
 
-/// Whether someone whose style belongs further back is ahead of this runner.
 pub fn Field.is_outrun(f: Field, r: Runner) -> bool {
     for o in f.runners {
         if o.position > r.position && o.strategy.order_rank() > r.position_keep_strategy.order_rank() { return true }

@@ -4,10 +4,6 @@ namespace honse
 // Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
 // Permission to use, copy, modify, and distribute this software is freely granted,
 // provided that this notice is preserved.
-//
-// The engine carries its own `exp`, `ln`, `log10` and `pow` because a race is a chain of
-// thousands of dependent steps: one different last bit changes who wins. These give the same
-// bits on every target, and the same bits earlier releases gave.
 
 const LN2_HI: f64 = 6.93147180369123816490e-01
 const LN2_LO: f64 = 1.90821492927058770002e-10
@@ -35,7 +31,6 @@ priv fn with_high_word(x: f64, hi: u32) -> f64 {
 
 priv fn with_low_word_cleared(x: f64) -> f64 { std.f64.from_bits(x.to_bits() & 0xffffffff00000000) }
 
-/// `x * 2^n`, scaling in steps so a subnormal result rounds once.
 priv fn scalbn(x: f64, n: i32) -> f64 {
     let y = x
     let k = n
@@ -61,7 +56,6 @@ priv fn scalbn(x: f64, n: i32) -> f64 {
     y * std.f64.from_bits((1023 + k).to_u64() << 52)
 }
 
-/// `e^x`.
 pub fn exp(x: f64) -> f64 {
     let word = high_word(x)
     let negative = (word >> 31) != 0
@@ -94,7 +88,6 @@ pub fn exp(x: f64) -> f64 {
     if k == 0 { y } else { scalbn(y, k) }
 }
 
-/// A positive finite `x` split as `2^k * (1 + f)` with `1 + f` in `[sqrt(2)/2, sqrt(2))`.
 @derive(Copy)
 priv struct LogParts { f: f64, k: i32 }
 
@@ -111,7 +104,6 @@ priv fn log_parts(x: f64) -> LogParts {
     LogParts { f: std.f64.from_bits((hx.to_u64() << 32) | (bits & 0xffffffff)) - 1.0, k }
 }
 
-/// The shared `log(1 + f)` remainder polynomial, evaluated at `s = f / (2 + f)`.
 priv fn log_remainder(s: f64) -> f64 {
     let z = s * s
     let w = z * z
@@ -120,7 +112,6 @@ priv fn log_remainder(s: f64) -> f64 {
     t2 + t1
 }
 
-/// The answer for inputs a logarithm does not reduce: zero, negatives, infinity, NaN and one.
 priv fn log_special(x: f64) -> Option<f64> {
     if x == 0.0 { return .Some(std.f64.NEG_INFINITY) }
     if x < 0.0 { return .Some(std.f64.NAN) }
@@ -129,7 +120,6 @@ priv fn log_special(x: f64) -> Option<f64> {
     .None
 }
 
-/// Natural logarithm.
 pub fn ln(x: f64) -> f64 {
     if log_special(x) is .Some(y) { return y }
     let p = log_parts(x)
@@ -146,7 +136,6 @@ const INV_LN10_LO: f64 = 2.50829467116452752298e-11
 const LOG10_2_HI: f64 = 3.01029995663611771306e-01
 const LOG10_2_LO: f64 = 3.69423907715893078616e-13
 
-/// Base-10 logarithm.
 pub fn log10(x: f64) -> f64 {
     if log_special(x) is .Some(y) { return y }
     let p = log_parts(x)
@@ -181,8 +170,6 @@ const POW_CP: f64 = 9.61796693925975554329e-01
 const POW_CP_H: f64 = 9.61796700954437255859e-01
 const POW_CP_L: f64 = -7.02846165095275826516e-09
 
-/// `x^y` for `0 < x < infinity` and `|y| < 2^31`, which covers every power the race formulas take.
-/// Zero stays zero for a positive `y`.
 pub fn pow(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 { return 1.0 }
     if x.is_nan() || y.is_nan() || x < 0.0 { return std.f64.NAN }
@@ -213,7 +200,6 @@ pub fn pow(x: f64, y: f64) -> f64 {
     }
     ax = with_high_word(ax, ix.to_u32())
 
-    // log2(x) as t1 + t2, t1 holding the high bits.
     let u = ax - POW_BP[k]
     let v = 1.0 / (ax + POW_BP[k])
     let ss = u * v
@@ -237,7 +223,6 @@ pub fn pow(x: f64, y: f64) -> f64 {
     let t1 = with_low_word_cleared(((z_h + z_l) + POW_DP_H[k]) + t)
     let t2 = z_l - (((t1 - t) - POW_DP_H[k]) - z_h)
 
-    // y * log2(x), then 2 to that power.
     let y1 = with_low_word_cleared(y)
     p_l = (y - y1) * t1 + y * t2
     p_h = y1 * t1
@@ -269,7 +254,6 @@ pub fn pow(x: f64, y: f64) -> f64 {
     if (top >> 20) <= 0 { scalbn(z, e) } else { with_high_word(z, top.to_u32()) }
 }
 
-/// Orders two numbers, calling an incomparable pair equal.
 pub fn cmp_f64(a: f64, b: f64) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }

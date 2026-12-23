@@ -22,13 +22,11 @@ pub struct RaceEvent {
     pub position: f64
     pub tick: i64
     pub skill_id: Option<str> = .None
-    /// The others in the same duel or spot struggle.
     pub other_runner_ids: Vec<u32> = []
     pub finish_place: Option<u32> = .None
     pub finish_time: Option<f64> = .None
 }
 
-/// What a runner was doing on the last tick.
 @derive(Copy, Eq)
 priv struct Seen {
     rushed: bool = false
@@ -45,7 +43,6 @@ priv struct Seen {
     landed: u64 = 0
 }
 
-/// Writes down what changed on each tick of a round.
 pub struct EventLog {
     pub events: Vec<RaceEvent> = []
     priv seen: Vec<Seen> = []
@@ -61,8 +58,7 @@ priv fn others_in(seen: [Seen], me: u32, dueling: bool) -> Vec<u32> {
     out
 }
 
-/// Ticks are counted from zero.
-priv fn tick_number(race: Race) -> i64 { std.num.max((race.time * 15.0).round().to_i64() - 1, 0) }
+priv fn tick_number(race: Race) -> i64 { std.num.max((race.time * TICKS_PER_SECOND).round().to_i64() - 1, 0) }
 
 pub fn EventLog.follow(mut log: EventLog, race: Race) {
     let tick = tick_number(race)

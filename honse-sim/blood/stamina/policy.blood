@@ -1,6 +1,5 @@
 namespace honse
 
-/// Speed each mechanic is adding right now, in m/s.
 @derive(Copy, Eq)
 pub struct SpeedContributions {
     pub position_keep: f64 = 0.0
@@ -13,7 +12,6 @@ pub fn SpeedContributions.total(c: SpeedContributions) -> f64 {
     c.position_keep + c.downhill + c.dueling + c.spot_struggle
 }
 
-/// What stamina use depends on this tick.
 @derive(Copy, Eq)
 pub struct RaceState {
     pub phase: Phase
@@ -27,7 +25,6 @@ pub struct RaceState {
     pub contributions: SpeedContributions
 }
 
-/// A state that changes how fast HP drains, directly or through the speed it adds.
 @derive(Copy, Eq)
 pub enum StatusCause { Downhill, Rushed, SpotStruggle, PaceDown, PaceUp, Dueling }
 
@@ -39,7 +36,6 @@ priv fn is_active(cause: StatusCause, s: RaceState) -> bool {
         .Rushed => s.is_rushed
         .SpotStruggle => s.in_spot_struggle
         .PaceDown => s.position_keep_state == .PaceDown
-        // Every other position-keep state raises speed, so read the speed it adds.
         .PaceUp => s.position_keep_state != .PaceDown && s.contributions.position_keep != 0.0
         .Dueling => s.contributions.dueling != 0.0
     }
@@ -48,7 +44,6 @@ priv fn is_active(cause: StatusCause, s: RaceState) -> bool {
 priv fn speed_from(cause: StatusCause, s: RaceState) -> f64 {
     match cause {
         .Downhill => s.contributions.downhill
-        // Rushing forces position keeping and adds no speed itself: charging it would count pace-up twice.
         .Rushed => 0.0
         .SpotStruggle => s.contributions.spot_struggle
         .PaceDown => s.contributions.position_keep
@@ -57,10 +52,8 @@ priv fn speed_from(cause: StatusCause, s: RaceState) -> f64 {
     }
 }
 
-/// Where a runner's HP went.
 @derive(Copy, Eq, bind.Pack)
 pub struct StaminaLedger {
-    /// What the race would have cost with no mechanic active.
     pub baseline_spent: f64 = 0.0
     pub total_spent: f64 = 0.0
     pub downhill: f64 = 0.0
@@ -73,7 +66,6 @@ pub struct StaminaLedger {
     pub total_drained_by_effects: f64 = 0.0
     pub recovery_procs: u32 = 0
     pub max_hp: f64 = 0.0
-    /// HP held over the cost of a full spurt when the runner decided. Negative is a deficit.
     pub spurt_margin: Option<f64> = .None
     pub spurt_hp_required: Option<f64> = .None
 }
@@ -89,8 +81,6 @@ priv fn charge(mut ledger: StaminaLedger, cause: StatusCause, amount: f64) {
     }
 }
 
-/// A runner's HP bar. With `enabled` off it never drains and every runner gets a full spurt, which
-/// is what a run without the health system asks for.
 @derive(Copy, Eq)
 pub struct Stamina {
     pub enabled: bool = false
@@ -106,8 +96,7 @@ pub struct Stamina {
     priv ledger: StaminaLedger = StaminaLedger {}
 }
 
-/// A pinned spurt this close to the late-race line is the full spurt: the game logs the first frame
-/// past the line.
+pub const NO_SPURT_DELAY: f64 = -1.0
 const PINNED_FULL_SPURT_TOLERANCE_METERS: f64 = 3.0
 const WIT_ROLL_DENOMINATOR: u32 = 100000
 
@@ -121,7 +110,6 @@ pub fn Stamina.new(course: CourseData, ground: GroundCondition, move rng: Rng) -
     }
 }
 
-/// Fills the bar for a new round.
 pub fn Stamina.start(mut s: Stamina, strategy: Strategy, stats: RunnerStats) {
     if !s.enabled { return }
     s.max_hp = max_hp(stats.stamina, strategy, s.distance)
@@ -138,7 +126,6 @@ pub fn Stamina.current(s: Stamina) -> f64 { s.hp }
 pub fn Stamina.is_full_spurt(s: Stamina) -> bool { s.full_spurt }
 pub fn Stamina.spent(s: Stamina) -> Option<StaminaLedger> { if s.enabled { .Some(s.ledger) } else { .None } }
 
-/// The drain multiplier from every active state except `without`.
 priv fn status_modifier(state: RaceState, without: Option<StatusCause>) -> f64 {
     let modifier: f64 = 1.0
     if state.is_downhill_mode && without != .Some(.Downhill) { modifier *= 0.4 }
@@ -166,9 +153,6 @@ pub fn Stamina.tick(mut s: Stamina, state: RaceState, dt: f64) {
     if !s.enabled { return }
     let speed = state.current_speed
     let drain = drain_rate(s, state, speed, status_modifier(state, .None)) * dt
-    // Price each active cause against this same tick without it: its multiplier gone and the speed it
-    // added gone. The speed half assumes the runner has reached its target speed, so it overstates a
-    // little while accelerating.
     for cause in STATUS_CAUSES {
         if !is_active(cause, state) { continue }
         let modifier = status_modifier(state, .Some(cause))
@@ -181,7 +165,6 @@ pub fn Stamina.tick(mut s: Stamina, state: RaceState, dt: f64) {
     s.hp -= drain
 }
 
-/// Restores (or, when negative, drains) a share of the full bar.
 pub fn Stamina.recover(mut s: Stamina, share: f64) {
     if !s.enabled { return }
     let before = s.hp
@@ -195,10 +178,8 @@ pub fn Stamina.recover(mut s: Stamina, share: f64) {
     }
 }
 
-/// The states that can still be active on the last leg.
 priv fn last_leg(state: RaceState) -> RaceState { RaceState { phase: .LateRace, in_spot_struggle: false, ..state } }
 
-/// Every slower spurt the bar can pay for, as (where it starts, its speed), quickest finish first.
 priv fn spurt_candidates(s: Stamina, state: RaceState, max_speed: f64, cruise: f64) -> Vec<(f64, f64)> {
     let leg = last_leg(state)
     let modifier = status_modifier(leg, .None)
@@ -221,16 +202,14 @@ priv fn spurt_candidates(s: Stamina, state: RaceState, max_speed: f64, cruise: f
     out
 }
 
-/// Decides the last spurt: (where it starts, its speed). A start of -1 is a full spurt, right away.
-/// `pinned` replays a known spurt position instead of rolling for one.
 pub fn Stamina.choose_spurt(mut s: Stamina, state: RaceState, max_speed: f64, cruise: f64, pinned: Option<f64>) -> (f64, f64) {
-    if !s.enabled { return (-1.0, max_speed) }
+    if !s.enabled { return (NO_SPURT_DELAY, max_speed) }
     if pinned is .Some(at) {
         if at <= phase_start(s.distance, .LateRace) + PINNED_FULL_SPURT_TOLERANCE_METERS {
             s.full_spurt = true
-            return (-1.0, max_speed)
+            return (NO_SPURT_DELAY, max_speed)
         }
-        let best: (f64, f64) = (-1.0, max_speed)
+        let best: (f64, f64) = (NO_SPURT_DELAY, max_speed)
         let best_gap = std.f64.INFINITY
         for c in spurt_candidates(s, state, max_speed, cruise) {
             let gap = (c.0 - at).abs()
@@ -246,11 +225,11 @@ pub fn Stamina.choose_spurt(mut s: Stamina, state: RaceState, max_speed: f64, cr
     s.ledger.spurt_hp_required = .Some(needed)
     if s.hp >= needed {
         s.full_spurt = true
-        return (-1.0, max_speed)
+        return (NO_SPURT_DELAY, max_speed)
     }
     let candidates = spurt_candidates(s, state, max_speed, cruise)
     for c in candidates {
         if s.rng.uniform(WIT_ROLL_DENOMINATOR).to_f64() <= s.subpar_accept_chance { return c }
     }
-    if candidates.is_empty() { (-1.0, max_speed) } else { candidates[candidates.len() - 1] }
+    if candidates.is_empty() { (NO_SPURT_DELAY, max_speed) } else { candidates[candidates.len() - 1] }
 }

@@ -20,8 +20,7 @@ priv fn cruising() -> RaceState {
     }
 }
 
-/// What 300 ticks in one state cost.
-priv fn bill(state: RaceState) -> StaminaLedger {
+priv fn ledger_after_300_ticks(state: RaceState) -> StaminaLedger {
     let s = stamina_at_start()
     for _ in 0..300 { s.tick(state, TICK_SECONDS) }
     s.spent() ?? StaminaLedger {}
@@ -30,7 +29,7 @@ priv fn bill(state: RaceState) -> StaminaLedger {
 priv fn close(a: f64, b: f64) -> bool { near(a, b, std.f64.max(b.abs(), 1.0) * 1e-9) }
 
 test "with nothing going on the baseline is the whole bill" {
-    let l = bill(cruising())
+    let l = ledger_after_300_ticks(cruising())
     assert l.total_spent > 0.0
     assert close(l.baseline_spent, l.total_spent)
     assert l.downhill == 0.0 && l.rushed == 0.0 && l.spot_struggle == 0.0 && l.pace_down == 0.0
@@ -39,7 +38,7 @@ test "with nothing going on the baseline is the whole bill" {
 test "downhill mode saves 60%" {
     let state = cruising()
     state.is_downhill_mode = true
-    let l = bill(state)
+    let l = ledger_after_300_ticks(state)
     assert close(l.total_spent, l.baseline_spent * 0.4)
     assert close(l.downhill, -l.baseline_spent * 0.6)
 }
@@ -47,7 +46,7 @@ test "downhill mode saves 60%" {
 test "dueling costs HP through its speed alone" {
     let state = cruising()
     state.contributions.dueling = 0.35
-    let l = bill(state)
+    let l = ledger_after_300_ticks(state)
     assert l.dueling > 0.0
     assert close(l.dueling, l.total_spent - l.baseline_spent)
 }
@@ -56,12 +55,12 @@ test "pacing up costs and pacing down saves, each on its own line" {
     let up = cruising()
     up.position_keep_state = .PaceUp
     up.contributions.position_keep = 0.8
-    let paid = bill(up)
+    let paid = ledger_after_300_ticks(up)
     assert paid.pace_up > 0.0 && paid.pace_down == 0.0
     let down = cruising()
     down.position_keep_state = .PaceDown
     down.contributions.position_keep = -0.9
-    let saved = bill(down)
+    let saved = ledger_after_300_ticks(down)
     assert saved.pace_down < 0.0 && saved.pace_up == 0.0
 }
 
@@ -69,7 +68,7 @@ test "rushing in a spot struggle costs more than both apart" {
     let state = cruising()
     state.is_rushed = true
     state.in_spot_struggle = true
-    let l = bill(state)
+    let l = ledger_after_300_ticks(state)
     assert close(l.total_spent, l.baseline_spent * 3.6)
     assert close(l.rushed, l.baseline_spent * (3.6 - 1.4))
     assert close(l.spot_struggle, l.baseline_spent * (3.6 - 1.6))
@@ -98,8 +97,6 @@ priv fn three_runner_race() -> Race {
     (move setup).build(.Contested)
 }
 
-// Finish time and final HP, to the last bit, as the Rust engine had them. A change to the mechanics
-// that moves them must capture new numbers and say why.
 test "a known race ends exactly as it always did" {
     let race = three_runner_race()
     run_round(mut race, 575032)

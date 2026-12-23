@@ -1,8 +1,5 @@
 namespace honse
 
-// Front runners fight for the lead early on. Runaways and front runners never mix: each style starts
-// at most one struggle per race.
-
 const ENTRY_DISTANCE_GAP: f64 = 3.75
 const ENTRY_LANE_GAP_WIDTHS: f64 = 0.165
 const ENTRY_WINDOW_SECTIONS: f64 = 6.0
@@ -16,7 +13,6 @@ pub struct SpotStruggles {
     pub started: Vec<Strategy> = []
 }
 
-/// Starts a struggle for each style whose leaders are bunched together.
 pub fn SpotStruggles.start(mut s: SpotStruggles, mut runners: Vec<Runner>, course_width: f64) {
     if !s.unlocked {
         for r in runners { if r.finished || r.position >= UNLOCK_DISTANCE { s.unlocked = true } }
@@ -24,7 +20,7 @@ pub fn SpotStruggles.start(mut s: SpotStruggles, mut runners: Vec<Runner>, cours
     }
     for style in [Strategy.FrontRunner, Strategy.Runaway] {
         if s.started.contains(style) { continue }
-        let group = bunched(runners, style, course_width)
+        let group = struggle_group(runners, style, course_width)
         if group.is_empty() { continue }
         s.started.push(style)
         for i in group {
@@ -32,14 +28,12 @@ pub fn SpotStruggles.start(mut s: SpotStruggles, mut runners: Vec<Runner>, cours
             runners[i].spot_struggle_timer.t = 0.0
             runners[i].in_spot_struggle = true
             runners[i].spot_struggle_start = .Some(runners[i].position)
-            // Every struggle ends at the same section, wherever it started.
             runners[i].spot_struggle_end = (section * END_SECTION).floor()
         }
     }
 }
 
-/// The runners of a style within reach of its leader, or none when they do not make a group.
-priv fn bunched(runners: [Runner], style: Strategy, course_width: f64) -> Vec<u64> {
+priv fn struggle_group(runners: [Runner], style: Strategy, course_width: f64) -> Vec<u64> {
     let members: Vec<u64> = []
     for i in 0..runners.len() {
         if !runners[i].finished && runners[i].spot_struggle_start.is_none() && runners[i].strategy == style { members.push(i) }
@@ -61,7 +55,6 @@ priv fn bunched(runners: [Runner], style: Strategy, course_width: f64) -> Vec<u6
     if group.len() < 2 || !in_window { [] } else { group }
 }
 
-/// Ends the struggle of every runner that has lost touch with the others in it.
 pub fn end_lost_struggles(mut runners: Vec<Runner>, course_width: f64) {
     let exits: Vec<u64> = []
     for i in 0..runners.len() {

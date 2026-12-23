@@ -1,8 +1,5 @@
 namespace honse_wire
 
-// Writes results in the shape callers read. Every object says how many fields follow, so a field
-// added here must raise the count next to it.
-
 priv fn write_entries(mut o: Out, entries: [honse.EffectEntry]) {
     o.list(entries.len())
     for e in entries {
@@ -104,7 +101,6 @@ priv fn write_runner(mut o: Out, r: honse.RunnerRound, detail: honse.Detail) {
             o.bool_field("firstPositionInLateRace", r.first_position_in_late_race)
             write_ledger(mut o, r.stamina)
             write_texts(mut o, "usedSkills", r.used_skills)
-            // A round only ends once everyone is home.
             o.bool_field("finished", true)
             o.f64_field("finishPosition", r.finish_position)
             write_motion(mut o, r)
@@ -243,7 +239,6 @@ pub fn write_race_sim(mut o: Out, result: honse.RaceSimResult) {
     }
 }
 
-/// What a tick callback receives.
 pub fn write_runner_tick(mut o: Out, r: honse.Runner) {
     o.object(7)
     o.int_field("runnerId", r.id.to_i64())
@@ -411,7 +406,6 @@ pub fn write_ranking(mut o: Out, entries: [honse.SkillRankEntry]) {
     }
 }
 
-/// Lists the skills that lose an effect, and why.
 pub fn write_support_report(mut o: Out, pool: [SentSkill]) {
     let lossy: Vec<u64> = []
     for i in 0..pool.len() { if count_dropped(pool[i]) > 0 { lossy.push(i) } }
@@ -437,7 +431,6 @@ priv fn count_dropped(sent: SentSkill) -> u64 {
     count
 }
 
-/// Writes one alternative's losses in the order the effects were sent.
 priv fn write_dropped(mut o: Out, sent: SentSkill, alternative: u64, unmodeled: [(u64, honse.Unmodeled)]) {
     let rows: Vec<(u64, str, i32)> = []
     for d in sent.dropped { if d.0 == alternative { rows.push((d.1, "unmodeledTarget", d.2)) } }

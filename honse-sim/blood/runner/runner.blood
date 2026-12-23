@@ -1,5 +1,7 @@
 namespace honse
 
+pub const OPEN_SPAN_END: f64 = -1.0
+
 @derive(Copy, Eq)
 pub struct RunnerAptitudes {
     pub distance: Aptitude
@@ -7,21 +9,17 @@ pub struct RunnerAptitudes {
     pub surface: Aptitude
 }
 
-/// A stretch where the caller pins the runner's place.
 @derive(Copy, Eq)
 pub struct ForcedRank { pub start: f64, pub end: f64, pub rank: i64 }
 
-/// A debuff the caller drops on the runner at a position.
 @derive(Eq)
 pub struct InjectedDebuff { pub skill: Skill, pub position: f64 }
 
-/// What the caller says about one runner.
 pub struct CreateRunner {
     pub outfit_id: str
     pub name: str
     pub mood: Mood
     pub strategy: Strategy
-    /// Betting rank, 1 for the favourite. 0 is unknown.
     pub popularity: i64 = 0
     pub team: Option<i32> = .None
     pub aptitudes: RunnerAptitudes
@@ -41,9 +39,9 @@ pub struct CreateRunner {
 
 @derive(Copy, Eq)
 pub struct SpeedModifiers {
-    pub target_speed: Accumulator = Accumulator {}
-    pub current_speed: Accumulator = Accumulator {}
-    pub accel: Accumulator = Accumulator {}
+    pub target_speed: CompensatedSum = CompensatedSum {}
+    pub current_speed: CompensatedSum = CompensatedSum {}
+    pub accel: CompensatedSum = CompensatedSum {}
     pub one_frame_accel: f64 = 0.0
     pub evolved_duration_scale: f64 = 1.0
 }
@@ -54,11 +52,9 @@ pub struct Hill { pub start: f64, pub end: f64, pub slope: f64 }
 @derive(Copy, Eq)
 pub enum LaneMode { Normal, Overtake }
 
-/// A stay in one position-keep state. `end` is 0 while it is still open.
 @derive(Copy, Eq)
 pub struct PositionKeepSpan { pub start: f64, pub end: f64, pub state: PositionKeepState }
 
-/// A debuff that landed.
 @derive(Eq)
 pub struct LandedDebuff {
     pub skill_id: str
@@ -67,7 +63,6 @@ pub struct LandedDebuff {
     pub target: SkillTarget
 }
 
-/// The effects running on a runner, by what they change.
 @derive(std.Default)
 pub struct ActiveEffects {
     pub target_speed: Vec<ActiveSkill> = []
@@ -77,9 +72,7 @@ pub struct ActiveEffects {
     pub change_lane: Vec<ActiveSkill> = []
 }
 
-/// One runner: what the caller configured, then everything the race changes.
 pub struct Runner {
-    // Configuration.
     pub id: u32
     pub name: str
     pub strategy: Strategy
@@ -105,7 +98,6 @@ pub struct Runner {
     pub horse_lane: f64
     pub distance_type: DistanceType
 
-    // Settings the race assigns.
     pub wit_checks_enabled: bool = true
     pub rushed_enabled: bool = true
     pub dueling_enabled: bool = true
@@ -115,14 +107,11 @@ pub struct Runner {
     pub isolate_skill_rng: bool = false
     pub stamina_drain_overrides: Map<str, f64> = Map.new()
 
-    // Stats. Green skills change these during the round.
     pub base_stats: RunnerStats = RunnerStats {}
     pub adjusted_stats: RunnerStats = RunnerStats {}
-    /// Power that skills added, kept apart because Charge Up leaves the ground penalty out.
     pub power_skill_modifier: f64 = 0.0
     pub stamina: Stamina = Stamina {}
 
-    // One stream per mechanic, so a mechanic that draws more cannot disturb another.
     pub runner_seed: u32 = 0
     pub rng: Rng = Rng.zeroed()
     pub rushed_rng: Rng = Rng.zeroed()
@@ -136,7 +125,6 @@ pub struct Runner {
     pub sync_rng: Rng = Rng.zeroed()
     pub random_lot: i64 = 0
 
-    // Motion.
     pub position: f64 = 0.0
     pub current_speed: f64 = 0.0
     pub target_speed: f64 = 0.0
@@ -150,7 +138,6 @@ pub struct Runner {
     pub modifiers: SpeedModifiers = SpeedModifiers {}
     pub contributions: SpeedContributions = SpeedContributions {}
 
-    // Clock and phase.
     pub accumulate_time: Timer = Timer {}
     pub condition_timer: Timer = Timer { t: -1.0 }
     pub phase: Phase = .EarlyRace
@@ -162,7 +149,6 @@ pub struct Runner {
     pub finished: bool = false
     pub finish_time: f64 = 0.0
 
-    // Lanes.
     pub current_lane: f64 = 0.0
     pub target_lane: f64 = 0.0
     pub extra_move_lane: f64 = -1.0
@@ -173,46 +159,38 @@ pub struct Runner {
     pub lane_mode: LaneMode = .Normal
     pub overtake_linger_left: f64 = 0.0
 
-    // Place in the field.
     pub first_position_in_late_race: bool = false
     pub order_min_since_grace: Option<i64> = .None
     pub order_max_since_grace: Option<i64> = .None
 
-    // Hills.
     pub hills: Vec<Hill> = []
     pub current_hill: Option<u64> = .None
     pub next_hill: u64 = 0
     pub slope: f64 = 0.0
 
-    // Guesses about neighbours, for a run without a real field.
     pub guessed_side_block: bool = true
     pub guessed_overtake: bool = false
 
-    // Last spurt.
     pub is_last_spurt: bool = false
     pub last_spurt_speed: f64 = 0.0
-    pub last_spurt_transition: f64 = -1.0
+    pub last_spurt_transition: f64 = NO_SPURT_DELAY
     pub has_achieved_full_spurt: bool = false
     pub non_full_spurt_velocity_diff: Option<f64> = .None
     pub non_full_spurt_delay_distance: Option<f64> = .None
     pub out_of_hp: bool = false
     pub out_of_hp_position: Option<f64> = .None
 
-    // Rushed.
     pub is_rushed: bool = false
     pub has_been_rushed: bool = false
     pub rushed_enter_position: Option<f64> = .None
     pub rushed_timer: Timer = Timer {}
     pub rushed_max_duration: f64 = RUSHED_MAX_DURATION
-    /// A Frenzied debuff fixed the duration, so the runner cannot snap out early.
     pub rushed_timer_locked: bool = false
-    /// Each spell as (start, end). `end` is -1 while it is open.
     pub rushed_spans: Vec<(f64, f64)> = []
     pub strategy_before_rush: Strategy
     pub forced_rushed_index: u64 = 0
     pub is_in_forced_rushed: bool = false
 
-    // Dueling.
     pub is_dueling: bool = false
     pub can_duel: Option<bool> = .None
     pub dueling_timer: Timer = Timer {}
@@ -222,7 +200,6 @@ pub struct Runner {
     pub forced_dueling_index: u64 = 0
     pub is_in_forced_dueling: bool = false
 
-    // Spot struggle.
     pub in_spot_struggle: bool = false
     pub has_spot_struggle: bool = false
     pub spot_struggle_distance_exited: bool = false
@@ -232,12 +209,10 @@ pub struct Runner {
     pub forced_spot_struggle_index: u64 = 0
     pub is_in_forced_spot_struggle: bool = false
 
-    // Downhill.
     pub is_downhill_mode: bool = false
     pub last_downhill_check_frame: i64 = 0
     pub forced_downhill_index: u64 = 0
 
-    // Conserving power, then releasing it as Fully Charged.
     pub conserve_power_stat: f64 = 0.0
     pub conserved_power: f64 = 0.0
     pub conserve_power_restart_left: f64 = 0.0
@@ -249,12 +224,9 @@ pub struct Runner {
     pub fully_charged_timer: Timer = Timer {}
     pub fully_charged_duration: f64 = 0.0
     pub fully_charged_accel: f64 = 0.0
-    /// (start, end). `end` is -1 while it is open.
     pub fully_charged_span: Option<(f64, f64)> = .None
 
-    // Skills.
     pub own_effects: ActiveEffects = ActiveEffects {}
-    /// Effects other runners put here.
     pub received_effects: ActiveEffects = ActiveEffects {}
     pub skills_activated_count: i64 = 0
     pub skills_activated_phase_map: [i64; 4] = [0, 0, 0, 0]
@@ -264,18 +236,15 @@ pub struct Runner {
     pub green_skills_used: Set<str> = Set.new()
     pub skill_cooldown_until: Map<str, f64> = Map.new()
     pub skill_wit_passes: Map<str, bool> = Map.new()
-    /// Bit `n` is set once a skill of this runner has helped it with effect type `n`.
     pub activated_advantage_effect_types: u64 = 0
     pub landed_debuffs: Vec<LandedDebuff> = []
     pub emitted_debuffs: Vec<EmittedDebuff> = []
     pub pending_skills: Vec<PendingSkill> = []
     pub pending_debuffs: Vec<PendingDebuff> = []
     pub pending_removal: Set<str> = Set.new()
-    /// Triggers depend only on the race, so the first round builds them and the rest reuse them.
     pub triggers: Vec<SkillTrigger> = []
     pub triggers_built: bool = false
 
-    // Position keeping.
     pub position_keep_strategy: Strategy
     pub position_keep_state: PositionKeepState = .Idle
     pub position_keep_speed: f64 = 1.0
@@ -290,7 +259,6 @@ pub struct Runner {
 
 const SECTION_COUNT: f64 = 24.0
 
-/// Orders skills by numeric base id, then by full id. Skills fire in this order.
 priv fn sort_skills(mut skills: Vec<Skill>) {
     skills.sort_by { a, b =>
         let left = std.num.parse_u64(base_skill_id(a.skill_id)) ?? std.u64.MAX
@@ -334,19 +302,15 @@ pub fn Runner.create(id: u32, course: CourseData, ground: GroundCondition, move 
     }
 }
 
-/// How a race prepares every runner of a round.
 @derive(Copy, Eq)
 pub struct RoundPlan {
     pub base_speed: f64
     pub resolution: Resolution
-    /// How many sections position keeping lasts.
     pub position_keep_sections: f64
     pub skill_samples: u64
     pub round: u64
 }
 
-/// Resets the runner for a round. Everything here depends only on the seed and the race, and the
-/// order matters: each step may draw numbers or read what an earlier one set.
 pub fn Runner.prepare(mut r: Runner, seed: u32, course: CourseData, race: RaceParameters, plan: RoundPlan) {
     r.base_stats = r.initial_base_stats
     r.adjusted_stats = r.initial_adjusted_stats
@@ -380,11 +344,9 @@ pub fn Runner.prepare(mut r: Runner, seed: u32, course: CourseData, race: RacePa
 
     r.reset_motion(plan.base_speed)
     r.reset_skills(course, race, plan)
-    // The rushed roll reads gate skills off the pending list, so it comes before they fire.
     r.roll_rushed()
     let at_gate = Field {}
     r.process_skills(at_gate)
-    // A scripted delay wins over the draw and over gate skills.
     if r.forced_start_delay is .Some(delay) { r.start_delay = delay }
     r.start_delay_left = r.start_delay
     r.set_speeds(plan.base_speed)
@@ -395,12 +357,11 @@ pub fn Runner.prepare(mut r: Runner, seed: u32, course: CourseData, race: RacePa
     r.set_base_accelerations()
 }
 
-/// Puts the runner on its gate, about to start.
 priv fn Runner.reset_motion(mut r: Runner, base_speed: f64) {
     r.phase = .EarlyRace
     r.next_phase_transition = phase_start(r.course_distance, .MidRace)
     r.is_last_spurt = false
-    r.last_spurt_transition = -1.0
+    r.last_spurt_transition = NO_SPURT_DELAY
     r.last_spurt_speed = 0.0
     r.has_achieved_full_spurt = false
     r.non_full_spurt_velocity_diff = .None

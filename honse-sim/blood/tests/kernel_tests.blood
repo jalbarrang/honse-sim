@@ -25,7 +25,7 @@ test "random numbers stay in range" (seed: u64) {
 }
 
 test "the accumulator loses less than a plain sum" {
-    let exact = Accumulator {}
+    let exact = CompensatedSum {}
     let plain: f64 = 0.0
     exact.add(1.0e16)
     plain += 1.0e16
@@ -56,7 +56,6 @@ test "a runaway is a front runner for matching" {
     assert !strategy_matches(.PaceChaser, .LateSurger)
 }
 
-// The values Rust's libm gives, so races stay the same on every machine.
 test "the math functions match the reference bits" {
     assert pow(2.0, 0.5).to_bits() == (2.0f64).sqrt().to_bits()
     assert exp(0.0) == 1.0

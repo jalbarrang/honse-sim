@@ -1,6 +1,5 @@
 namespace honse
 
-/// What a skill effect changes. `code` is the game's effect type id.
 @derive(Copy, Eq)
 pub enum SkillType {
     Noop,
@@ -76,7 +75,6 @@ pub fn SkillType.from_code(code: i32) -> Option<SkillType> {
     }
 }
 
-/// Green skills raise a stat for the whole race.
 pub fn SkillType.is_green(t: SkillType) -> bool { t.code() >= 1 && t.code() <= 5 }
 
 @derive(Copy, Eq)

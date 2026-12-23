@@ -1,8 +1,5 @@
 namespace honse
 
-// Races and skills the tests share.
-
-/// A flat course with no corners, straights or slopes.
 pub fn plain_course(distance: f64) -> CourseData {
     CourseData {
         course_id: 1
@@ -25,7 +22,6 @@ pub fn plain_course(distance: f64) -> CourseData {
     }
 }
 
-/// 2400m with four corners, three straights, a climb and a descent.
 pub fn full_course() -> CourseData {
     let c = plain_course(2400.0)
     c.distance_type = .Long

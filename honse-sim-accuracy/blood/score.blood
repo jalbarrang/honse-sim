@@ -1,7 +1,5 @@
 namespace honse_accuracy
 
-/// How far a set of simulated races is from the recording. Lower is better, except for the win rate,
-/// the order correlation and the rushed agreement. A bias is simulated minus recorded.
 @derive(Copy)
 pub struct Scores {
     pub finish_time_mae: f64 = 0.0
@@ -19,7 +17,6 @@ pub struct Scores {
     pub lane_mae: f64 = 0.0
 }
 
-/// The scores with their names in the baseline file.
 pub fn Scores.named(s: Scores) -> Vec<(str, f64)> {
     [
         ("finishTimeMae", s.finish_time_mae),
@@ -38,7 +35,6 @@ pub fn Scores.named(s: Scores) -> Vec<(str, f64)> {
     ]
 }
 
-/// Differences between simulated and recorded moments, added up.
 @derive(Copy)
 pub struct FrameErrors {
     distance_abs: f64 = 0.0
@@ -74,7 +70,6 @@ priv fn FrameErrors.add(mut e: FrameErrors, sim: Sample, seen: Sample) {
 
 pub fn FrameErrors.mean(e: FrameErrors, sum: f64) -> f64 { sum / std.f64.max(e.count, 1.0) }
 
-/// Not a number when the recording has no lanes, so a missing column never looks perfect.
 pub fn FrameErrors.lane_mae(e: FrameErrors) -> f64 { e.lane_abs / e.lane_count }
 
 priv fn phase_of(distance: f64, course_distance: f64) -> u64 {
@@ -82,7 +77,6 @@ priv fn phase_of(distance: f64, course_distance: f64) -> u64 {
     if part < 1.0 / 6.0 { 0 } else if part < 2.0 / 3.0 { 1 } else { 2 }
 }
 
-/// The errors of every moment, or of one gate or one phase of the race.
 pub fn frame_errors(
     c: Capture, means: [Vec<Option<Sample>>], course: honse.CourseData, gate: Option<u64>, phase: Option<u64>,
 ) -> FrameErrors {
@@ -104,7 +98,6 @@ priv fn winner(order: [i64]) -> Option<u64> {
     .None
 }
 
-/// How alike two finishing orders are, from -1 to 1.
 pub fn spearman(a: [i64], b: [i64]) -> f64 {
     let n = a.len().to_f64()
     let sum: f64 = 0.0
@@ -174,7 +167,6 @@ pub fn score(c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay]) ->
     out
 }
 
-/// How much worse a score may get before the run fails. It only absorbs rounding between machines.
 const TOLERANCES: [(str, f64); 5] = [
     ("finishTimeMae", 0.02),
     ("trajectoryMae", 0.25),
@@ -183,7 +175,6 @@ const TOLERANCES: [(str, f64); 5] = [
     ("hpMae", 2.0),
 ]
 
-/// Baseline scores by file, then by kind of run.
 pub struct Baseline { pub entries: Map<str, Map<str, Map<str, f64>>> = Map.new() }
 
 const BASELINE_FILE: str = "baseline.json"
@@ -222,7 +213,6 @@ pub fn Baseline.save(b: Baseline) needs { std.sys.Fs } fails { std.sys.IoError, 
     std.sys.write_text(std.path.join(FIXTURE_DIR, BASELINE_FILE), "${std.json.format_pretty(std.json.encode(sorted))?}\n")?
 }
 
-/// Says which scores got worse than the baseline allows.
 pub fn Baseline.regressions(b: Baseline, file: str, mode: str, scores: Scores) -> Vec<str> {
     let .Some(modes) = b.entries.lookup(file) else { return ["$file [$mode]: no baseline entry"] }
     let .Some(before) = modes.lookup(mode) else { return ["$file [$mode]: no baseline entry"] }
@@ -239,7 +229,6 @@ pub fn Baseline.regressions(b: Baseline, file: str, mode: str, scores: Scores) -
 
 pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
 
-/// Always with a sign.
 pub fn signed(x: f64, decimals: u64) -> str {
     let text = fixed(x, decimals)
     if text.starts_with("-") { text } else { "+$text" }

@@ -41,7 +41,6 @@ test "a contested compare fills the field and returns only who was compared" {
     let rounds = run_contested_compare(pair(), Sampling { nsamples: 2, master_seed: 3 }, .Some(12), .None)?
     assert rounds.len() == 2
     assert rounds[0].runners.len() == 2
-    // Someone in a field of twelve is sometimes further back than second.
     let worst: i64 = 0
     for o in rounds[0].runners[1].order { worst = std.num.max(worst, o) }
     assert worst > 2
@@ -61,7 +60,6 @@ test "summaries of batches add up to the summary of the whole" {
     let second = CompareSummary.new()
     first.observe_field(rounds[0..3])?
     second.observe_field(rounds[3..8])?
-    // The browser keeps a batch as bytes between calls.
     let .Some(restored) = CompareSummary.unpack_state(second.pack_state()) else { assert false }
     first.merge(restored)
     let a = whole.finish()
@@ -88,6 +86,5 @@ test "a stronger skill ranks with a gain" {
     ]
     let ranks = rank_skills(setup, Sampling { nsamples: 4, master_seed: 5 }, RATES, candidates, EvaluationWindow { start: 0.0, end: 2300.0 })?
     assert ranks[0].gain.mean > 0.0
-    // It never fires on this course.
     assert ranks[1].gain.mean == 0.0
 }

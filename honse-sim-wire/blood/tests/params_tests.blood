@@ -24,7 +24,6 @@ priv fn from_json(text: str) -> Value fails { std.json.Bad } { value_from_json(s
 
 priv fn params_with(skills: str) -> str { PARAMS.replace("RUNNER", RUNNER.replace("SKILLS", skills)) }
 
-/// What the engine says about a request, or "" when it takes it.
 priv fn fault_of(text: str) -> str fails { std.json.Bad } {
     let v = from_json(text)?
     let result = try read_setup(v)
@@ -86,7 +85,6 @@ test "a budget needs real stats and a real distance" {
     assert (try read_budget(from_json(good.replace("2400", "0"))?)).is_err()
 }
 
-/// Writes a value and reads it back, as the loader does.
 priv fn reread(o: Out) -> Value fails { CallError } {
     let r = std.bytes.Reader.new(o.bytes.view_of())
     read_value(mut r)?

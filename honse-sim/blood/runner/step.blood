@@ -1,32 +1,24 @@
 namespace honse
 
-/// The runner holding this one back, and how far ahead it is.
 @derive(Copy, Eq)
 pub struct FrontBlock { pub id: u32, pub gap: f64, pub speed: f64 }
 
-/// The fastest a blocked runner may go: the blocker's pace, a touch more with room to spare.
 pub fn FrontBlock.speed_cap(b: FrontBlock) -> f64 { (0.988 + 0.012 * (b.gap / 2.0)) * b.speed }
 
-/// What the race tells a runner about its surroundings for one tick. Each engine fills this in, and
-/// the step never asks whether a real field exists.
 @derive(Copy, Eq)
 pub struct FieldInputs {
     pub side_blocked: bool
     pub overtaking: bool
     pub front_block: Option<FrontBlock> = .None
-    /// Whether lanes follow real neighbours or the simple drift rule.
     pub live_lanes: bool = false
     pub dueling: DuelingInput
     pub position_keep: PositionKeepInput
     pub base_speed: f64
-    /// Race time at the end of this tick.
     pub race_time: f64
 }
 
-/// Advances the runner by one tick.
 pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, course: CourseData) {
     advance_timers(mut r, dt)
-    // Order history runs on the race clock, so a late start does not pause it.
     r.observe_order(field.order_of(r.id))
     if r.condition_timer.t >= 0.0 {
         guess_neighbors(mut r)
@@ -55,23 +47,20 @@ pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, co
     update_target_speed(mut r, inputs.side_blocked, course.course_width)
     update_acceleration(mut r)
     if inputs.live_lanes {
-        move_among(mut r, field.runners, inputs, field.order_of(r.id), course, dt)
+        move_among_neighbors(mut r, field.runners, inputs, field.order_of(r.id), course, dt)
     } else {
-        drift(mut r, inputs, course, dt)
+        drift_without_neighbors(mut r, inputs, course, dt)
     }
 
-    // Speed.
     let speed = r.current_speed + r.acceleration * dt
     speed = if r.current_speed <= r.target_speed { std.f64.min(speed, r.target_speed) } else { std.f64.max(speed, r.target_speed) }
     let dash_cap = std.f64.min(r.target_speed, 0.85 * inputs.base_speed)
     if r.start_dash && speed > dash_cap { speed = dash_cap }
     if !r.start_dash && r.current_speed < r.min_speed { speed = r.min_speed }
     if !r.start_dash && speed < r.min_speed { speed = r.min_speed }
-    // The cap is on speed, not target speed: acceleration keeps building and the runner springs clear.
     if inputs.front_block is .Some(block) { speed = std.f64.min(speed, block.speed_cap()) }
     r.current_speed = speed
 
-    // Position. The tick a runner leaves the gate only moves it for what is left after its delay.
     let moving_time = dt
     let velocity = r.current_speed + r.modifiers.current_speed.total()
     if r.start_delay_left < 0.0 {
@@ -94,8 +83,6 @@ pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, co
 
     if !r.finished && r.position >= course.distance {
         r.finished = true
-        // The runner crossed somewhere inside this tick. Without this, everyone who crosses on the
-        // same tick would tie.
         let travelled = velocity * moving_time
         let past: f64 = if travelled > 0.0 {
             std.f64.clamp((r.position - course.distance) / travelled, 0.0, 1.0) * moving_time
@@ -126,8 +113,6 @@ priv fn advance_effects(mut effects: ActiveEffects, dt: f64) {
     for e in mut effects.change_lane { e.timer.t += dt }
 }
 
-/// Once a second, guesses whether someone is alongside and whether the runner is overtaking. Each
-/// guess has one chance to start and another to go on.
 priv fn guess_neighbors(mut r: Runner) {
     let section = (r.position / r.section_length).floor().to_i64()
     let rates: (f64, f64) = if section >= 1 && section <= 3 && r.current_lane > 3.0 * r.horse_lane {
@@ -197,7 +182,6 @@ priv fn update_target_speed(mut r: Runner, side_blocked: bool, course_width: f64
     if r.lane_change_speed > 0.0 && !r.own_effects.lane_speed.is_empty() {
         r.target_speed += (0.0002 * r.adjusted_stats.power).sqrt()
     }
-    // Early on, a runner out wide with a free inside speeds up to cut in.
     if r.phase == .EarlyRace && !side_blocked && r.current_lane > FORCE_IN_LANE_THRESHOLD_FRACTION * course_width {
         r.target_speed += r.force_in_speed
     }
@@ -219,7 +203,6 @@ priv fn update_acceleration(mut r: Runner) {
     if r.is_fully_charged { r.acceleration += r.fully_charged_accel }
 }
 
-/// Picks, once, how far out the runner swings for the final straight.
 priv fn arm_extra_move_lane(mut r: Runner, course: CourseData) {
     if r.extra_move_lane >= 0.0 { return }
     let past_final_corner = !course.corners.is_empty() && r.position >= course.corners[course.corners.len() - 1].start
@@ -229,7 +212,6 @@ priv fn arm_extra_move_lane(mut r: Runner, course: CourseData) {
     r.extra_move_lane = std.f64.min(target * course.course_width, course.max_lane_distance)
 }
 
-/// Moves toward the target lane. Moving in is quicker than moving out.
 priv fn step_lane(mut r: Runner, speed: f64, course: CourseData, dt: f64) {
     let from = r.current_lane
     let step = speed * dt * course.course_width
@@ -246,8 +228,7 @@ priv fn lane_skill_bonus(r: Runner) -> f64 {
     sum
 }
 
-/// Lane movement without a field: drift in, or out when the guess says there is someone to pass.
-priv fn drift(mut r: Runner, inputs: FieldInputs, course: CourseData, dt: f64) {
+priv fn drift_without_neighbors(mut r: Runner, inputs: FieldInputs, course: CourseData, dt: f64) {
     let from = r.current_lane
     let blocked = inputs.side_blocked
     arm_extra_move_lane(mut r, course)
@@ -293,8 +274,7 @@ priv fn lane_self(r: Runner, blocker: Option<u32>, course: CourseData) -> LaneSe
     }
 }
 
-/// Lane movement among real neighbours.
-priv fn move_among(
+priv fn move_among_neighbors(
     mut r: Runner, others: [Rival], inputs: FieldInputs, order: Option<i64>, course: CourseData, dt: f64,
 ) {
     let lanes = LaneCourse {
@@ -317,7 +297,6 @@ priv fn move_among(
         r.overtake_linger_left = std.f64.max(r.overtake_linger_left - dt, 0.0)
         if r.overtake_linger_left <= 0.0 { r.lane_mode = .Normal }
     }
-    // The runner decides again when it is nearly there, or when the way is shut.
     let near = (r.current_lane - r.target_lane).abs() < 0.5 * course.horse_lane
     if bumped || near || !side_space_free(me, others, r.target_lane, lanes) {
         if !r.own_effects.change_lane.is_empty() {
@@ -348,7 +327,6 @@ priv fn move_among(
     r.is_overtaking = r.lane_mode == .Overtake
 }
 
-/// Marks the runner that led first into the late race. A tie is drawn from the highest id's stream.
 pub fn mark_late_race_leader(mut runners: Vec<Runner>, course_distance: f64) {
     if runners.is_empty() { return }
     let leader = runners[0].position

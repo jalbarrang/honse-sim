@@ -1,17 +1,8 @@
 namespace honse_tasks
 
-// Splits `archive/race-mechanics.md` into the chapters and the README of docs/race-mechanics.
-//
-// The source is one long Google Docs export: a hand-written table of contents, `{#anchor}` marks on
-// headings, and links to those marks. The split drops the contents (the README has new ones), points
-// every link at a chapter file and heading, repairs heading levels, collects six short sections in one
-// chapter and removes needless backslashes. The words stay the author's, and `check_split` proves it.
-
 const GUIDE_DIR: str = "docs/race-mechanics"
-/// The hand-written contents, by line. Lines count from 1 everywhere here, as in an editor.
-const CONTENTS: (u64, u64) = (13, 266)
+const HANDWRITTEN_CONTENTS_LINES: (u64, u64) = (13, 266)
 const SOURCE_LINES: u64 = 1600
-/// Backslashes the export put before these do nothing. Markdown's own marks and LaTeX keep theirs.
 const NEEDLESS_ESCAPES: str = "!.:-+=~&()\\"
 
 const PARTS: [str; 5] = [
@@ -23,11 +14,8 @@ const PARTS: [str; 5] = [
 ]
 
 priv enum Title {
-    /// The first heading of the source.
     Kept,
-    /// Ours, in place of the first heading of the source.
     Replaced(str),
-    /// Ours, above sections that keep their headings one level lower.
     Added(str),
 }
 
@@ -36,7 +24,6 @@ priv struct Chapter {
     label: str
     blurb: str
     part: u64
-    /// First and last source line of each piece.
     blocks: Vec<(u64, u64)>
     title: Title = .Kept
 }
@@ -189,8 +176,7 @@ const README_TAIL: [str; 14] = [
     "> Content credit: **KuromiAK**. Mechanics derived from reverse engineering by [@umamusu_reveng](https://twitter.com/umamusu_reveng) and [@kak_eng](https://twitter.com/kak_eng) — see the introduction for the full credits.",
 ]
 
-/// Three headings whose level does not fit the ones around them in the source.
-priv fn heading_level(line: u64, level: u64) -> u64 {
+priv fn repaired_heading_level(line: u64, level: u64) -> u64 {
     match line {
         604 => 3
         612 => 3
@@ -199,8 +185,6 @@ priv fn heading_level(line: u64, level: u64) -> u64 {
     }
 }
 
-// Line 1214 links "position keep [normal mode]" to the Lane chapter. Its list is about position
-// keeping, so the chapter links to the heading the text means.
 const MENDED_LINE: u64 = 1214
 const MENDED_ANCHOR: str = "normal-mode"
 const STALE_LINK: str = "./07-lane.md#normal-mode"
@@ -225,7 +209,6 @@ priv fn char_text(c: u32) -> str {
 
 priv fn is_word_char(c: u32) -> bool { c == '_' || std.text.is_alphanumeric(std.text.Char(c)) }
 
-/// The anchor GitHub gives a heading.
 priv fn slug_of(heading: str) -> str {
     let out = ""
     for c in std.text.lower(heading.trim()).chars() {
@@ -252,7 +235,6 @@ priv fn unescape(line: str) -> str {
     out
 }
 
-/// How many `#` open the line. 0 when it is not a heading.
 priv fn level_of(line: str) -> u64 {
     let n: u64 = 0
     while n < line.len() && line.byte(n) == '#' { n += 1 }
@@ -277,7 +259,6 @@ priv fn read_headings(source: [str]) -> Vec<Heading> {
     out
 }
 
-/// Gives every heading its chapter, its final level and its anchor.
 priv fn place_headings(mut headings: Vec<Heading>, book: [Chapter]) {
     for c in book {
         let used: Map<str, u64> = Map.new()
@@ -285,7 +266,7 @@ priv fn place_headings(mut headings: Vec<Heading>, book: [Chapter]) {
         for i in 0..headings.len() {
             let line = headings[i].line
             if !c.holds(line) { continue }
-            headings[i].level = heading_level(line, headings[i].level)
+            headings[i].level = repaired_heading_level(line, headings[i].level)
             match c.title {
                 .Kept => {}
                 .Added(_) => { headings[i].level += 1 }
@@ -306,7 +287,6 @@ priv fn place_headings(mut headings: Vec<Heading>, book: [Chapter]) {
     }
 }
 
-/// Where the target of a link that starts at `from` ends: at the first `)` without a backslash.
 priv fn link_end(text: str, from: u64) -> Option<u64> {
     let i = from
     while i < text.len() {
@@ -318,7 +298,6 @@ priv fn link_end(text: str, from: u64) -> Option<u64> {
     .None
 }
 
-/// Points every `](#anchor)` at its chapter file.
 priv fn relink(text: str, line: u64, headings: [Heading]) -> str fails { TaskError } {
     let out = ""
     let done: u64 = 0
@@ -333,7 +312,6 @@ priv fn relink(text: str, line: u64, headings: [Heading]) -> str fails { TaskErr
         if line == MENDED_LINE && anchor == MENDED_ANCHOR {
             out.push("]($MENDED_LINK)")
         } else {
-            // The export repeats some anchors. The last one wins, as the archive's reader had it.
             let target: Option<u64> = .None
             for i in 0..headings.len() { if headings[i].anchor == anchor { target = .Some(i) } }
             let .Some(t) = target else { fail TaskError { message: "line $line links to a heading that does not exist: $anchor" } }
@@ -345,8 +323,6 @@ priv fn relink(text: str, line: u64, headings: [Heading]) -> str fails { TaskErr
     out
 }
 
-/// Drops blank lines at both ends and runs of them inside. Two spaces at a line end are Markdown's
-/// line break, so other lines keep theirs.
 priv fn tidy(lines: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for line in lines {
@@ -366,7 +342,6 @@ priv fn footer(book: [Chapter], at: u64) -> str {
     "\n---\n\n*${std.text.join(links, " · ")}*\n"
 }
 
-/// The chapter texts without their footers.
 priv fn split(source: [str], book: [Chapter]) -> Vec<Page> fails { TaskError } {
     let headings = read_headings(source)
     place_headings(mut headings, book)
@@ -404,7 +379,6 @@ priv fn readme(book: [Chapter]) -> str {
     "$out\n${std.text.join(README_TAIL.to_vec(), "\n")}\n"
 }
 
-/// Counts the words of a text without its markup and link targets.
 priv fn count_words(text: str, step: i64, mut counts: Map<str, i64>) -> u64 {
     let total: u64 = 0
     let word = ""
@@ -428,24 +402,21 @@ priv fn count_words(text: str, step: i64, mut counts: Map<str, i64>) -> u64 {
     total
 }
 
-/// What is wrong with a split. Empty when it is good.
 priv fn check_split(source: [str], book: [Chapter], pages: [Page]) -> Vec<str> {
     let problems: Vec<str> = []
 
-    // Every line is in one chapter, in the old contents, or blank.
     for i in 0..source.len() {
         let line = i + 1
-        let owners: u64 = if line >= CONTENTS.0 && line <= CONTENTS.1 { 1 } else { 0 }
+        let owners: u64 = if line >= HANDWRITTEN_CONTENTS_LINES.0 && line <= HANDWRITTEN_CONTENTS_LINES.1 { 1 } else { 0 }
         for c in book { if c.holds(line) { owners += 1 } }
         if owners > 1 { problems.push("line $line is used $owners times") }
         if owners == 0 && source[i].trim() != "" { problems.push("line $line is in no chapter") }
     }
 
-    // The chapters hold the author's words and only those.
     let counts: Map<str, i64> = Map.new()
     for i in 0..source.len() {
         let line = i + 1
-        if line >= CONTENTS.0 && line <= CONTENTS.1 { continue }
+        if line >= HANDWRITTEN_CONTENTS_LINES.0 && line <= HANDWRITTEN_CONTENTS_LINES.1 { continue }
         let _ = count_words(if line == 1 { "Introduction" } else { source[i].clone() }, 1, mut counts)
     }
     for i in 0..pages.len() {
@@ -489,7 +460,6 @@ priv fn check_split(source: [str], book: [Chapter], pages: [Page]) -> Vec<str> {
     problems
 }
 
-/// Every file of the split, footers included.
 priv fn split_files() -> Vec<Page> needs { std.sys.Fs } fails { TaskError } {
     let source = read_file("$GUIDE_DIR/archive/race-mechanics.md")?.split("\n").slice(0, SOURCE_LINES)
     let book = chapters()

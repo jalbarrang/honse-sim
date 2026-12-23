@@ -1,14 +1,11 @@
 namespace honse
 
-/// Where and for how long an effect ran.
 @derive(Eq)
 pub struct EffectEntry {
-    /// `seed-runner-sequence`.
     pub execution_id: str
     pub skill_id: str
     pub start: f64
     pub end: f64
-    /// Whether the runner cast it itself.
     pub self_cast: bool
     pub effect_type: i32
     pub effect_target: i32
@@ -17,16 +14,12 @@ pub struct EffectEntry {
 @derive(Eq)
 priv struct Running { skill_id: str, effect_type: i32, effect_target: i32, modifier: f64 }
 
-/// Turns the effects that are active on each tick into entries with a start and an end. Two effects
-/// with the same skill, type, target and strength look the same from outside, so they are counted.
 pub struct EffectLog {
     pub entries: Map<str, Vec<EffectEntry>> = Map.new()
     priv running: Vec<Running> = []
-    /// For each kind of effect, where its open entries are.
     priv open: Map<str, Vec<u64>> = Map.new()
 }
 
-/// Numbers the entries of one runner in one round.
 pub struct EntrySource { pub seed: u64, pub runner_id: u32, pub next: u64 = 0 }
 
 priv fn EntrySource.id(mut s: EntrySource) -> str {
@@ -35,8 +28,7 @@ priv fn EntrySource.id(mut s: EntrySource) -> str {
     id
 }
 
-/// Effects of these types run for a while. The rest act at once and are logged as points.
-pub fn lasts(effect_type: i32) -> bool {
+pub fn is_lasting_effect(effect_type: i32) -> bool {
     match effect_type {
         21 => true
         22 => true
@@ -81,7 +73,6 @@ priv fn unchanged(effects: ActiveEffects, running: [Running]) -> bool {
         && at == running.len()
 }
 
-/// Writes a number with six decimals.
 priv fn six_decimals(value: f64) -> str {
     let scaled = (value.abs() * 1000000.0).round().to_u64()
     let text = "${scaled % 1000000}"
@@ -90,7 +81,6 @@ priv fn six_decimals(value: f64) -> str {
     "$sign${scaled / 1000000}.$text"
 }
 
-/// Compares the active effects with last tick's and opens or closes entries at `position`.
 pub fn EffectLog.update(mut log: EffectLog, effects: ActiveEffects, position: f64, self_cast: bool, mut source: EntrySource) {
     if unchanged(effects, log.running) { return }
     log.running.clear()
@@ -100,7 +90,6 @@ pub fn EffectLog.update(mut log: EffectLog, effects: ActiveEffects, position: f6
     add_running(effects.lane_speed, mut log.running)
     add_running(effects.change_lane, mut log.running)
 
-    // Entries are numbered in key order, so the key decides which effect gets which id.
     let keyed: Vec<(str, u64)> = []
     for i in 0..log.running.len() {
         let e = log.running[i].clone()
@@ -129,7 +118,6 @@ pub fn EffectLog.update(mut log: EffectLog, effects: ActiveEffects, position: f6
     for kind in kinds { log.close_past(kind, counts.lookup(kind) ?? 0, position) }
 }
 
-/// Adds an entry and returns its place among its skill's entries.
 pub fn EffectLog.append(mut log: EffectLog, move entry: EffectEntry) -> u64 {
     let skill = entry.skill_id.clone()
     let list = log.entries.remove(skill) ?? []
@@ -139,7 +127,6 @@ pub fn EffectLog.append(mut log: EffectLog, move entry: EffectEntry) -> u64 {
     at
 }
 
-/// Closes the newest open entries of a kind until `keep` are left.
 priv fn EffectLog.close_past(mut log: EffectLog, kind: str, keep: u64, position: f64) {
     let open = log.open.lookup(kind) ?? []
     if open.len() <= keep { return }
@@ -157,19 +144,17 @@ priv fn EffectLog.close_past(mut log: EffectLog, kind: str, keep: u64, position:
     }
 }
 
-/// Closes everything still open.
 pub fn EffectLog.close_all(mut log: EffectLog, position: f64) {
     let kinds = [k.clone() for k in log.open.keys_view()]
     for kind in kinds { log.close_past(kind, 0, position) }
 }
 
-/// Logs the one-off effects of a skill the runner just used.
 pub fn EffectLog.add_instant(mut log: EffectLog, skills: [Skill], used: str, position: f64, mut source: EntrySource) {
     for skill in skills {
         if skill.skill_id != used { continue }
         for alt in skill.alternatives {
             for effect in alt.effects {
-                if lasts(effect.effect_type) { continue }
+                if is_lasting_effect(effect.effect_type) { continue }
                 let _ = log.append(EffectEntry {
                     execution_id: source.id()
                     skill_id: used.clone()
@@ -184,10 +169,9 @@ pub fn EffectLog.add_instant(mut log: EffectLog, skills: [Skill], used: str, pos
     }
 }
 
-/// Logs the one-off effects among debuffs that landed since the last look.
 pub fn EffectLog.add_landed(mut log: EffectLog, landed: [LandedDebuff], distance: f64, mut source: EntrySource) {
     for hit in landed {
-        if lasts(hit.effect_type.code()) { continue }
+        if is_lasting_effect(hit.effect_type.code()) { continue }
         let at = std.f64.min(hit.position, distance)
         let _ = log.append(EffectEntry {
             execution_id: source.id()

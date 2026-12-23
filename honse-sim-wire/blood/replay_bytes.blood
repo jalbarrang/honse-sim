@@ -1,7 +1,5 @@
 namespace honse_wire
 
-// The game's own replay layout, so one reader handles captured and simulated races.
-
 const HEADER_BODY_SIZE: u32 = 4
 const SCENARIO_VERSION: u32 = 1
 const HORSE_FRAME_SIZE: u32 = 12

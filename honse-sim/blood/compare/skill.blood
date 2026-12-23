@@ -1,12 +1,8 @@
 namespace honse
 
-// What one skill is worth: the same runner with and without it, on the same seeds.
-
-/// The part of the course the comparison covers.
 @derive(Copy, Eq)
 pub struct EvaluationWindow { pub start: f64, pub end: f64 }
 
-/// What to log for a skill that fired without leaving an entry.
 @derive(Copy, Eq)
 pub struct FallbackEffect { pub effect_type: i32, pub effect_target: i32 }
 
@@ -24,11 +20,9 @@ pub fn BashinSummary.of(deltas: [f64]) -> BashinSummary {
     BashinSummary { results: d.values.clone(), min: d.min, max: d.max, mean: d.mean, median: d.median }
 }
 
-/// A round where the skill fired: what it was worth and where it fired.
 @derive(Eq)
 pub struct TrackedMeta { pub horse_length: f64, pub positions: Vec<f64> }
 
-/// The first frame at or past `distance`, or the last one.
 priv fn frame_reaching(position: [f64], distance: f64, last: u64) -> u64 {
     for i in 0..last { if position[i] >= distance { return i } }
     last
@@ -39,12 +33,11 @@ priv fn delta_over(baseline: [f64], candidate: [f64], window: EvaluationWindow) 
     if frames == 0 { fail SimError.EmptyPositionSeries }
     let start = frame_reaching(baseline, window.start, frames - 1)
     let end = frame_reaching(baseline, window.end, frames - 1)
-    let gap_at_start = as_sent(candidate[start]) - as_sent(baseline[start])
-    let gap_at_end = as_sent(candidate[end]) - as_sent(baseline[end])
+    let gap_at_start = as_transported_f32(candidate[start]) - as_transported_f32(baseline[start])
+    let gap_at_end = as_transported_f32(candidate[end]) - as_transported_f32(baseline[end])
     (gap_at_end - gap_at_start) / BASHIN_METERS
 }
 
-/// The tracked skill's entries. Upgraded copies of a skill share a base id and count as the skill.
 priv fn tracked_entries(run: RunnerRound, seed: u64, skill_id: str, fallback: FallbackEffect) -> Vec<EffectEntry> {
     let base = base_skill_id(skill_id)
     let ids: Vec<str> = []
@@ -95,7 +88,6 @@ pub fn SkillCompareSummary.observe(
     s.deltas.push(delta)
     let positions: Vec<f64> = []
     for e in tracked_entries(run, tracked.seed, skill_id, fallback) {
-        // Effects of one activation start together and count once.
         if positions.is_empty() || (positions[positions.len() - 1] - e.start).abs() > 0.000000001 { positions.push(e.start) }
     }
     if has_used(run, skill_id) || !positions.is_empty() {
@@ -103,7 +95,6 @@ pub fn SkillCompareSummary.observe(
     }
 }
 
-/// One round of a skill comparison, ready to draw.
 pub struct SkillRunPayload {
     pub entries: Vec<EffectEntry>
     pub baseline: RunnerRound
@@ -121,7 +112,6 @@ pub fn skill_run_payload(
     }
 }
 
-/// How much further forward each candidate round ended than its baseline round.
 pub fn bashin_between(baseline: [Round], candidate: [Round]) -> BashinSummary fails { SimError } {
     let deltas: Vec<f64> = []
     for i in 0..std.num.min(baseline.len(), candidate.len()) {
@@ -130,16 +120,13 @@ pub fn bashin_between(baseline: [Round], candidate: [Round]) -> BashinSummary fa
     BashinSummary.of(deltas)
 }
 
-/// A skill to try on the runner.
 pub struct RankCandidate {
     pub skill: Skill
-    /// Skills it replaces, such as the lower tier it upgrades.
     pub supersedes: Vec<str>
 }
 
 pub struct SkillRankEntry { pub skill_id: str, pub gain: BashinSummary }
 
-/// Measures each candidate against the same baseline runs.
 pub fn rank_skills(
     setup: RaceSetup, sampling: Sampling, rates: DuelingRates, candidates: [RankCandidate], window: EvaluationWindow,
 ) -> Vec<SkillRankEntry> fails { SimError } {
@@ -151,7 +138,7 @@ pub fn rank_skills(
         let runs = run_ranked(setup, sampling, rates, .Some(candidates[i].clone()))?
         let deltas: Vec<f64> = []
         for r in 0..runs.len() {
-            deltas.push(raw_delta_over(baseline[r].runners[0].position, runs[r].runners[0].position, window))
+            deltas.push(full_precision_delta_over(baseline[r].runners[0].position, runs[r].runners[0].position, window))
         }
         out.push(SkillRankEntry { skill_id: candidates[i].skill.skill_id.clone(), gain: BashinSummary.of(deltas) })
     }
@@ -162,7 +149,6 @@ priv fn run_ranked(
     setup: RaceSetup, sampling: Sampling, rates: DuelingRates, candidate: Option<RankCandidate>,
 ) -> Vec<Round> fails { SimError } {
     let own = setup.clone()
-    // Without this, adding a skill would move where every other skill fires.
     own.settings.isolate_skill_rng = true
     if candidate is .Some(c) {
         let kept = [s.clone() for s in own.runners[0].skills if !c.supersedes.contains(s.skill_id)]
@@ -172,8 +158,7 @@ priv fn run_ranked(
     run_compare(move own, sampling, rates, 1, .Positions)?
 }
 
-/// Like `delta_over`, on the full-precision positions: a ranking never leaves the engine as a series.
-priv fn raw_delta_over(baseline: [f64], candidate: [f64], window: EvaluationWindow) -> f64 {
+priv fn full_precision_delta_over(baseline: [f64], candidate: [f64], window: EvaluationWindow) -> f64 {
     let frames = std.num.min(baseline.len(), candidate.len())
     if frames == 0 { return 0.0 }
     let start = frame_reaching(baseline, window.start, frames - 1)

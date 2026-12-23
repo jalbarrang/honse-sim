@@ -1,13 +1,10 @@
 namespace honse_tasks
 
-/// Blood changes between versions, so everything is built and checked with this one. The workflows in
-/// `.github` install it.
 const BLOOD_VERSION: str = "0.0.19"
 const PACKAGE_DIR: str = "honse-sim-wasm/pkg"
 const LOADER_DIR: str = "honse-sim-wasm/js"
 
-/// Runs a program and shows its output as it comes. Answers whether it succeeded.
-priv fn succeeds(program: str, args: [str], env: Option<Vec<str>>) -> bool needs { std.sys.Process } fails { TaskError } {
+priv fn runs_successfully(program: str, args: [str], env: Option<Vec<str>>) -> bool needs { std.sys.Process } fails { TaskError } {
     let cmd = std.sys.command(program)
     cmd.args = args.to_vec()
     cmd.stdout = .Inherit
@@ -21,7 +18,6 @@ priv fn succeeds(program: str, args: [str], env: Option<Vec<str>>) -> bool needs
 
 pub fn is_success(done: std.sys.Output) -> bool { done.status is .Code { code: 0 } }
 
-/// Runs a program and keeps its output.
 pub fn output_of(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { TaskError } {
     let cmd = std.sys.command(program)
     cmd.args = args.to_vec()
@@ -42,11 +38,10 @@ pub fn run_gates(quick: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, st
     let failed: Vec<str> = []
     for gate in ["check", "lint", "test"] {
         say("== blood $gate")?
-        if !succeeds("blood", [gate.clone()], .None)? { failed.push("blood $gate") }
+        if !runs_successfully("blood", [gate.clone()], .None)? { failed.push("blood $gate") }
     }
     if !quick {
         say("== npm package")?
-        // Report a broken package next to the other gates.
         let built = try build_package()
         if built is .Err(e) {
             say(e.message)?
@@ -64,8 +59,6 @@ priv fn child_dirs(path: str) -> Vec<str> needs { std.sys.Fs } {
     [std.path.join(path, e.name) for e in entries]
 }
 
-/// Blood does not ship a WebAssembly linker. Looks at `$BLOOD_WASM_LD`, then for LLVM's lld, then for
-/// the copy that a Rust toolchain carries.
 priv fn find_wasm_linker() -> str needs { std.sys.Fs, std.sys.Env } fails { TaskError } {
     let places: Vec<str> = [std.sys.Env.var("BLOOD_WASM_LD") ?? ""]
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") { places.push(std.path.join(dir, "wasm-ld")) }
@@ -118,19 +111,17 @@ pub fn build_package() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.P
         "build", "honse-sim-wasm", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"
         "-o", "$PACKAGE_DIR/uma_sim_wasm_bg.wasm"
     ]
-    if !succeeds("blood", args, .Some(move env))? { fail TaskError { message: "the WebAssembly build failed" } }
+    if !runs_successfully("blood", args, .Some(move env))? { fail TaskError { message: "the WebAssembly build failed" } }
     for name in ["uma_sim_wasm.js", "uma_sim_wasm.d.ts"] { write_file("$PACKAGE_DIR/$name", read_file("$LOADER_DIR/$name")?)? }
     write_file("$PACKAGE_DIR/LICENSE", read_file("LICENSE")?)?
     write_file("$PACKAGE_DIR/package.json", npm_manifest(version))?
 
-    // The compiler cannot see the loader, so prove that the two halves still fit.
-    if !succeeds("node", ["$LOADER_DIR/check-package.mjs", PACKAGE_DIR], .None)? {
+    if !runs_successfully("node", ["$LOADER_DIR/check-package.mjs", PACKAGE_DIR], .None)? {
         fail TaskError { message: "the built package does not work" }
     }
     say("Built honse-sim@$version in $PACKAGE_DIR")?
 }
 
-/// Installs a pre-commit hook. Git starts hooks as programs, so the file itself is two lines of shell.
 pub fn install_hook() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { TaskError } {
     let found = output_of("git", ["rev-parse", "--git-path", "hooks"])?
     if !is_success(found) { fail TaskError { message: "this is not a Git repository" } }
@@ -141,6 +132,6 @@ pub fn install_hook() needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails
     }
     make_dir(dir)?
     write_file(path, "#!/bin/sh\nexec blood run honse-sim-tasks -- gates --quick\n")?
-    if !succeeds("chmod", ["+x", path.clone()], .None)? { fail TaskError { message: "cannot make $path executable" } }
+    if !runs_successfully("chmod", ["+x", path.clone()], .None)? { fail TaskError { message: "cannot make $path executable" } }
     say("Pre-commit hook installed at $path")?
 }

@@ -1,7 +1,5 @@
 namespace honse
 
-// Numbers from docs/race-mechanics.
-
 test "each style turns stamina into HP at its own rate" {
     assert hp_strategy_coefficient(.FrontRunner) == 0.95
     assert hp_strategy_coefficient(.PaceChaser) == 0.89

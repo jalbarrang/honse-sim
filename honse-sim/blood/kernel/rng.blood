@@ -1,9 +1,5 @@
 namespace honse
 
-/// xoshiro256**, seeded through SplitMix64.
-///
-/// A runner owns several of these (rushed, wit, downhill, ...), each seeded from its parent's next
-/// 32-bit draw, so one mechanic drawing more numbers cannot disturb another.
 @derive(Copy, Eq)
 pub struct Rng {
     priv s0: u64
@@ -43,21 +39,17 @@ priv fn next_u64(mut rng: Rng) -> u64 {
     result
 }
 
-/// A uniform 32-bit value.
 pub fn Rng.int32(mut rng: Rng) -> u32 { (next_u64(mut rng) >> 32).to_u32() }
 
-/// A uniform value in `[0, 1)` with 53 bits of precision.
 pub fn Rng.random(mut rng: Rng) -> f64 {
     (next_u64(mut rng) >> 11).to_f64() * (1.0 / 9007199254740992.0)
 }
 
-/// A uniform integer in `[0, upper)` by Lemire's method, or `0` when `upper` is `0`.
 pub fn Rng.uniform(mut rng: Rng, upper: u32) -> u32 {
     if upper == 0 { return 0 }
     let span = upper.to_u64()
     let m = rng.int32().to_u64() * span
     if (m & 0xffffffff) < span {
-        // Reject the few low results that would bias the distribution.
         let threshold = 0u64.wrapping_sub(span) % span
         while (m & 0xffffffff) < threshold {
             m = rng.int32().to_u64() * span
@@ -66,8 +58,6 @@ pub fn Rng.uniform(mut rng: Rng, upper: u32) -> u32 {
     (m >> 32).to_u32()
 }
 
-/// An independent stream seeded from this one's next draw.
 pub fn Rng.spawn_child(mut rng: Rng) -> Rng { Rng.from_seed(rng.int32().to_u64()) }
 
-/// A placeholder stream for a field that is seeded before use.
 pub fn Rng.zeroed() -> Rng { Rng { s0: 0, s1: 0, s2: 0, s3: 0 } }

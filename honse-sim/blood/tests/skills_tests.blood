@@ -39,7 +39,6 @@ test "an effect nobody modeled is dropped and named" {
 const MEASURED: str = "201601"
 const ADDED: str = "200331"
 
-/// Records one runner alone with these skills, over several rounds.
 priv fn solo_rounds(skills: [Skill], isolated: bool) -> Vec<Round> fails { SimError } {
     let me = plain_runner("Subject", .FrontRunner)
     me.skills = skills.to_vec()
@@ -83,7 +82,6 @@ test "an extra skill moves another one's window unless streams are isolated" {
         let moved: u64 = 0
         for i in 0..alone.len() {
             assert first_start(alone[i], MEASURED) >= 0.0
-            // The window is the same draw, but the frame that reaches it can shift by one.
             if (first_start(alone[i], MEASURED) - first_start(both[i], MEASURED)).abs() > 3.0 { moved += 1 }
         }
         assert if isolated { moved == 0 } else { moved > 0 }
@@ -115,7 +113,6 @@ test "a skill with a cooldown is written down every time it fires" {
         let result = run_race_sim(setup.clone(), Sampling { nsamples: 1, master_seed: seed }, [])?
         let fired: u64 = 0
         for e in result.event_logs[0] { if e.kind == .SkillActivated { fired += 1 } }
-        // The Rust recorder wrote some of these twice.
         assert replay.events.len() == fired
         if fired > 1 { repeats += 1 }
     }

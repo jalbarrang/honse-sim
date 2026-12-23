@@ -1,6 +1,5 @@
 namespace honse
 
-/// What position keeping reads about the field this tick.
 @derive(Copy, Eq)
 pub struct PositionKeepInput {
     pub mode: i32
@@ -10,22 +9,18 @@ pub struct PositionKeepInput {
     pub pacer_strategy: Option<Strategy> = .None
     pub pacer_is_self: bool = false
     pub second_place_position: Option<f64> = .None
-    /// Someone whose style belongs further back is running ahead.
     pub outrun_by_later_style: bool = false
     pub only_front_runner: bool = false
 }
 
-/// The mode that runs these rules. Any other turns position keeping off.
 const VIRTUAL_MODE: i32 = 2
 const FORCED_RANK_FIELD_SIZE: f64 = 9.0
 
-/// Sets this tick's speed factor from the state the last tick ended in.
 pub fn Runner.update_position_keep_speed(mut r: Runner) {
     r.position_keep_speed = match r.position_keep_state {
         .SpeedUp => 1.04
         .Overtake => 1.05
         .PaceUp => 1.04
-        // Slowing down is milder in the mid race.
         .PaceDown => if r.phase == .MidRace { 0.945 } else { 0.915 }
         .PaceUpEx => 2.0
         .Idle => 1.0
@@ -49,7 +44,6 @@ priv fn wit_roll(mut r: Runner, scale: f64) -> bool {
     r.position_keep_rng.random() < scale * log10(0.1 * r.adjusted_stats.wit)
 }
 
-/// Leaves the current state. `wait` is how long, negative, until the next check.
 priv fn leave_state(mut r: Runner, wait: Option<f64>) {
     if r.position_keep_state != .Idle && !r.position_keep_spans.is_empty() {
         r.position_keep_spans[r.position_keep_spans.len() - 1].end = r.position
@@ -63,7 +57,6 @@ priv fn enter_state(mut r: Runner, state: PositionKeepState) {
     r.position_keep_state = state
 }
 
-/// How far behind the pacer a pinned rank puts the runner.
 priv fn forced_gap(r: Runner, input: PositionKeepInput) -> Option<f64> {
     for span in r.forced_rank {
         if r.position >= span.start && r.position < span.end {
@@ -75,13 +68,11 @@ priv fn forced_gap(r: Runner, input: PositionKeepInput) -> Option<f64> {
     .None
 }
 
-/// The lead a front runner wants before it stops speeding up.
 priv fn wanted_lead(r: Runner, input: PositionKeepInput) -> f64 {
     if r.position_keep_strategy == .Runaway { 17.5 } else if input.only_front_runner { 12.5 } else { 4.5 }
 }
 
 priv fn roll_exit_distance(mut r: Runner) -> f64 {
-    // Mid-race Pace Down only rolls through the first half of its range.
     let max = if r.position_keep_state == .PaceDown && r.phase == .MidRace {
         r.position_keep_min + (r.position_keep_max - r.position_keep_min) * 0.5
     } else {
@@ -115,7 +106,6 @@ priv fn chaser_enters(mut r: Runner, behind: f64) {
     }
 }
 
-/// Whether someone of a later style leads, which forces the runner forward.
 priv fn must_pace_up(r: Runner, input: PositionKeepInput) -> bool {
     if strategy_matches(r.position_keep_strategy, .FrontRunner) { return input.outrun_by_later_style }
     let .Some(pacer) = input.pacer_strategy else { return false }

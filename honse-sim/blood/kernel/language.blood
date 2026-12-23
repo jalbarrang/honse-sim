@@ -1,14 +1,10 @@
 namespace honse
 
-// A runner id is a plain `u32`: its slot in the field. Ids are dense, so an id is also an index.
-
-/// The part of a skill id before its first `-`: `"100351-2"` and `"100351"` are the same skill.
 pub fn base_skill_id(id: str) -> str {
     let cut = id.find("-") ?? id.len()
     id[0..cut]
 }
 
-/// Running style. `code` is the game's number.
 @derive(Copy, Eq, Hash)
 pub enum Strategy { FrontRunner, PaceChaser, LateSurger, EndCloser, Runaway }
 
@@ -33,13 +29,10 @@ pub fn Strategy.from_code(code: i32) -> Option<Strategy> {
     }
 }
 
-/// The strategy's row in the coefficient tables.
 pub fn Strategy.index(s: Strategy) -> u64 { s.code().to_u64() }
 
-/// Runaway counts as a front runner wherever the game has no separate rule for it.
 pub fn Strategy.base(s: Strategy) -> Strategy { if s == .Runaway { .FrontRunner } else { s } }
 
-/// Front to back order of the styles, for comparing who should be running ahead.
 pub fn Strategy.order_rank(s: Strategy) -> u8 {
     match s {
         .Runaway => 0
@@ -50,7 +43,6 @@ pub fn Strategy.order_rank(s: Strategy) -> u8 {
     }
 }
 
-/// Whether two strategies are the same style, counting Runaway as Front Runner.
 pub fn strategy_matches(a: Strategy, b: Strategy) -> bool { a.base() == b.base() }
 
 @derive(Copy, Eq)
@@ -77,7 +69,6 @@ pub fn Mood.from_code(code: i32) -> Option<Mood> {
     }
 }
 
-/// Aptitude letter, best first. `index` is its column in the coefficient tables.
 @derive(Copy, Eq)
 pub enum Aptitude { S, A, B, C, D, E, F, G }
 
@@ -303,7 +294,6 @@ pub fn Grade.from_code(code: i32) -> Option<Grade> {
     }
 }
 
-/// A stat a course can reward with extra speed.
 @derive(Copy, Eq)
 pub enum ThresholdStat { Speed, Stamina, Power, Guts, Wit }
 

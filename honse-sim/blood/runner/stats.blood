@@ -9,10 +9,11 @@ pub struct RunnerStats {
     pub wit: f64 = 0.0
 }
 
-/// Points past 1200 count half.
+const STAT_SOFT_CAP: f64 = 1200.0
+
 priv fn soften_overcap(stat: i32) -> f64 {
     let raw = stat.to_f64()
-    if raw > 1200.0 { 1200.0 + ((raw - 1200.0) / 2.0).floor() } else { raw }
+    if raw > STAT_SOFT_CAP { STAT_SOFT_CAP + ((raw - STAT_SOFT_CAP) / 2.0).floor() } else { raw }
 }
 
 pub fn build_base_stats(stats: StatLine, mood: Mood) -> RunnerStats {
@@ -26,7 +27,6 @@ pub fn build_base_stats(stats: StatLine, mood: Mood) -> RunnerStats {
     }
 }
 
-/// The Speed bonus from the stats this course rewards.
 priv fn course_bonus(rewarded: [ThresholdStat], stats: RunnerStats) -> f64 {
     let sum: f64 = 0.0
     for stat in rewarded {

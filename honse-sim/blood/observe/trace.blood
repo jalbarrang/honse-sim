@@ -3,7 +3,6 @@ namespace honse
 @derive(Copy, Eq)
 pub struct TickSample { pub time: f64, pub position: f64, pub speed: f64, pub lane: f64, pub health: f64 }
 
-/// One runner's round, tick by tick.
 pub struct FocusTrace {
     pub runner_id: u32
     pub samples: Vec<TickSample> = []

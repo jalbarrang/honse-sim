@@ -1,7 +1,5 @@
 namespace honse_tasks
 
-// Repository chores. Run them from the repository root: `blood run honse-sim-tasks -- <task>`.
-
 const USAGE: str = "usage: blood run honse-sim-tasks -- <task>
 
   gates [--quick]              check, lint, test and build the npm package (--quick: no package)
@@ -13,7 +11,6 @@ const USAGE: str = "usage: blood run honse-sim-tasks -- <task>
   hooks                        install the Git pre-commit hook
   split-guide                  rebuild docs/race-mechanics/chapters from the archive"
 
-/// A task that could not finish, in words for the person who ran it.
 pub struct TaskError { pub message: str }
 
 pub fn say(line: str) needs { std.sys.Stdio } fails { TaskError } {
@@ -35,7 +32,6 @@ pub fn make_dir(path: str) needs { std.sys.Fs } fails { TaskError } {
     std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot create $path" } }
 }
 
-/// Where `needle` first is, at or after byte `from`.
 pub fn position(text: str, needle: str, from: u64) -> Option<u64> {
     let found = try text.find_from(needle, from)
     found.ok()

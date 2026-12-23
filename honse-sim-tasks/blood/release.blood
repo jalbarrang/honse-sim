@@ -3,7 +3,6 @@ namespace honse_tasks
 const PACKAGES: [str; 5] = ["honse-sim", "honse-sim-wire", "honse-sim-wasm", "honse-sim-accuracy", "honse-sim-tasks"]
 const GIT_CLIFF_VERSION: str = "2.13.1"
 
-/// Finds the version in a `package.blood`: where it starts and ends.
 priv fn version_span(manifest: str) -> Option<(u64, u64)> {
     let key = "\n    version: \""
     let .Some(at) = position(manifest, key, 0) else { return .None }
@@ -20,7 +19,6 @@ priv fn package_version(name: str) -> str needs { std.sys.Fs } fails { TaskError
     manifest[span.0..span.1].clone()
 }
 
-/// `1.2.3` or `1.2.3-beta.1`: no `v`, no build metadata, no leading zeros.
 priv fn is_release_version(text: str) -> bool {
     let core: str = text.clone()
     if position(text, "-", 0) is .Some(dash) {
@@ -38,7 +36,6 @@ priv fn is_release_version(text: str) -> bool {
     }
 }
 
-/// The version every package carries. Fails when they differ.
 pub fn shared_version() -> str needs { std.sys.Fs } fails { TaskError } {
     let version = package_version(PACKAGES[0])?
     check_versions(version)?
@@ -88,7 +85,6 @@ priv fn with_version(manifest: str, version: str) -> str {
     "${manifest[0..span.0]}$version${manifest[span.1..manifest.len()]}"
 }
 
-/// The checksum npm shows for a package file.
 priv fn npm_integrity(archive: [u8]) -> str {
     let digest = std.crypto.sha512(archive)
     let out: Vec<u8> = [0 for _ in 0..std.enc.base64_encoded_len(digest.len(), .Standard)]
@@ -96,8 +92,6 @@ priv fn npm_integrity(archive: [u8]) -> str {
     "sha512-${std.text.from_utf8(out) ?? ""}"
 }
 
-/// Tells the release workflow whether to publish. npm versions never change, so a rerun must skip a
-/// version that is already there, and must stop when that version is a different file.
 pub fn report_npm_state(version: str, archive: str)
 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { TaskError } {
     let bytes = std.sys.Fs.read(archive) catch { std.sys.IoError { .. } => fail TaskError { message: "cannot read $archive" } }
@@ -129,7 +123,6 @@ test "a bump changes only the version" {
 }
 
 test "integrity is what npm prints" {
-    // printf abc | openssl dgst -sha512 -binary | base64
     assert npm_integrity(std.bytes.of_str("abc"))
         == "sha512-3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
 }

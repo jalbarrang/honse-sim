@@ -34,6 +34,7 @@ This repository is a [Blood](https://github.com/anomalyco/blood) workspace for d
 - **Blood-only boundary:** Keep frontend code, Node application tooling, application state, and deployment outside this workspace. The JavaScript in `honse-sim-wasm/js/` only loads the WebAssembly file, moves values across and checks the built package. It holds no race logic. `tools/` holds standalone capture utilities that produce inputs for downstream consumers; nothing in the Blood workspace may depend on it.
 - **Contribution licensing:** Do not accept external code contributions until the project has an approved contributor agreement with relicensing permission.
 - **Shared version:** Every `package.blood`, the npm package, the Git tag, and the GitHub Release carry the same version. `blood run honse-sim-tasks -- bump` writes it.
+- **No code comments:** Do not write comments in `.blood` files. Say it with a name, a type, a constant or a test. Put the reason for a decision, an assumption or a special value in `docs/simulation/decisions.md`, and update it when the code it describes changes. The only exception is the copyright notice in `libm.blood`.
 - **Mechanics source:** Treat `docs/race-mechanics/` as the mechanics reference: `README.md` indexes the chapters and `GLOBAL.md` distils what is live on the Global release. Update them with cited evidence when behavior changes. `honse-sim-accuracy/` and `honse-sim-wasm/tests/fixtures/captures/baseline.json` record what the captured races measured.
 - **Shared kernel:** Keep `kernel/`, `course/`, `skills/`, `stamina/` and `runner/` independent of field ownership and race orchestration. `race/` resolves `FieldInputs` before it calls the runner step.
 - **Tick consistency:** Build live-field inputs from one field snapshot per tick so all runners observe the same pre-update state.
@@ -61,7 +62,7 @@ honse-sim-wire/            value format, input validation, result and replay enc
 honse-sim-wasm/            WebAssembly export, JavaScript loader, npm package
 honse-sim-accuracy/        captured-race scores, duel report, skill placement test
 docs/race-mechanics/       mechanics reference: chapters, Global distillation, archive
-docs/simulation/           engine design patterns
+docs/simulation/           engine design patterns and code decisions
 honse-sim-tasks/           gates, npm package, releases, Git hook, docs split
 honse-sim-wasm/tests/fixtures/captures/  real game races (engine input + decoded replay) and the accuracy baseline
 tools/                     standalone capture utilities, outside the Blood workspace

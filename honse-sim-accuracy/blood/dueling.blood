@@ -1,8 +1,5 @@
 namespace honse_accuracy
 
-// How often runners duel in the captured races, for how long, and what it gives them. A replay does
-// not record duels, so this measures the engine alone.
-
 const TICKS_PER_SECOND: f64 = 15.0
 
 @derive(Copy)
@@ -15,7 +12,6 @@ priv struct Tally {
     duel_seconds: f64 = 0.0
     speed_bonus: f64 = 0.0
     accel_bonus: f64 = 0.0
-    /// How far the speed bonus carried everyone.
     extra_meters: f64 = 0.0
     runner_meters: f64 = 0.0
     runner_seconds: f64 = 0.0
@@ -35,7 +31,6 @@ priv fn Tally.add(mut t: Tally, o: Tally) {
     t.runner_seconds += o.runner_seconds
 }
 
-/// Counts one round. A runner who crosses the line in a duel duels until the finish.
 priv fn count_round(setup: honse.RaceSetup, events: [honse.RaceEvent]) -> Tally {
     let distance = setup.course.distance
     let straights = setup.course.straights.len()

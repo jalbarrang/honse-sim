@@ -1,23 +1,17 @@
 namespace honse
 
-/// An elapsed-time counter.
-///
-/// Timers usually start negative and advance each tick; one has expired once `t >= 0`. That keeps
-/// the code that checks a duration apart from the code that chose it.
 @derive(Copy, Eq)
 pub struct Timer { pub t: f64 = 0.0 }
 
 pub fn Timer.advance(mut timer: Timer, dt: f64) { timer.t += dt }
 
-/// A Kahan-compensated sum. The race adds small speed modifiers over thousands of ticks, and the
-/// running error term keeps those additions from losing precision.
 @derive(Copy, Eq)
-pub struct Accumulator {
+pub struct CompensatedSum {
     pub acc: f64 = 0.0
     pub err: f64 = 0.0
 }
 
-pub fn Accumulator.add(mut a: Accumulator, n: f64) {
+pub fn CompensatedSum.add(mut a: CompensatedSum, n: f64) {
     let t = a.acc + n
     if a.acc.abs() >= n.abs() {
         a.err += a.acc - t + n
@@ -27,4 +21,4 @@ pub fn Accumulator.add(mut a: Accumulator, n: f64) {
     a.acc = t
 }
 
-pub fn Accumulator.total(a: Accumulator) -> f64 { a.acc + a.err }
+pub fn CompensatedSum.total(a: CompensatedSum) -> f64 { a.acc + a.err }

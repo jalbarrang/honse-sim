@@ -1,21 +1,6 @@
 namespace honse_accuracy
 
-// Replays captured races through the engine and scores them against the game's own replay.
-//
-// Each capture runs two ways, over `ACCURACY_SAMPLES` seeds (8 by default):
-//
-// - free: the engine rolls everything. This scores the whole model against one drawn outcome.
-// - pinned: skills, last spurts, rushed and downhill stretches happen where the game recorded them.
-//   What is left is speed, HP, and the rolls a replay does not record.
-//
-// `ACCURACY_FIXTURE=<text>` picks captures by name. `ACCURACY_TRACE=<gate>` prints one runner frame
-// by frame, and `ACCURACY_TRACE=field` every runner. `ACCURACY_NO_DUELING=1` shows how much dueling
-// matters, and the run then fails on purpose. `UPDATE_ACCURACY_BASELINE=1` accepts the new scores.
-//
-// Run `dueling` as the first argument for a report on how often duels happen.
-
 const DEFAULT_SAMPLES: u64 = 8
-/// A pinned race that fires other skills than the game did scores nothing useful.
 const MAX_PINNED_SKILL_ERROR: f64 = 0.05
 
 priv fn env_text(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
@@ -130,8 +115,6 @@ priv fn print_scores(label: str, s: Scores) needs { std.sys.Stdio } fails { std.
     say("  $name finish MAE ${fixed(s.finish_time_mae, 3)}s (bias ${signed(s.finish_time_bias, 3)}s)  winner ${column(fixed(s.winner_hit_rate * 100.0, 0), 3)}%  spearman ${fixed(s.order_spearman, 3)}  spurt MAE ${column(fixed(s.spurt_start_mae, 1), 6)}m  skill err ${fixed(s.skill_activation_error, 3)}  trajectory MAE ${column(fixed(s.trajectory_mae, 1), 5)}m  speed MAE ${fixed(s.speed_mae, 3)} (bias ${signed(s.speed_bias, 3)}) m/s  hp MAE ${column(fixed(s.hp_mae, 1), 5)} (bias ${column(signed(s.hp_bias, 1), 6)})  rushed agree ${fixed(s.rushed_agreement, 3)}  lane MAE ${fixed(s.lane_mae, 2)}m")?
 }
 
-/// One line per runner, so a bad score points at someone. Three numbers in a row are early, middle
-/// and late race.
 priv fn print_runners(c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let means = mean_samples(c, replays, setup.course.course_width)
     let rounds = replays.len().to_f64()
@@ -163,7 +146,6 @@ priv fn biases(e: [FrameErrors]) -> str {
 priv fn print_trace(
     c: Capture, setup: honse.RaceSetup, replays: [honse.RaceReplay], gate: u64, seed: u64,
 ) needs { std.sys.Stdio } fails { std.sys.IoError, honse_wire.CallError } {
-    // The effects of the first round, to match a speed error to the skill behind it.
     let first = honse.Sampling { nsamples: 1, master_seed: seed }
     let result = honse.run_race_sim(setup.clone(), first, [gate.to_u32()]) catch {
         _ => fail honse_wire.CallError { message: "the trace run failed" }

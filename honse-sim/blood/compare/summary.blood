@@ -3,11 +3,8 @@ namespace honse
 pub const BASHIN_METERS: f64 = 2.5
 const ACTIVATION_BIN_METERS: f64 = 25.0
 
-/// A series value as the caller sees it. Series cross to JavaScript as 32-bit floats, and a summary
-/// must agree with what someone would compute from them.
-priv fn as_sent(value: f64) -> f64 { value.to_f32().to_f64() }
+priv fn as_transported_f32(value: f64) -> f64 { value.to_f32().to_f64() }
 
-/// Values in order, with their usual statistics.
 @derive(Eq)
 pub struct Distribution {
     pub min: f64
@@ -22,7 +19,6 @@ pub fn Distribution.of(samples: [f64]) -> Option<Distribution> {
     let values = [v for v in samples]
     values.sort_by { a, b => cmp_f64(a, b) }
     let count = values.len()
-    // Added up in sorted order, which fixes the rounding whatever order the rounds ran in.
     let sum: f64 = -0.0
     for v in values { sum += v }
     let middle = count / 2
@@ -37,11 +33,9 @@ pub fn Distribution.of(samples: [f64]) -> Option<Distribution> {
 
 priv fn median_of(values: [f64]) -> f64 { if Distribution.of(values) is .Some(d) { d.median } else { 0.0 } }
 
-/// The rounds that best show the worst, best, average and middle result.
 @derive(Copy, Eq)
 pub struct Representative { pub min: u64, pub max: u64, pub mean: u64, pub median: u64 }
 
-/// The first sample closest to `target`.
 priv fn nearest(samples: [f64], target: f64) -> u64 {
     let best: u64 = 0
     let gap = std.f64.INFINITY
@@ -65,7 +59,6 @@ pub fn Representative.of(samples: [f64]) -> Option<Representative> {
     })
 }
 
-/// How often something happened and how large it was.
 @derive(Copy, Eq)
 pub struct SpanStats { pub min: f64 = 0.0, pub max: f64 = 0.0, pub mean: f64 = 0.0, pub frequency: f64 = 0.0 }
 
@@ -86,7 +79,6 @@ priv fn span_stats(lengths: [f64], samples: u64) -> SpanStats {
     SpanStats { min, max, mean: total / lengths.len().to_f64(), frequency: percent(lengths.len(), samples) }
 }
 
-/// The mean of a stamina ledger. `recovery_procs` becomes a fraction.
 @derive(Copy, Eq)
 pub struct MeanLedger {
     pub baseline_spent: f64
@@ -127,13 +119,11 @@ priv fn mean_ledger(ledgers: [StaminaLedger]) -> Option<MeanLedger> {
     })
 }
 
-/// Where and how often a skill fired.
 @derive(Eq)
 pub struct SkillActivationSummary {
     pub rate: f64 = 0.0
     pub median_start: f64 = 0.0
     pub median_duration: f64 = 0.0
-    /// For each 25 m of the course, the share of rounds the skill was active there.
     pub occupancy: Vec<f64> = []
 }
 
@@ -141,14 +131,12 @@ pub struct SkillActivationSummary {
 priv struct Activations { rounds: u64 = 0, starts: Vec<f64> = [], durations: Vec<f64> = [], bin_hits: Vec<u32> = [] }
 
 priv fn bin_of(distance: f64) -> u64 {
-    // The cap keeps a stray sentinel distance from reserving a huge list.
     std.f64.clamp((distance / ACTIVATION_BIN_METERS).floor(), 0.0, 1000000.0).to_u64()
 }
 
 priv fn Activations.add(mut a: Activations, entries: [EffectEntry]) {
     if entries.is_empty() { return }
     a.rounds += 1
-    // A skill that fires twice has two effects. Their sum is a duration no single one had.
     a.starts.push(entries[0].start)
     a.durations.push(entries[0].end - entries[0].start)
     let covered: Vec<u64> = []
@@ -156,7 +144,6 @@ priv fn Activations.add(mut a: Activations, entries: [EffectEntry]) {
         let first = bin_of(e.start)
         for bin in first..=std.num.max(bin_of(e.end), first) {
             while a.bin_hits.len() <= bin { a.bin_hits.push(0) }
-            // A round counts once per bin.
             if covered.contains(bin) { continue }
             covered.push(bin)
             a.bin_hits[bin] += 1
@@ -174,7 +161,6 @@ priv fn Activations.finish(a: Activations, samples: u64) -> SkillActivationSumma
     }
 }
 
-/// What the rounds say about one of the two runners.
 @derive(bind.Pack)
 priv struct RunnerTally {
     total: u64 = 0
@@ -193,8 +179,7 @@ priv struct RunnerTally {
     spurt_margin: Vec<f64> = []
     spurt_hp_required: Vec<f64> = []
     required_hp: Vec<f64> = []
-    /// Rounds with no spurt margin. One is enough to leave no representative round.
-    unmeasured: u64 = 0
+    rounds_without_margin: u64 = 0
     activations: Map<str, Activations> = Map.new()
 }
 
@@ -228,10 +213,10 @@ priv fn RunnerTally.observe(mut t: RunnerTally, round: RunnerRound) {
     if round.spot_struggle is .Some(s) { t.lead_competition.push(s.1 - s.0) }
     if round.dueling is .Some(s) { t.dueling.push(s.1 - s.0) }
     if !round.hp.is_empty() {
-        t.remaining_hp.push(as_sent(round.hp[round.hp.len() - 1]))
+        t.remaining_hp.push(as_transported_f32(round.hp[round.hp.len() - 1]))
         let lowest = round.hp[0]
         for hp in round.hp { lowest = std.f64.min(lowest, hp) }
-        t.lowest_hp.push(as_sent(lowest))
+        t.lowest_hp.push(as_transported_f32(lowest))
     }
     if round.out_of_hp_position is .Some(at) { t.out_of_hp_position.push(at) }
     round.skill_activations.for_each { id, entries =>
@@ -240,14 +225,13 @@ priv fn RunnerTally.observe(mut t: RunnerTally, round: RunnerRound) {
         t.activations.insert(id.clone(), move tally)
     }
     let .Some(ledger) = round.stamina else {
-        t.unmeasured += 1
+        t.rounds_without_margin += 1
         return
     }
-    // The ledger writes a saving as a negative cost. The summary states HP saved.
     t.downhill_save.push(-ledger.downhill)
     t.ledgers.push(ledger)
     let .Some(margin) = ledger.spurt_margin else {
-        t.unmeasured += 1
+        t.rounds_without_margin += 1
         return
     }
     t.spurt_margin.push(margin)
@@ -262,7 +246,7 @@ priv fn RunnerTally.merge(mut t: RunnerTally, other: RunnerTally) {
     t.ran_out += other.ran_out
     t.full_spurt += other.full_spurt
     t.first_late += other.first_late
-    t.unmeasured += other.unmeasured
+    t.rounds_without_margin += other.rounds_without_margin
     append(mut t.ledgers, other.ledgers)
     append(mut t.rushed, other.rushed)
     append(mut t.fully_charged, other.fully_charged)
@@ -304,7 +288,7 @@ priv fn RunnerTally.finish(t: RunnerTally, samples: u64) -> RunnerSummary {
         spurt_margin: Distribution.of(t.spurt_margin)
         spurt_hp_required: Distribution.of(t.spurt_hp_required)
         required_hp: Distribution.of(t.required_hp)
-        runs: if t.unmeasured == 0 { Representative.of(t.spurt_margin) } else { .None }
+        runs: if t.rounds_without_margin == 0 { Representative.of(t.spurt_margin) } else { .None }
         activations: move activations
         rushed: span_stats(t.rushed, samples)
         fully_charged: span_stats(t.fully_charged, samples)
@@ -313,14 +297,12 @@ priv fn RunnerTally.finish(t: RunnerTally, samples: u64) -> RunnerSummary {
     }
 }
 
-/// How far the candidate ends in front, in bashin (horse lengths).
 pub fn bashin_delta(baseline: [f64], candidate: [f64]) -> f64 fails { SimError } {
     let frames = std.num.min(baseline.len(), candidate.len())
     if frames == 0 { fail SimError.EmptyPositionSeries }
-    (as_sent(candidate[frames - 1]) - as_sent(baseline[frames - 1])) / BASHIN_METERS
+    (as_transported_f32(candidate[frames - 1]) - as_transported_f32(baseline[frames - 1])) / BASHIN_METERS
 }
 
-/// Two runners compared over many rounds. Rounds can come in batches and merge later.
 @derive(bind.Pack)
 pub struct CompareSummary {
     priv deltas: Vec<f64> = []
@@ -344,7 +326,6 @@ pub fn CompareSummary.observe(mut s: CompareSummary, a: RunnerRound, b: RunnerRo
     s.uma2.observe(b)
 }
 
-/// Adds rounds where both runners ran in the same race.
 pub fn CompareSummary.observe_field(mut s: CompareSummary, rounds: [Round]) fails { SimError } {
     for round in rounds {
         if round.runners.len() < 2 { fail SimError.MissingRunner(round.runners.len()) }
@@ -352,7 +333,6 @@ pub fn CompareSummary.observe_field(mut s: CompareSummary, rounds: [Round]) fail
     }
 }
 
-/// Adds rounds where each runner ran its own race.
 pub fn CompareSummary.observe_paired(mut s: CompareSummary, first: [Round], second: [Round]) fails { SimError } {
     for i in 0..std.num.min(first.len(), second.len()) {
         if first[i].runners.is_empty() || second[i].runners.is_empty() { fail SimError.MissingRunner(0) }
@@ -377,14 +357,12 @@ pub fn CompareSummary.finish(s: CompareSummary) -> CompareSummaryData {
     }
 }
 
-/// Saves the rounds seen so far, for a caller that keeps batches outside the engine.
 pub fn CompareSummary.pack_state(s: CompareSummary) -> Vec<u8> {
     let out: buf<u8> = std.buf.new()
     s.pack(mut out)
     bind.derive.vec_from_buf(move out)
 }
 
-/// Reads what `pack_state` wrote, or `None` for anything else.
 pub fn CompareSummary.unpack_state(bytes: [u8]) -> Option<CompareSummary> {
     let r = bind.reader_with_limit(bytes, bytes.len()) catch { bind.TooLarge { .. } => return .None }
     let summary: CompareSummary = bind.Pack.unpack(bytes, mut r) catch { std.Malformed { .. } => return .None }

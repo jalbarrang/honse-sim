@@ -1,7 +1,5 @@
 namespace honse
 
-/// Something a condition can measure while the race runs. Every metric is a number so one
-/// comparison covers them all; a yes-or-no metric is 1 or 0.
 @derive(Copy, Eq)
 pub enum Metric {
     Time, SkillsUsed, SkillsUsedInPhase(u64), SkillsUsedInHalf(u64), HealsUsed,
@@ -16,7 +14,6 @@ pub enum Metric {
     DuelingCount, SameStyleAsFavourite, OpponentUsedEffect,
 }
 
-/// The part of a condition only the running race can answer.
 @derive(Eq)
 pub enum Live {
     Never,
@@ -26,7 +23,6 @@ pub enum Live {
     Either { left: Live, right: Live },
 }
 
-/// Order-band conditions start counting this long after the gate opens.
 pub const CONTINUE_GRACE_PERIOD_SECONDS: f64 = 5.0
 
 const NEAR_METERS: f64 = 3.0
@@ -37,7 +33,6 @@ const OVERTAKE_METERS: f64 = 5.0
 const VISIBLE_METERS: f64 = 20.0
 const VISIBLE_LANES: f64 = 11.5
 const MOVING_LANE_EPSILON: f64 = 0.00001
-/// The favourite starts from this gate.
 const FAVOURITE_GATE: i64 = 0
 
 pub fn Live.holds(live: Live, r: Runner, field: Field) -> bool {
@@ -56,7 +51,6 @@ priv fn check_metric(metric: Metric, cmp: Cmp, arg: f64, r: Runner, field: Field
             let .Some(order) = field.order_of(r.id) else { return false }
             cmp.holds(order.to_f64(), (field.num_total.to_f64() * (arg / 100.0)).round())
         }
-        // The argument names an effect type, so the comparison itself is not used.
         .OpponentUsedEffect => {
             if arg < 0.0 || arg >= 64.0 { return false }
             let bit = 1u64 << arg.to_u64()
@@ -74,7 +68,6 @@ priv fn check_metric(metric: Metric, cmp: Cmp, arg: f64, r: Runner, field: Field
 
 priv fn flag(on: bool) -> f64 { if on { 1.0 } else { 0.0 } }
 
-/// Reads one metric, or `None` when the field cannot answer it.
 priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
     let now = r.accumulate_time.t
     match metric {
@@ -91,8 +84,8 @@ priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
         .Lane => .Some(r.current_lane)
         .MovingLane => .Some(flag(r.lane_change_speed.abs() > MOVING_LANE_EPSILON))
         .LastSpurt => .Some(flag(r.is_last_spurt))
-        .DelayedSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition != -1.0))
-        .FullSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition == -1.0))
+        .DelayedSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition != NO_SPURT_DELAY))
+        .FullSpurt => .Some(flag(r.is_last_spurt && r.last_spurt_transition == NO_SPURT_DELAY))
         .Order => {
             let .Some(order) = field.order_of(r.id) else { return .None }
             .Some(order.to_f64())
@@ -120,7 +113,6 @@ priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
             let .Some(leader) = field.leader_position else { return .None }
             .Some(std.f64.max((leader - r.position) * 10.0, 0.0))
         }
-        // The place inside the field's own spread: 0 at the leader, 100 at the last runner.
         .GapRate => {
             let .Some(leader) = field.leader_position else { return .None }
             let .Some(last) = field.last_position else { return .None }
@@ -195,7 +187,6 @@ priv fn order_delta(r: Runner, field: Field) -> Option<f64> {
     .Some((current - previous).to_f64())
 }
 
-/// Gates past the eighth wrap back around, as the race's bracket numbers do.
 priv fn gate_block(gate: i64) -> i64 { if gate < 9 { gate } else { 1 + (24 - gate) % 8 } }
 
 priv fn lane_gap(r: Runner, o: Rival) -> f64 { (o.current_lane - r.current_lane).abs() }
@@ -204,7 +195,6 @@ priv fn is_near(r: Runner, o: Rival, lanes: f64) -> bool {
     (o.position - r.position).abs() <= NEAR_METERS && lane_gap(r, o) <= r.horse_lane * lanes
 }
 
-/// Whether someone runs within one lane and 3 m, ahead or behind.
 priv fn has_near(r: Runner, field: Field, ahead: bool) -> bool {
     for o in field.runners {
         if o.id == r.id { continue }
@@ -214,7 +204,6 @@ priv fn has_near(r: Runner, field: Field, ahead: bool) -> bool {
     false
 }
 
-/// Horse lengths to the closest runner ahead or behind.
 priv fn nearest_lengths(r: Runner, field: Field, ahead: bool) -> Option<f64> {
     let nearest = std.f64.INFINITY
     for o in field.runners {
@@ -234,7 +223,6 @@ priv fn front_blocked(r: Runner, field: Field) -> bool {
     false
 }
 
-/// Whether the inner and the outer side are taken.
 priv fn blocked_sides(r: Runner, field: Field) -> (bool, bool) {
     let inner = false
     let outer = false

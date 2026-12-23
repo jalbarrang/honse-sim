@@ -5,7 +5,6 @@ const LEVEL_ACCEL: [f64; 10] = [1.0, 1.02, 1.04, 1.06, 1.08, 1.10, 1.125, 1.15, 
 const LEVEL_STAT: [f64; 10] = [1.0, 1.01, 1.02, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.10]
 const LEVEL_OTHER: [f64; 10] = [1.0, 1.02, 1.04, 1.06, 1.08, 1.10, 1.12, 1.14, 1.16, 1.18]
 
-/// How much a unique skill's level strengthens an effect. A level outside 1 to 10 changes nothing.
 pub fn level_multiplier(effect: SkillType, level: u8) -> f64 {
     if level < 1 || level > 10 { return 1.0 }
     let row = level.to_u64() - 1
@@ -20,19 +19,14 @@ pub fn level_multiplier(effect: SkillType, level: u8) -> f64 {
     }
 }
 
-/// How an effect's strength depends on the race.
 @derive(Copy, Eq)
 pub enum ValueScaling {
     Direct,
-    /// 60% nothing, 30% a small share, 10% a larger one.
     MultiplyRandom,
-    /// The data already carries the scaled number.
     PreAppliedTier,
-    /// Grows with the number of green skills the caster has used.
     PerGreenUsed,
 }
 
-/// `None` for a usage the engine does not model.
 pub fn ValueScaling.from_usage(usage: Option<i32>) -> Option<ValueScaling> {
     let .Some(code) = usage else { return .Some(.Direct) }
     match code {
@@ -55,8 +49,6 @@ priv fn green_multiplier(count: u64) -> f64 {
     if count <= 2 { 0.0 } else if count <= 4 { 1.0 } else if count == 5 { 2.0 } else { 3.0 }
 }
 
-/// The effect's strength for this activation. `drain_override` replaces a stamina drain with a fixed
-/// share of the bar.
 pub fn resolve_modifier(effect: EffectSpec, mut rng: Rng, drain_override: Option<f64>, greens_used: u64) -> f64 {
     if effect.effect_type == .Recovery && effect.modifier < 0.0 {
         if drain_override is .Some(share) {
@@ -68,7 +60,6 @@ pub fn resolve_modifier(effect: EffectSpec, mut rng: Rng, drain_override: Option
         .PreAppliedTier => effect.modifier
         .PerGreenUsed => effect.modifier * green_multiplier(greens_used)
         .MultiplyRandom => {
-            // The game only rolls recoveries this way. Anything else does nothing.
             if effect.effect_type != .Recovery { return 0.0 }
             let roll = rng.random()
             if roll < 0.6 {

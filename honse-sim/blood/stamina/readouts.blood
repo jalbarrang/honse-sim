@@ -1,14 +1,10 @@
 namespace honse
 
-// Formulas a planner quotes and the race runs. Both call these, so the two cannot disagree.
-
 const HP_STRATEGY: [f64; 6] = [0.0, 0.95, 0.89, 1.0, 0.995, 0.86]
 const GROUND_HP: [[f64; 5]; 3] = [[0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.02, 1.02], [0.0, 1.0, 1.0, 1.01, 1.02]]
 
-/// The last stretch the spurt decision leaves out of its bill.
 pub const SPURT_BUFFER_METERS: f64 = 60.0
 
-/// The speed every other speed in the race is measured from.
 pub fn base_speed_of(distance: f64) -> f64 { 20.0 - (distance - 2000.0) / 1000.0 }
 
 pub fn ground_hp_coefficient(surface: Surface, ground: GroundCondition) -> f64 {
@@ -21,22 +17,18 @@ pub fn max_hp(stamina: f64, s: Strategy, distance: f64) -> f64 {
     0.8 * hp_strategy_coefficient(s) * stamina + distance
 }
 
-/// How much faster HP burns from the late race on. More Guts burns less.
 pub fn guts_hp_burn_multiplier(guts: f64) -> f64 {
     if guts <= 0.0 { std.f64.INFINITY } else { 1.0 + 200.0 / (600.0 * guts).sqrt() }
 }
 
-/// The chance, in percent, that a skill passes its Wit roll.
 pub fn skill_activation_percent(base_wit: f64) -> f64 {
     if base_wit <= 0.0 { 20.0 } else { std.f64.max(100.0 - 9000.0 / base_wit, 20.0) }
 }
 
-/// Finish gaps are quoted at this speed.
 const FINISH_GAP_SPEED: f64 = 15.0
 
 pub fn finish_gap_meters(seconds: f64) -> f64 { seconds * FINISH_GAP_SPEED }
 
-/// The name of a margin under a length, or `None` for a wider one.
 pub fn finish_margin(seconds: f64) -> Option<str> {
     let gap = finish_gap_meters(seconds.abs())
     if gap <= 0.2 { return .Some("nose") }
@@ -57,14 +49,12 @@ pub fn last_spurt_speed(s: Strategy, base_speed: f64, speed: f64, aptitude: Apti
     result + pow(450.0 * guts, 0.597) * 0.0001
 }
 
-/// The HP a full spurt from the late-race line costs.
 pub fn spurt_hp_requirement(distance: f64, spurt_speed: f64, base_speed: f64, ground: f64, guts: f64, status: f64) -> f64 {
     let remaining = distance - phase_start(distance, .LateRace)
     let seconds = (remaining - SPURT_BUFFER_METERS) / spurt_speed
     hp_per_second(spurt_speed, base_speed, ground, guts, status) * seconds
 }
 
-/// HP spent before the late race at each phase's own target speed.
 priv fn early_mid_hp(distance: f64, s: Strategy, base_speed: f64, ground: f64) -> f64 {
     let early = base_speed * speed_strategy_phase(s, 0)
     let mid = base_speed * speed_strategy_phase(s, 1)
@@ -86,7 +76,6 @@ pub struct StaminaBudgetInput {
     pub status_modifier: f64
 }
 
-/// Whether a build can pay for a full spurt, and by how much.
 @derive(Copy, Eq)
 pub struct StaminaBudget {
     pub max_hp: f64
@@ -106,7 +95,6 @@ pub struct StaminaBudget {
     pub adjusted_stamina: f64
     pub adjusted_guts: f64
     pub adjusted_speed: f64
-    /// The Stamina that leaves a margin of exactly zero.
     pub stamina_requirement: f64
     pub reaches_full_spurt: bool
 }
@@ -122,14 +110,12 @@ pub fn stamina_budget(input: StaminaBudgetInput) -> StaminaBudget {
     let bar = max_hp(adjusted.stamina, input.strategy, distance)
     let speed = last_spurt_speed(input.strategy, base_speed, adjusted.speed, input.distance_aptitude, adjusted.guts)
     let required = spurt_hp_requirement(distance, speed, base_speed, ground, guts, input.status_modifier)
-    // No set of heals can restore more than one bar, because the race caps each one as it lands.
     let heal_basis = std.f64.clamp(input.heal_basis_points, 0.0, 10000.0)
     let heal_fraction = heal_basis / 10000.0
     let heal_hp = heal_fraction * bar
     let early_mid = early_mid_hp(distance, input.strategy, base_speed, ground)
     let at_late_race = bar - early_mid
     let available = at_late_race + heal_hp
-    // Solve margin == 0 for Stamina. Heals scale with the bar, so they multiply the distance term too.
     let healed = 1.0 + heal_fraction
     let requirement = std.f64.max((required + early_mid - healed * distance) / (healed * 0.8 * coefficient), 0.0)
     StaminaBudget {

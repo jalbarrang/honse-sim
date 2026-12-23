@@ -1,8 +1,5 @@
 namespace honse
 
-/// A half-open stretch of the course, `[start, end)`, in meters.
-///
-/// An empty intersection is `INVALID_WINDOW`, recognised by `start == -1`.
 @derive(Copy, Eq)
 pub struct Window {
     pub start: f64
@@ -13,7 +10,6 @@ pub const INVALID_WINDOW: Window = Window { start: -1.0, end: -1.0 }
 
 pub fn Window.new(start: f64, end: f64) -> Window { Window { start, end } }
 
-/// The overlap of two windows, or `INVALID_WINDOW`.
 pub fn Window.intersect(a: Window, b: Window) -> Window {
     let start = std.f64.max(a.start, b.start)
     let end = std.f64.min(a.end, b.end)
@@ -26,7 +22,6 @@ pub fn Window.is_valid(w: Window) -> bool { w.start > -1.0 }
 
 pub fn Window.length(w: Window) -> f64 { w.end - w.start }
 
-/// Clips every window to `bounds`, dropping the ones left empty.
 pub fn clip(windows: [Window], bounds: Window) -> Vec<Window> {
     let out: Vec<Window> = []
     for w in windows {
@@ -36,7 +31,6 @@ pub fn clip(windows: [Window], bounds: Window) -> Vec<Window> {
     out
 }
 
-/// Clips every window to each of `bounds` in turn, dropping the empty results.
 pub fn clip_each(windows: [Window], bounds: [Window]) -> Vec<Window> {
     let out: Vec<Window> = []
     for w in windows {
@@ -48,7 +42,6 @@ pub fn clip_each(windows: [Window], bounds: [Window]) -> Vec<Window> {
     out
 }
 
-/// Merges two lists into one sorted by start, joining windows that overlap.
 pub fn union_windows(a: [Window], b: [Window]) -> Vec<Window> {
     let all: Vec<Window> = Vec.with_capacity(a.len() + b.len())
     for w in a { all.push(w) }
@@ -59,9 +52,8 @@ pub fn union_windows(a: [Window], b: [Window]) -> Vec<Window> {
     let acc = all[0]
     for i in 1..all.len() {
         let w = all[i]
-        if acc.contains(w) {
-            // Already covered.
-        } else if acc.start <= w.start && w.start < acc.end {
+        if acc.contains(w) { continue }
+        if acc.start <= w.start && w.start < acc.end {
             acc = Window { start: acc.start, end: w.end }
         } else if acc.start < w.end && w.end <= acc.end {
             acc = Window { start: w.start, end: acc.end }
@@ -74,7 +66,6 @@ pub fn union_windows(a: [Window], b: [Window]) -> Vec<Window> {
     out
 }
 
-/// What is left of `windows` once everything in `removed` is cut out.
 pub fn subtract_windows(windows: [Window], removed: [Window]) -> Vec<Window> {
     let none: Vec<Window> = []
     let holes = union_windows(removed, none)
