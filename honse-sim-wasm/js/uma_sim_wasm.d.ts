@@ -195,6 +195,10 @@ export function runBasinCompare(params: any): any;
  * `nsamples` rounds). Returns a plain JS object holding round metadata plus the
  * per-runner series as typed arrays (`Float32Array` / `Int32Array`).
  *
+ * `parameters.orderRateRanges` says where the runner is expected to be: four
+ * `[low, high]` pairs in percent of the field, one per phase. Each round draws
+ * its own places from them. Without it, order conditions always pass.
+ *
  * Pass `roundIndices` to run only those rounds: round `i` is seeded
  * `masterSeed + i` and pins its own round counter, so one index reproduces that
  * exact round of the batch without replaying the ones before it. That is how a
@@ -245,7 +249,10 @@ export function runRaceReplay(params: any): Uint8Array;
  * `params` is a `WasmRaceSimParams` JS object. Returns a plain JS object:
  * per-round finish orders, the focus telemetry, and the event logs, with every
  * per-tick series carried as a typed array (`Float32Array`) instead of one
- * object per sample. Replays are not included — call
+ * object per sample. A focus trace carries `time`, `position`, `velocity`,
+ * `lane`, `health`, `positionKeepSpeed`, `downhillSpeed`, `duelingSpeed`,
+ * `spotStruggleSpeed` and `frontBlockGap` (0 when nobody blocks the runner).
+ * Replays are not included — call
  * `runRaceReplay` for one round's frames.
  */
 export function runRaceSim(params: any): any;
@@ -256,7 +263,8 @@ export function runRaceSim(params: any): any;
  * `params` is a `WasmSkillRankParams` JS object: the baseline runner plus a
  * list of candidate skills. The engine appends each candidate, computes the
  * per-sample bashin delta internally, and returns only per-candidate stats, so
- * no per-sample telemetry crosses back. The baseline is simulated once.
+ * no per-sample telemetry crosses back. `fires` counts the rounds the candidate
+ * was used in. The baseline is simulated once.
  */
 export function runSkillRank(params: any): any;
 

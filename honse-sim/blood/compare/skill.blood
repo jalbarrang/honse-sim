@@ -125,7 +125,7 @@ pub struct RankCandidate {
     pub supersedes: Vec<str>
 }
 
-pub struct SkillRankEntry { pub skill_id: str, pub gain: BashinSummary }
+pub struct SkillRankEntry { pub skill_id: str, pub gain: BashinSummary, pub fires: u64 }
 
 pub fn rank_skills(
     setup: RaceSetup, sampling: Sampling, rates: DuelingRates, candidates: [RankCandidate], window: EvaluationWindow,
@@ -137,10 +137,12 @@ pub fn rank_skills(
     for i in 0..candidates.len() {
         let runs = run_ranked(setup, sampling, rates, .Some(candidates[i].clone()))?
         let deltas: Vec<f64> = []
+        let fires: u64 = 0
         for r in 0..runs.len() {
+            if has_used(runs[r].runners[0], candidates[i].skill.skill_id) { fires += 1 }
             deltas.push(full_precision_delta_over(baseline[r].runners[0].position, runs[r].runners[0].position, window))
         }
-        out.push(SkillRankEntry { skill_id: candidates[i].skill.skill_id.clone(), gain: BashinSummary.of(deltas) })
+        out.push(SkillRankEntry { skill_id: candidates[i].skill.skill_id.clone(), gain: BashinSummary.of(deltas), fires })
     }
     out
 }

@@ -13,6 +13,9 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 | Runner id | A `u32` that is also the runner's slot in the field. Ids are dense, so an id is an index. |
 | `Field.places[id] == 0` | The runner has no place yet. |
 | `popularity` | Betting rank, 1 for the favourite. 0 is unknown, and then a popularity condition always passes. |
+| `fans` absent or negative | The fan count is unknown. A strength that depends on it keeps the number the data carries. |
+| `CasterState.late_corner_overtakes`, `gap_to_leader` as `.None` | There is no real field to measure. The strength assumes the best case. |
+| `TickSample.front_block_gap == 0` | Nobody blocks the runner. |
 | `OPEN_SPAN_END` (-1) | The end of a rushed or Fully Charged span that is still running. |
 | `PositionKeepSpan.end == 0` | A position-keep span that is still running. |
 | `dueling_start`, `dueling_end`, `spot_struggle_end`, `extra_move_lane` at -1 | Not set. |
@@ -40,17 +43,26 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 ## Skills
 
 - Skills fire in order of numeric base id, then full id. `100351-2` and `100351` are the same skill.
-- The first alternative whose condition the course allows is used. A condition the engine cannot place drops the whole skill.
+- Every alternative the course allows is armed, and the earliest one in the data that is ready fires. A later branch waits while an earlier one holds on the same tick. Once a skill without a cooldown fires, its other branches are dropped. A condition the engine cannot place drops the whole skill.
+- A precondition is watched from the start of the race and only has to hold once, inside its own windows. After that it stays met for the round.
+- `Immediate` keeps every window the condition allows. A skill without a cooldown still arms only the first.
 - A skill that fits nowhere on a course keeps its first alternative, past the finish and never true, so a random gold effect can still pick it.
 - An empty precondition in the data means none.
 - Of a pinned skill, only the first alternative skips its conditions, so two alternatives that exclude each other cannot both fire. A pinned skill fires even when no alternative fits the course.
 - `all_corner_random` draws up to four corner triggers, so a skill with a cooldown can fire again. A skill without one keeps the first only. A skill with a cooldown stays armed while its window lasts.
 - Wit is rolled once per skill per race. Greens and uniques never roll.
 - A skill that counts greens does not count itself.
-- A `PreAppliedTier` effect without `preAppliedMultiplier` is dropped. Nobody knows which tier its number carries, and a visible gap is better than a wrong number that looks right. See [ADR 0008](../adr/0008-runtime-effect-value-scaling.md).
+- Usages 12 (fans) and 13 (highest raw stat) swap the tier already inside the number for the tier the runner earned. If the runner's value is unknown, the number stays as sent.
+- An effect with a tier in its number but no `preAppliedMultiplier` is dropped. Nobody knows which tier its number carries, and a visible gap is better than a wrong number that looks right. See [ADR 0008](../adr/0008-runtime-effect-value-scaling.md).
 - Only recoveries can roll a random strength.
 - The evolved-duration bonus applies after the other effects of a skill.
-- A debuff on others never touches its caster. A teammate counts as a target but takes no effect. Every outbox is read before any debuff lands, so one delivery cannot change who the next one hits.
+- `baseDurationUsage` stretches the effects on the caster, not the ones sent to others. HP and the gap to the leader are read once, before the skill changes them. Usage 4 adds one second per 1000 m of course for each overtake, at most three times. Usages 5 and 6 are not modeled and run for the plain duration.
+- **Assumption:** usage 11 pays 1.0, 1.1, 1.2 and 1.25 for up to 1, 2, 3 and 4 or more overtakes on late corners. The table comes from Japanese guides, not from game data.
+- Speed lost to a natural-deceleration effect is given back when it ends. It is added to the runner's own speed, so the runner slows down from there instead of dropping at once.
+- A random gold effect draws from every gold or evolved skill the runner has not used, also ones the course ruled out. The caster and a gold already drawn are out, so golds that activate golds cannot loop.
+- An effect aimed at others that cannot be sent to them does nothing. It never lands on the caster instead.
+- Vision reaches 20 m plus the vision effects a runner has. **Known gap:** a vision effect with duration -1, as on some green skills, ends at once instead of lasting the race. The torena-hub engine does the same, and a fix must land in both.
+- A debuff on others never touches its caster. A teammate counts as a target but takes no harm. Harm is a negative strength or a longer rush, whose number is positive. Good effects do reach teammates. Every outbox is read before any debuff lands, so one delivery cannot change who the next one hits.
 - Frenzied restarts a rush with a fixed length. It does not extend it or stack, and the runner cannot calm down early.
 
 ## Conditions
@@ -59,7 +71,10 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 - When two conditions must both hold, the more specific sample policy wins. A straight and every corner cannot be combined.
 - With two `corner_random` branches joined by `@`, the first one the course satisfies is used. The two corners are not sampled together.
 - Corners 1 to 4 count back from the finish, so `corner==4` is the last one on any course and longer courses repeat the numbers. 0 is everywhere that is not a corner.
-- An order condition with `==1` compares against the cut-off place, except that one failing phase rules out every later one.
+- A condition with a time in it (`blocked_front_continuetime`, `behind_near_lane_time` and the rest) reads how long the state has held. The first tick counts as 0 seconds, and one tick without it starts over. A near runner has to be exactly one place away, and a change of place restarts that count.
+- `change_order_up_*` counts overtakes in its part of the race, and `temptation_count` counts the runner's own rushes in this race.
+- Without a real field, an order condition reads a planned place along the course. See [ADR 0010](../adr/0010-vacuum-order-is-a-trajectory.md). A `*_continue` condition stops for good at the first place that breaks it.
+- The favourite's style is known only when a runner in the field has popularity 1. Otherwise the condition passes.
 - Order history starts 5 seconds after the gates open and runs on the race clock, so a late start does not pause it.
 - `PHASE_OVERRUN_SKILLS` have a phase window that runs 10 m past the phase end.
 - Gates past the eighth wrap around, as bracket numbers do.
@@ -89,12 +104,13 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 ## Recording and comparing
 
 - Effects with the same skill, type, target and strength look the same from outside, so the log counts them. Entries are numbered in key order.
-- A skill that fires twice in a round has two effects. The profile keeps the first start and duration, because their sum is a duration no single one had. A round counts once per 25 m bin.
+- A skill that fires twice in a round has two effects. The profile keeps the first start and duration, because their sum is a duration no single one had. A round counts once per 25 m bin. `rate` counts rounds, not activations, so it never passes 100%. A skill that only hits others has a rate but no start or duration.
 - Series cross to JavaScript as 32-bit floats. Summaries round the same way (`as_transported_f32`), so they match what a caller computes. Skill ranking uses full precision, because its series never leave the engine.
 - `rounds_without_margin` above 0 leaves the spurt margin without a representative round.
 - Activation bins are capped at 1,000,000, so a stray sentinel distance cannot reserve a huge list.
 - The game shows times 18% longer than its simulation runs, so the replay scales them. Runners already home keep their last frame. A skill id outside the game's numbers is left out of the replay.
-- The replay writes each skill event once. The Rust engine wrote some again when a skill fired twice.
+- The replay writes each skill event once.
+- `runningSpent` is the HP the real speed would cost with no status. Against `baselineSpent` it shows what speed itself cost.
 
 ## Input and output
 
@@ -105,11 +121,14 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 - `honse_call` keeps nothing between calls. A JavaScript object with state holds it as bytes and sends it back.
 - An effect with an unknown target is dropped before anything else is checked, so it cannot refuse the whole skill. Target 0 means the caster.
 - A coverage report accepts unknown levels and rarities, because one skill must not stop a report on the whole pool.
-- An injected debuff has no caster, so its strength cannot depend on one.
+- An injected debuff has no caster, so its strength cannot depend on one. Usages 11, 14 and 19 are refused.
+- `orderRateRanges` holds percent of the field, not places. The older `orderRanges` is ignored.
 - `fillTo` wins over the older `fillMobs: true`, which means 9.
 
 ## Accuracy tool
 
+- The default is 40 seeds. With 8, the noise between runs was as large as the changes to measure. Scores from different seed counts cannot be compared.
+- The baseline was saved again when skill timing, strength scaling, vision and the new targets were ported from torena-hub. Over the 62 races at 40 seeds, the mean skill activation error went from 0.258 to 0.251 and the mean finish time error from 0.320 s to 0.327 s (free runs). The new rules follow the mechanics reference, so the small loss in finish time was accepted.
 - Each score may get worse by a small tolerance, which only absorbs rounding between machines.
 - A pinned run fails when it fires other skills than the game did, because its scores mean nothing then.
 - Lane error is not a number when a recording has no lanes, so a missing column never looks perfect.

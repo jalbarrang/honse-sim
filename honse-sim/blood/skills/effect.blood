@@ -9,6 +9,7 @@ pub enum SkillType {
     GutsUp,
     WisdomUp,
     ChangeStrategy,
+    VisibleDistance,
     Recovery,
     MultiplyStartDelay,
     RushedDuration,
@@ -19,6 +20,7 @@ pub enum SkillType {
     LaneMovementSpeed,
     RushedChance,
     Accel,
+    AllStatsUp,
     ChangeLane,
     ActivateRandomGold,
     ExtendEvolvedDuration,
@@ -33,6 +35,7 @@ pub fn SkillType.code(t: SkillType) -> i32 {
         .GutsUp => 4
         .WisdomUp => 5
         .ChangeStrategy => 6
+        .VisibleDistance => 8
         .Recovery => 9
         .MultiplyStartDelay => 10
         .RushedDuration => 13
@@ -43,6 +46,7 @@ pub fn SkillType.code(t: SkillType) -> i32 {
         .LaneMovementSpeed => 28
         .RushedChance => 29
         .Accel => 31
+        .AllStatsUp => 32
         .ChangeLane => 35
         .ActivateRandomGold => 37
         .ExtendEvolvedDuration => 42
@@ -58,6 +62,7 @@ pub fn SkillType.from_code(code: i32) -> Option<SkillType> {
         4 => .Some(.GutsUp)
         5 => .Some(.WisdomUp)
         6 => .Some(.ChangeStrategy)
+        8 => .Some(.VisibleDistance)
         9 => .Some(.Recovery)
         10 => .Some(.MultiplyStartDelay)
         13 => .Some(.RushedDuration)
@@ -68,6 +73,7 @@ pub fn SkillType.from_code(code: i32) -> Option<SkillType> {
         28 => .Some(.LaneMovementSpeed)
         29 => .Some(.RushedChance)
         31 => .Some(.Accel)
+        32 => .Some(.AllStatsUp)
         35 => .Some(.ChangeLane)
         37 => .Some(.ActivateRandomGold)
         42 => .Some(.ExtendEvolvedDuration)

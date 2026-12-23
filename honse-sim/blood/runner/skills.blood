@@ -9,16 +9,19 @@ priv fn build_triggers(
     for alt in skill.alternatives {
         if alt.condition.is_empty() { continue }
         let whole: Vec<Window> = [Window { start: 0.0, end: course.distance }]
+        let precondition: Option<Precondition> = .None
         if alt.precondition is .Some(text) {
             if !text.is_empty() {
                 let .Ok(before) = narrow_by_text(text, whole, course, who, own, resolution) else { return [] }
                 if before.windows.is_empty() { continue }
                 whole = clip(whole, Window { start: before.windows[0].start, end: course.distance })
+                if before.live is .Some(live) {
+                    precondition = .Some(Precondition { windows: before.windows.clone(), live: live.clone() })
+                }
             }
         }
         let .Ok(placed) = narrow_by_text(alt.condition, whole, course, who, own, resolution) else { return [] }
         if placed.windows.is_empty() { continue }
-        if !out.is_empty() && !allows_second_trigger(alt.condition) { continue }
         let effects = build_effects(alt, skill.level)
         if effects.is_empty() { continue }
         out.push(SkillTrigger {
@@ -30,8 +33,10 @@ priv fn build_triggers(
             windows: move placed.windows
             effects: move effects
             live: move placed.live
+            precondition: move precondition
             target_strategy: named_strategy(alt.condition)
             cooldown: alt.cooldown()
+            duration_scaling: DurationScaling.from_usage(alt.base_duration_usage)
         })
     }
     if !out.is_empty() || skill.alternatives.is_empty() { return out }
@@ -46,8 +51,10 @@ priv fn build_triggers(
         windows: [Window { start: 9999.0, end: 9999.0 }]
         effects: move effects
         live: .Some(.Never)
+        precondition: .None
         target_strategy: .None
         cooldown: skill.alternatives[0].cooldown()
+        duration_scaling: DurationScaling.from_usage(skill.alternatives[0].base_duration_usage)
     })
     out
 }
@@ -60,10 +67,6 @@ priv fn narrow_by_text(
     let .Ok(op) = try parse_condition(text) else { return .Err(()) }
     let .Ok(narrowed) = try op.narrow(windows, course, who, race, resolution) else { return .Err(()) }
     .Ok(Placed { windows: move narrowed.windows, live: move narrowed.live, policy: op.policy() })
-}
-
-priv fn allows_second_trigger(condition: str) -> bool {
-    condition.contains("is_activate_other_skill_detail") || condition.contains("is_used_skill_id")
 }
 
 priv fn named_strategy(condition: str) -> Option<Strategy> {
@@ -94,6 +97,7 @@ priv fn clear_effects(mut e: ActiveEffects) {
     e.accel.clear()
     e.lane_speed.clear()
     e.change_lane.clear()
+    e.visible_distance.clear()
 }
 
 pub fn Runner.reset_skills(mut r: Runner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
@@ -126,11 +130,13 @@ pub fn Runner.reset_skills(mut r: Runner, course: CourseData, race: RaceParamete
         mood: r.mood
         popularity: r.popularity
     }
-    if !r.triggers_built {
+    if !r.triggers_built || r.triggers_trajectory != race.order_trajectory {
+        r.triggers.clear()
         for skill in r.skills {
             for t in build_triggers(skill, who, course, race, plan.resolution) { r.triggers.push(t.clone()) }
         }
         r.triggers_built = true
+        r.triggers_trajectory = race.order_trajectory
     }
 
     let pinned: Set<str> = Set.new()
@@ -162,9 +168,11 @@ priv fn arm_trigger(mut r: Runner, t: SkillTrigger, mut pinned: Set<str>, plan: 
             trigger: w
             effects: t.effects.clone()
             live: if forced { .None } else { t.live.clone() }
+            precondition: if forced { .None } else { t.precondition.clone() }
             target_strategy: t.target_strategy
             forced
             cooldown: t.cooldown
+            duration_scaling: t.duration_scaling
         })
         if t.cooldown.is_none() { break }
     }
@@ -175,26 +183,33 @@ priv fn arm_unplaced(mut r: Runner, mut pinned: Set<str>) {
         let base = base_skill_id(r.skills[i].skill_id)
         let .Some(at) = r.forced_positions.lookup(base) else { continue }
         if pinned.contains(base) { continue }
-        for a in 0..r.skills[i].alternatives.len() {
-            let effects = build_effects(r.skills[i].alternatives[a], r.skills[i].level)
-            if effects.is_empty() { continue }
+        if forced_skill(r.skills[i], Window { start: at, end: at + 10.0 }) is .Some(pending) {
             pinned.insert(base.clone())
-            let pending = PendingSkill {
-                skill_id: r.skills[i].skill_id.clone()
-                rarity: r.skills[i].rarity
-                tags: r.skills[i].tags.clone()
-                activate_lot: r.skills[i].activate_lot
-                trigger: Window { start: at, end: at + 10.0 }
-                effects: move effects
-                live: .None
-                target_strategy: named_strategy(r.skills[i].alternatives[a].condition)
-                forced: true
-                cooldown: r.skills[i].alternatives[a].cooldown()
-            }
-            r.pending_skills.push(move pending)
-            break
+            r.pending_skills.push(pending.clone())
         }
     }
+}
+
+priv fn forced_skill(skill: Skill, trigger: Window) -> Option<PendingSkill> {
+    for alt in skill.alternatives {
+        let effects = build_effects(alt, skill.level)
+        if effects.is_empty() { continue }
+        return .Some(PendingSkill {
+            skill_id: skill.skill_id.clone()
+            rarity: skill.rarity
+            tags: skill.tags.clone()
+            activate_lot: skill.activate_lot
+            trigger
+            effects: move effects
+            live: .None
+            precondition: .None
+            target_strategy: named_strategy(alt.condition)
+            forced: true
+            cooldown: alt.cooldown()
+            duration_scaling: DurationScaling.from_usage(alt.base_duration_usage)
+        })
+    }
+    .None
 }
 
 priv fn arm_injected(mut r: Runner, who: EvalRunner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
@@ -220,8 +235,94 @@ pub fn Runner.observe_order(mut r: Runner, order: Option<i64>) {
     r.order_max_since_grace = .Some(std.num.max(r.order_max_since_grace ?? place, place))
 }
 
+priv fn has_overtaken(r: Runner, field: Field) -> bool {
+    let .Some(now) = field.order_of(r.id) else { return false }
+    let .Some(before) = field.previous_order_of(r.id) else { return false }
+    now < before
+}
+
+pub fn Runner.observe_overtake(mut r: Runner, field: Field, course: CourseData) {
+    if !has_overtaken(r, field) { return }
+    let phase = phase_index_at(r.position, course.distance)
+    r.overtakes.by_phase[phase] += 1
+    if course.corners.is_empty() { return }
+    if r.position >= course.corners[course.corners.len() - 1].start { r.overtakes.from_final_corner += 1 }
+    if phase < 2 { return }
+    for c in course.corners {
+        if r.position >= c.start && r.position < c.start + c.length {
+            r.overtakes.on_late_corners += 1
+            return
+        }
+    }
+}
+
+priv fn phase_index_at(position: f64, distance: f64) -> u64 {
+    let index: u64 = 0
+    for i in 1..PHASES.len() { if position >= phase_start(distance, PHASES[i]) { index = i } }
+    index
+}
+
+pub fn Runner.visible_distance(r: Runner) -> f64 {
+    let own: f64 = 0.0
+    for e in r.own_effects.visible_distance { own += e.modifier }
+    let received: f64 = 0.0
+    for e in r.received_effects.visible_distance { received += e.modifier }
+    std.f64.max(VISIBLE_DISTANCE + own + received, 0.0)
+}
+
+priv fn extend_durations(mut r: Runner, field: Field) {
+    if !has_overtaken(r, field) { return }
+    let seconds = OVERTAKE_EXTENSION_SECONDS * (r.course_distance / 1000.0)
+    extend_each(mut r.own_effects.target_speed, seconds)
+    extend_each(mut r.own_effects.current_speed, seconds)
+    extend_each(mut r.own_effects.accel, seconds)
+    extend_each(mut r.own_effects.lane_speed, seconds)
+    extend_each(mut r.own_effects.change_lane, seconds)
+    extend_each(mut r.own_effects.visible_distance, seconds)
+}
+
+priv fn extend_each(mut active: Vec<ActiveSkill>, seconds: f64) {
+    for e in mut active {
+        let .Some(extended) = e.overtake_extensions else { continue }
+        if extended >= MAX_OVERTAKE_EXTENSIONS || e.timer.t >= 0.0 { continue }
+        e.timer.t -= seconds
+        e.overtake_extensions = .Some(extended + 1)
+    }
+}
+
+priv fn observe_preconditions(mut r: Runner, field: Field) {
+    for i in 0..r.pending_skills.len() {
+        if precondition_holds(r, i, field) { r.pending_skills[i].precondition = .None }
+    }
+}
+
+priv fn precondition_holds(r: Runner, i: u64, field: Field) -> bool {
+    match r.pending_skills[i].precondition {
+        .None => false
+        .Some(before) => {
+            for w in before.windows {
+                if r.position >= w.start && r.position < w.end { return before.live.holds(r, field) }
+            }
+            false
+        }
+    }
+}
+
+priv fn earlier_branch_is_ready(r: Runner, i: u64, field: Field) -> bool {
+    for k in 0..i {
+        if !r.pending_skills[k].forced
+            && r.pending_skills[k].skill_id == r.pending_skills[i].skill_id
+            && r.position >= r.pending_skills[k].trigger.start
+            && r.position < r.pending_skills[k].trigger.end
+            && live_condition_holds(r, k, field) { return true }
+    }
+    false
+}
+
 pub fn Runner.process_skills(mut r: Runner, field: Field) {
-    expire_effects(mut r.own_effects, mut r.modifiers)
+    r.current_speed += expire_effects(mut r.own_effects, mut r.modifiers)
+    extend_durations(mut r, field)
+    observe_preconditions(mut r, field)
     let i = r.pending_skills.len()
     while i > 0 {
         i -= 1
@@ -234,16 +335,20 @@ pub fn Runner.process_skills(mut r: Runner, field: Field) {
         let base = base_skill_id(r.pending_skills[i].skill_id).clone()
         if !forced {
             if (r.skill_cooldown_until.lookup(base) ?? std.f64.NEG_INFINITY) > r.accumulate_time.t { continue }
-            if !live_condition_holds(r, i, field) { continue }
+            if !live_condition_holds(r, i, field) || earlier_branch_is_ready(r, i, field) { continue }
         }
         let skill = r.pending_skills[i].clone()
-        if forced || passes_wit(mut r, skill, base) { activate_skill(mut r, skill) }
+        if forced || passes_wit(mut r, skill, base) {
+            activate_skill(mut r, skill, field.leader_position)
+            if skill.cooldown.is_none() { r.pending_removal.insert(skill.skill_id.clone()) }
+        }
         let stays = !forced && skill.cooldown.is_some() && !r.pending_removal.contains(skill.skill_id)
         if !stays { r.pending_skills.remove(i) ?? continue }
     }
 }
 
 priv fn live_condition_holds(r: Runner, i: u64, field: Field) -> bool {
+    if r.pending_skills[i].precondition.is_some() { return false }
     match r.pending_skills[i].live {
         .Some(live) => live.holds(r, field)
         .None => true
@@ -267,17 +372,18 @@ priv fn skips_wit(r: Runner, skill: PendingSkill) -> bool {
     skill.rarity == .Unique
 }
 
-priv fn expire_effects(mut effects: ActiveEffects, mut modifiers: SpeedModifiers) {
+priv fn expire_effects(mut effects: ActiveEffects, mut modifiers: SpeedModifiers) -> f64 {
     for e in take_expired(mut effects.target_speed) { modifiers.target_speed.add(-e.modifier) }
-    let braking: f64 = 0.0
+    let kept_speed: f64 = 0.0
     for e in take_expired(mut effects.current_speed) {
         modifiers.current_speed.add(-e.modifier)
-        if e.effect_type == .CurrentSpeedWithNaturalDeceleration { braking += e.modifier }
+        if e.effect_type == .CurrentSpeedWithNaturalDeceleration { kept_speed += e.modifier }
     }
-    modifiers.one_frame_accel += braking
     for e in take_expired(mut effects.accel) { modifiers.accel.add(-e.modifier) }
     let _ = take_expired(mut effects.lane_speed)
     let _ = take_expired(mut effects.change_lane)
+    let _ = take_expired(mut effects.visible_distance)
+    kept_speed
 }
 
 priv fn take_expired(mut active: Vec<ActiveSkill>) -> Vec<ActiveSkill> {
@@ -299,33 +405,53 @@ priv fn application_order(effects: [EffectSpec]) -> Vec<EffectSpec> {
     out
 }
 
-priv fn resolve_effect(mut r: Runner, base: str, spec: EffectSpec) -> ResolvedEffect {
-    let drain = r.stamina_drain_overrides.lookup(base)
-    let greens = r.green_skills_used.len()
+priv fn highest_stat(stats: StatLine) -> i32 {
+    std.num.max(std.num.max(std.num.max(stats.speed, stats.stamina), std.num.max(stats.power, stats.guts)), stats.wit)
+}
+
+priv fn gap_to(leader: Option<f64>, position: f64) -> Option<f64> {
+    if leader is .Some(at) { .Some(std.f64.max(at - position, 0.0)) } else { .None }
+}
+
+priv fn resolve_effect(mut r: Runner, base: str, spec: EffectSpec, leader: Option<f64>) -> ResolvedEffect {
+    let has_real_field = r.resolution == .Dynamic
+    let caster = CasterState {
+        drain_override: r.stamina_drain_overrides.lookup(base)
+        greens_used: r.green_skills_used.len()
+        fans: r.fans
+        highest_raw_stat: highest_stat(r.stats)
+        late_corner_overtakes: if has_real_field { .Some(r.overtakes.on_late_corners) } else { .None }
+        gap_to_leader: if has_real_field { gap_to(leader, r.position) } else { .None }
+    }
     ResolvedEffect {
         target: spec.target
         effect_type: spec.effect_type
         base_duration: spec.base_duration
-        modifier: resolve_modifier(spec, mut r.skill_rng, drain, greens)
+        modifier: resolve_modifier(spec, mut r.skill_rng, caster)
     }
 }
 
-priv fn activate_skill(mut r: Runner, skill: PendingSkill) {
+priv fn activate_skill(mut r: Runner, skill: PendingSkill, leader: Option<f64>) {
     let base = base_skill_id(skill.skill_id)
     let distance = r.course_distance
+    let stretch = skill.duration_scaling.multiplier(r.stamina.current(), gap_to(leader, r.position))
     for spec in application_order(skill.effects) {
-        let effect = resolve_effect(mut r, base, spec)
+        let effect = resolve_effect(mut r, base, spec, leader)
         if effect.is_emitted() {
             r.emitted_debuffs.push(EmittedDebuff {
-                skill_id: skill.skill_id.clone(), effect, target_strategy: skill.target_strategy,
+                skill_id: skill.skill_id.clone()
+                effect
+                target_strategy: skill.target_strategy
+                target_details: spec.target_details
             })
             continue
         }
+        if effect.target != .SelfOnly && effect.target != .All { continue }
         if effect.modifier > 0.0 {
             r.activated_advantage_effect_types |= 1u64 << effect.effect_type.code().to_u64()
         }
         let scale = if skill.rarity == .Evolution { r.modifiers.evolved_duration_scale } else { 1.0 }
-        apply_own_effect(mut r, skill.skill_id, effect, effect.base_duration * (distance / 1000.0) * scale)
+        apply_own_effect(mut r, skill, effect, effect.base_duration * stretch * (distance / 1000.0) * scale, leader)
     }
     let half: u64 = if r.position >= distance / 2.0 { 1 } else { 0 }
     r.skills_activated_half_race_map[half] += 1
@@ -345,8 +471,22 @@ priv fn activate_skill(mut r: Runner, skill: PendingSkill) {
 
 priv fn raise_stat(stat: f64, by: f64) -> f64 { std.f64.max(stat + by, 1.0) }
 
+priv fn raise_speed(mut r: Runner, by: f64) { r.adjusted_stats.speed = raise_stat(r.adjusted_stats.speed, by) }
+priv fn raise_guts(mut r: Runner, by: f64) { r.adjusted_stats.guts = raise_stat(r.adjusted_stats.guts, by) }
+priv fn raise_wit(mut r: Runner, by: f64) { r.adjusted_stats.wit = raise_stat(r.adjusted_stats.wit, by) }
+
+priv fn raise_stamina(mut r: Runner, by: f64) {
+    r.adjusted_stats.stamina = raise_stat(r.adjusted_stats.stamina, by)
+    r.base_stats.stamina = raise_stat(r.base_stats.stamina, by)
+}
+
+priv fn raise_power(mut r: Runner, by: f64) {
+    r.adjusted_stats.power = raise_stat(r.adjusted_stats.power, by)
+    r.power_skill_modifier += by
+}
+
 priv fn apply_shared_effect(
-    mut r: Runner, mut active: ActiveEffects, skill_id: str, effect: ResolvedEffect, duration: f64,
+    mut r: Runner, mut active: ActiveEffects, skill_id: str, effect: ResolvedEffect, duration: f64, extends: bool,
 ) -> bool {
     let running = ActiveSkill {
         skill_id: skill_id.clone()
@@ -354,19 +494,21 @@ priv fn apply_shared_effect(
         modifier: effect.modifier
         target: effect.target
         effect_type: effect.effect_type
+        overtake_extensions: if extends { .Some(0) } else { .None }
     }
     match effect.effect_type {
-        .SpeedUp => { r.adjusted_stats.speed = raise_stat(r.adjusted_stats.speed, effect.modifier) }
-        .StaminaUp => {
-            r.adjusted_stats.stamina = raise_stat(r.adjusted_stats.stamina, effect.modifier)
-            r.base_stats.stamina = raise_stat(r.base_stats.stamina, effect.modifier)
+        .SpeedUp => raise_speed(mut r, effect.modifier)
+        .StaminaUp => raise_stamina(mut r, effect.modifier)
+        .PowerUp => raise_power(mut r, effect.modifier)
+        .GutsUp => raise_guts(mut r, effect.modifier)
+        .WisdomUp => raise_wit(mut r, effect.modifier)
+        .AllStatsUp => {
+            raise_speed(mut r, effect.modifier)
+            raise_stamina(mut r, effect.modifier)
+            raise_power(mut r, effect.modifier)
+            raise_guts(mut r, effect.modifier)
+            raise_wit(mut r, effect.modifier)
         }
-        .PowerUp => {
-            r.adjusted_stats.power = raise_stat(r.adjusted_stats.power, effect.modifier)
-            r.power_skill_modifier += effect.modifier
-        }
-        .GutsUp => { r.adjusted_stats.guts = raise_stat(r.adjusted_stats.guts, effect.modifier) }
-        .WisdomUp => { r.adjusted_stats.wit = raise_stat(r.adjusted_stats.wit, effect.modifier) }
         .MultiplyStartDelay => { r.start_delay *= effect.modifier }
         .SetStartDelay => { r.start_delay = effect.modifier }
         .TargetSpeed => {
@@ -387,6 +529,7 @@ priv fn apply_shared_effect(
         }
         .LaneMovementSpeed => active.lane_speed.push(move running)
         .ChangeLane => active.change_lane.push(move running)
+        .VisibleDistance => active.visible_distance.push(move running)
         .Recovery => {
             r.stamina.recover(effect.modifier)
             if r.phase.index() >= 2 && !r.is_last_spurt { r.update_last_spurt(true) }
@@ -396,44 +539,54 @@ priv fn apply_shared_effect(
     true
 }
 
-priv fn apply_own_effect(mut r: Runner, skill_id: str, effect: ResolvedEffect, duration: f64) {
+priv fn apply_own_effect(mut r: Runner, skill: PendingSkill, effect: ResolvedEffect, duration: f64, leader: Option<f64>) {
     if effect.effect_type == .Recovery && effect.modifier > 0.0 { r.heals_activated_count += 1 }
     let active = std.mem.take(mut r.own_effects)
-    let done = apply_shared_effect(mut r, mut active, skill_id, effect, duration)
+    let extends = skill.duration_scaling == .PerOvertake
+    let done = apply_shared_effect(mut r, mut active, skill.skill_id, effect, duration, extends)
     r.own_effects = move active
     if done { return }
     match effect.effect_type {
         .ChangeStrategy => { r.position_keep_strategy = .Runaway }
         .ExtendEvolvedDuration => { r.modifiers.evolved_duration_scale = effect.modifier }
-        .ActivateRandomGold => activate_random_golds(mut r, effect.modifier.to_u64())
+        .ActivateRandomGold => {
+            if skill.cooldown.is_none() { r.pending_removal.insert(skill.skill_id.clone()) }
+            activate_random_golds(mut r, skill.skill_id, effect.modifier.to_u64(), leader)
+        }
         _ => {}
     }
 }
 
-priv fn activate_random_golds(mut r: Runner, count: u64) {
+priv fn unused_golds(r: Runner, caster: str) -> Vec<PendingSkill> {
     let seen: Set<str> = Set.new()
-    let golds: Vec<u64> = []
-    for i in 0..r.pending_skills.len() {
-        let rarity = r.pending_skills[i].rarity
-        if rarity != .Gold && rarity != .Evolution { continue }
-        let stat_only = false
-        for e in r.pending_skills[i].effects { if e.effect_type.code() <= 5 { stat_only = true } }
-        if !stat_only && seen.insert(base_skill_id(r.pending_skills[i].skill_id).clone()) { golds.push(i) }
+    let golds: Vec<PendingSkill> = []
+    for skill in r.skills {
+        if skill.rarity != .Gold && skill.rarity != .Evolution { continue }
+        if skill.skill_id == caster { continue }
+        if !seen.insert(base_skill_id(skill.skill_id).clone()) { continue }
+        if r.pending_removal.contains(skill.skill_id) || r.used_skills.contains(skill.skill_id) { continue }
+        let here = Window { start: r.position, end: r.position + 1.0 }
+        if forced_skill(skill, here) is .Some(gold) { golds.push(gold.clone()) }
     }
+    golds
+}
+
+priv fn activate_random_golds(mut r: Runner, caster: str, count: u64, leader: Option<f64>) {
+    let golds = unused_golds(r, caster)
     let i = golds.len()
     while i > 0 {
         i -= 1
         golds.swap(i, r.random_gold_rng.uniform(i.to_u32() + 1).to_u64())
     }
-    for k in 0..std.num.min(count, golds.len()) {
-        let skill = r.pending_skills[golds[k]].clone()
-        activate_skill(mut r, skill)
-        r.pending_removal.insert(skill.skill_id.clone())
+    golds.truncate(std.num.min(count, golds.len()))
+    for gold in golds {
+        r.pending_removal.insert(gold.skill_id.clone())
+        activate_skill(mut r, gold, leader)
     }
 }
 
 pub fn Runner.process_debuffs(mut r: Runner) {
-    expire_effects(mut r.received_effects, mut r.modifiers)
+    r.current_speed += expire_effects(mut r.received_effects, mut r.modifiers)
     let i = r.pending_debuffs.len()
     while i > 0 {
         i -= 1
@@ -443,7 +596,7 @@ pub fn Runner.process_debuffs(mut r: Runner) {
         if r.position >= trigger.end { continue }
         let base = base_skill_id(debuff.skill_id)
         for spec in application_order(debuff.effects) {
-            let effect = resolve_effect(mut r, base, spec)
+            let effect = resolve_effect(mut r, base, spec, .None)
             r.receive_effect(debuff.skill_id, effect)
         }
     }
@@ -455,7 +608,7 @@ pub fn Runner.receive_effect(mut r: Runner, skill_id: str, effect: ResolvedEffec
     })
     let duration = effect.base_duration * (r.course_distance / 1000.0)
     let active = std.mem.take(mut r.received_effects)
-    apply_shared_effect(mut r, mut active, skill_id, effect, duration)
+    apply_shared_effect(mut r, mut active, skill_id, effect, duration, false)
     r.received_effects = move active
     if effect.effect_type == .RushedDuration && r.is_rushed {
         r.rushed_timer.t = 0.0

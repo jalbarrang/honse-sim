@@ -91,11 +91,19 @@ priv fn count_field(mut race: Race) {
         race.parameters.num_umas = .Some(race.parameters.num_umas ?? field)
         race.parameters.strategy_counts = .None
         race.parameters.common_skills = .None
+        race.parameters.favourite_strategy = .None
+        race.parameters.order_trajectory = .None
+        if race.parameters.order_rate_ranges is .Some(bands) {
+            race.parameters.order_trajectory =
+                .Some(sample_order_trajectory(bands, race.parameters.num_umas ?? field, race.seed, race.round))
+        }
         return
     }
     let strategies: Vec<(Strategy, u32)> = []
     let skills: Map<str, u32> = Map.new()
+    let favourite: Option<Strategy> = .None
     for r in race.runners {
+        if r.popularity == 1 && favourite.is_none() { favourite = .Some(r.strategy) }
         let known = false
         for i in 0..strategies.len() {
             if strategies[i].0 == r.strategy {
@@ -111,6 +119,7 @@ priv fn count_field(mut race: Race) {
     race.parameters.num_umas = .Some(field)
     race.parameters.strategy_counts = .Some(move strategies)
     race.parameters.common_skills = .Some(move common)
+    race.parameters.favourite_strategy = favourite
 }
 
 pub fn Race.prepare_round(mut race: Race, seed: u64, round: u64) {
@@ -215,11 +224,16 @@ pub fn Race.tick(mut race: Race, dt: f64) {
     race.just_finished.clear()
     race.routed.clear()
     race.field.observe(mut race.runners, race.finished)
+    let live = race.engine is .Contested
+    let roles = if live { race.field.overtake_roles(race.runners.len(), race.course.horse_lane) } else { [] }
     for i in 0..race.runners.len() {
         if race.runners[i].finished { continue }
         race.ticked.push(race.runners[i].id)
         race.runners[i].update_position_keep_speed()
         let inputs = surroundings(race, race.runners[i])
+        if live {
+            race.field.observe_timers(mut race.runners[i], roles[i], inputs, dt)
+        }
         race.runners[i].step(dt, inputs, race.field, race.course)
     }
     route_debuffs(mut race)
@@ -242,15 +256,16 @@ priv fn route_debuffs(mut race: Race) {
         if race.runners[i].emitted_debuffs.is_empty() { continue }
         let source = race.runners[i].id
         for debuff in std.mem.take(mut race.runners[i].emitted_debuffs) {
-            for target in race.field.targets_of(source, debuff.effect.target, debuff.target_strategy) {
-                routes.push((source, target, debuff.clone()))
-            }
+            let targets = race.field.targets_of(
+                source, debuff.effect.target, debuff.target_strategy, debuff.target_details, race.course.horse_lane,
+            )
+            for target in targets { routes.push((source, target, debuff.clone())) }
         }
     }
     for route in routes {
         let target = route.1.to_u64()
         let team = race.runners[route.0.to_u64()].team
-        if team.is_some() && team == race.runners[target].team { continue }
+        if route.2.effect.harms() && team.is_some() && team == race.runners[target].team { continue }
         race.runners[target].receive_effect(route.2.skill_id, route.2.effect)
         race.routed.push(RoutedDebuff { source: route.0, target: route.1, skill_id: route.2.skill_id.clone() })
     }

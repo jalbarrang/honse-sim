@@ -30,6 +30,7 @@ priv fn EntrySource.id(mut s: EntrySource) -> str {
 
 pub fn is_lasting_effect(effect_type: i32) -> bool {
     match effect_type {
+        8 => true
         21 => true
         22 => true
         27 => true
@@ -70,6 +71,7 @@ priv fn unchanged(effects: ActiveEffects, running: [Running]) -> bool {
         && is_same(effects.accel, running, mut at)
         && is_same(effects.lane_speed, running, mut at)
         && is_same(effects.change_lane, running, mut at)
+        && is_same(effects.visible_distance, running, mut at)
         && at == running.len()
 }
 
@@ -89,6 +91,7 @@ pub fn EffectLog.update(mut log: EffectLog, effects: ActiveEffects, position: f6
     add_running(effects.accel, mut log.running)
     add_running(effects.lane_speed, mut log.running)
     add_running(effects.change_lane, mut log.running)
+    add_running(effects.visible_distance, mut log.running)
 
     let keyed: Vec<(str, u64)> = []
     for i in 0..log.running.len() {

@@ -15,6 +15,7 @@ pub fn level_multiplier(effect: SkillType, level: u8) -> f64 {
         .CurrentSpeed => 1.0
         .CurrentSpeedWithNaturalDeceleration => 1.0
         .LaneMovementSpeed => 1.0
+        .AllStatsUp => LEVEL_STAT[row]
         _ => if effect.is_green() { LEVEL_STAT[row] } else { LEVEL_OTHER[row] }
     }
 }
@@ -24,7 +25,11 @@ pub enum ValueScaling {
     Direct,
     MultiplyRandom,
     PreAppliedTier,
+    FanCountTier,
+    HighestStatTier,
     PerGreenUsed,
+    PerLateCornerOvertake,
+    AddFarBehindLeader,
 }
 
 pub fn ValueScaling.from_usage(usage: Option<i32>) -> Option<ValueScaling> {
@@ -33,14 +38,38 @@ pub fn ValueScaling.from_usage(usage: Option<i32>) -> Option<ValueScaling> {
         1 => .Some(.Direct)
         8 => .Some(.MultiplyRandom)
         9 => .Some(.MultiplyRandom)
+        11 => .Some(.PerLateCornerOvertake)
         14 => .Some(.PerGreenUsed)
+        19 => .Some(.AddFarBehindLeader)
         10 => .Some(.PreAppliedTier)
-        12 => .Some(.PreAppliedTier)
-        13 => .Some(.PreAppliedTier)
+        12 => .Some(.FanCountTier)
+        13 => .Some(.HighestStatTier)
         24 => .Some(.PreAppliedTier)
         _ => if code >= 2 && code <= 7 { .Some(.PreAppliedTier) } else { .None }
     }
 }
+
+pub fn ValueScaling.has_pre_applied_tier(s: ValueScaling) -> bool {
+    s == .PreAppliedTier || s == .FanCountTier || s == .HighestStatTier
+}
+
+pub fn ValueScaling.needs_caster(s: ValueScaling) -> bool {
+    s == .PerGreenUsed || s == .PerLateCornerOvertake || s == .AddFarBehindLeader
+}
+
+@derive(Copy, Eq)
+pub struct CasterState {
+    pub drain_override: Option<f64> = .None
+    pub greens_used: u64 = 0
+    pub fans: Option<u32> = .None
+    pub highest_raw_stat: i32 = 0
+    pub late_corner_overtakes: Option<i64> = .None
+    pub gap_to_leader: Option<f64> = .None
+}
+
+const FAR_BEHIND_LEADER_METERS: f64 = 20.0
+const FAR_BEHIND_LEADER_BONUS: f64 = 0.1
+const TOP_LATE_CORNER_MULTIPLIER: f64 = 1.25
 
 const MULTIPLY_RANDOM_LOW: f64 = 0.02
 const MULTIPLY_RANDOM_HIGH: f64 = 0.04
@@ -49,16 +78,43 @@ priv fn green_multiplier(count: u64) -> f64 {
     if count <= 2 { 0.0 } else if count <= 4 { 1.0 } else if count == 5 { 2.0 } else { 3.0 }
 }
 
-pub fn resolve_modifier(effect: EffectSpec, mut rng: Rng, drain_override: Option<f64>, greens_used: u64) -> f64 {
+priv fn late_corner_multiplier(overtakes: i64) -> f64 {
+    if overtakes <= 1 { 1.0 } else if overtakes == 2 { 1.1 } else if overtakes == 3 { 1.2 } else { TOP_LATE_CORNER_MULTIPLIER }
+}
+
+priv fn fan_multiplier(fans: u32) -> f64 {
+    if fans < 20000 { 0.8 } else if fans < 50000 { 0.9 } else if fans < 100000 { 1.0 } else if fans < 160000 { 1.1 } else { 1.2 }
+}
+
+priv fn highest_stat_multiplier(stat: i32) -> f64 {
+    if stat < 600 { 0.8 } else if stat < 800 { 0.9 } else if stat < 1000 { 1.0 } else if stat < 1100 { 1.1 } else { 1.2 }
+}
+
+priv fn swap_tier(effect: EffectSpec, tier: f64) -> f64 {
+    let applied = effect.pre_applied_multiplier ?? 0.0
+    if applied > 0.0 { effect.modifier / applied * tier } else { effect.modifier }
+}
+
+pub fn resolve_modifier(effect: EffectSpec, mut rng: Rng, caster: CasterState) -> f64 {
     if effect.effect_type == .Recovery && effect.modifier < 0.0 {
-        if drain_override is .Some(share) {
+        if caster.drain_override is .Some(share) {
             if share.is_finite() { return -std.f64.clamp(share, 0.0, 1.0) }
         }
     }
     match effect.scaling {
         .Direct => effect.modifier
         .PreAppliedTier => effect.modifier
-        .PerGreenUsed => effect.modifier * green_multiplier(greens_used)
+        .FanCountTier => if caster.fans is .Some(fans) { swap_tier(effect, fan_multiplier(fans)) } else { effect.modifier }
+        .HighestStatTier => swap_tier(effect, highest_stat_multiplier(caster.highest_raw_stat))
+        .PerLateCornerOvertake => {
+            let count = caster.late_corner_overtakes
+            effect.modifier * (if count is .Some(n) { late_corner_multiplier(n) } else { TOP_LATE_CORNER_MULTIPLIER })
+        }
+        .AddFarBehindLeader => {
+            let far = (caster.gap_to_leader ?? std.f64.INFINITY) >= FAR_BEHIND_LEADER_METERS
+            if far { effect.modifier + FAR_BEHIND_LEADER_BONUS } else { effect.modifier }
+        }
+        .PerGreenUsed => effect.modifier * green_multiplier(caster.greens_used)
         .MultiplyRandom => {
             if effect.effect_type != .Recovery { return 0.0 }
             let roll = rng.random()

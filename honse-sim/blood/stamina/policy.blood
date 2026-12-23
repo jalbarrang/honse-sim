@@ -56,6 +56,7 @@ priv fn speed_from(cause: StatusCause, s: RaceState) -> f64 {
 pub struct StaminaLedger {
     pub baseline_spent: f64 = 0.0
     pub total_spent: f64 = 0.0
+    pub running_spent: f64 = 0.0
     pub downhill: f64 = 0.0
     pub rushed: f64 = 0.0
     pub spot_struggle: f64 = 0.0
@@ -161,6 +162,7 @@ pub fn Stamina.tick(mut s: Stamina, state: RaceState, dt: f64) {
     }
     let neutral = speed - state.contributions.total()
     s.ledger.baseline_spent += drain_rate(s, state, neutral, 1.0) * dt
+    s.ledger.running_spent += drain_rate(s, state, speed, 1.0) * dt
     s.ledger.total_spent += drain
     s.hp -= drain
 }

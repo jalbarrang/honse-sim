@@ -9,9 +9,9 @@ priv fn judge() -> EvalRunner {
     }
 }
 
-priv fn banded(bands: Option<[(u32, u32); 4]>) -> RaceParameters {
+priv fn in_places(places: Option<[u32; 5]>) -> RaceParameters {
     let p = fair_weather(.Firm, .Some(9))
-    p.order_ranges = bands
+    if places is .Some(found) { p.order_trajectory = .Some(OrderTrajectory { places: found }) }
     p
 }
 
@@ -21,7 +21,7 @@ fails { ParseError, ConditionError } {
 }
 
 priv fn windows_of(condition: str) -> Vec<Window> fails { ParseError, ConditionError } {
-    where_holds(condition, judge(), banded(.Some([(1, 9), (1, 9), (1, 9), (1, 9)])), .Dynamic)?.windows.clone()
+    where_holds(condition, judge(), in_places(.None), .Dynamic)?.windows.clone()
 }
 
 const WHOLE: Window = Window { start: 0.0, end: 2400.0 }
@@ -41,7 +41,7 @@ test "conditions on the build keep everything or nothing" {
 }
 
 test "an unknown popularity never blocks a skill" {
-    let race = banded(.None)
+    let race = in_places(.None)
     for resolution in [Resolution.Static, Resolution.Dynamic] {
         assert where_holds("popularity==1", judge(), race, resolution)?.windows == [WHOLE]
         let outsider = judge()
@@ -51,24 +51,34 @@ test "an unknown popularity never blocks a skill" {
     }
 }
 
-test "a place condition holds only in the phases whose range reaches it" {
-    let late_only = banded(.Some([(1, 1), (1, 1), (3, 4), (1, 1)]))
-    let found = where_holds("order>=3", judge(), late_only, .Static)?.windows.clone()
-    assert found.len() > 0
-    for w in found { assert w.start >= phase_start(2400.0, .LateRace) && w.end <= phase_end(2400.0, .LateRace) }
-    let never = banded(.Some([(1, 1), (1, 1), (1, 1), (1, 1)]))
-    assert where_holds("order>=3", judge(), never, .Static)?.windows.is_empty()
-    assert where_holds("order>=3", judge(), banded(.None), .Static)?.windows == [WHOLE]
+test "a place condition holds only where the planned place reaches it" {
+    let drops_late = in_places(.Some([1, 1, 1, 4, 4]))
+    let found = where_holds("order>=3", judge(), drops_late, .Static)?.windows.clone()
+    assert found.len() == 1
+    assert found[0].start > 1600.0 && found[0].start < 2000.0 && found[0].end == 2400.0
+    assert where_holds("order>=3", judge(), in_places(.Some([1, 1, 1, 1, 1])), .Static)?.windows.is_empty()
+    assert where_holds("order>=3", judge(), in_places(.None), .Static)?.windows == [WHOLE]
 }
 
-test "a kept place stops counting at the first phase that breaks it" {
-    let broken = banded(.Some([(6, 6), (1, 1), (1, 1), (1, 1)]))
-    assert where_holds("order_rate_in40_continue==1", judge(), broken, .Static)?.windows.is_empty()
+test "a kept place stops counting at the first break" {
+    let recovers = in_places(.Some([6, 6, 1, 1, 1]))
+    assert where_holds("order_rate_in40_continue==1", judge(), recovers, .Static)?.windows.is_empty()
+    let falls = in_places(.Some([1, 1, 1, 9, 9]))
+    let kept = where_holds("order_rate_in40_continue==1", judge(), falls, .Static)?.windows.clone()
+    assert kept.len() == 1 && kept[0].start == 0.0 && kept[0].end < 2000.0
+}
+
+test "planned places stay inside their percent ranges and repeat for one round" (seed: u64) {
+    let bands: [(u32, u32); 4] = [(10, 40), (50, 50), (60, 100), (1, 1)]
+    let a = sample_order_trajectory(bands, 10, seed, 3)
+    assert a == sample_order_trajectory(bands, 10, seed, 3)
+    assert a.places[0] >= 1 && a.places[0] <= 4 && a.places[1] >= 1 && a.places[1] <= 4
+    assert a.places[2] == 5 && a.places[3] >= 6 && a.places[3] <= 10 && a.places[4] == 1
 }
 
 test "a condition only a race can answer stays open until then" {
-    assert where_holds("accumulatetime>=20", judge(), banded(.None), .Dynamic)?.live.is_some()
-    assert where_holds("order_rate<=50", judge(), banded(.Some([(1, 9), (1, 9), (1, 9), (1, 9)])), .Static)?.live.is_none()
+    assert where_holds("accumulatetime>=20", judge(), in_places(.None), .Dynamic)?.live.is_some()
+    assert where_holds("order_rate<=50", judge(), in_places(.Some([1, 1, 1, 1, 1])), .Static)?.live.is_none()
 }
 
 priv fn parse_fault(condition: str) -> str {

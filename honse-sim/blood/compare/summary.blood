@@ -31,7 +31,9 @@ pub fn Distribution.of(samples: [f64]) -> Option<Distribution> {
     })
 }
 
-priv fn median_of(values: [f64]) -> f64 { if Distribution.of(values) is .Some(d) { d.median } else { 0.0 } }
+priv fn median_of(values: [f64]) -> Option<f64> {
+    if Distribution.of(values) is .Some(d) { .Some(d.median) } else { .None }
+}
 
 @derive(Copy, Eq)
 pub struct Representative { pub min: u64, pub max: u64, pub mean: u64, pub median: u64 }
@@ -93,6 +95,7 @@ pub struct MeanLedger {
     pub total_drained_by_effects: f64
     pub recovery_procs: f64
     pub max_hp: f64
+    pub running_spent: f64
 }
 
 priv fn mean_over(ledgers: [StaminaLedger], read: StaminaLedger -> f64) -> f64 {
@@ -116,14 +119,15 @@ priv fn mean_ledger(ledgers: [StaminaLedger]) -> Option<MeanLedger> {
         total_drained_by_effects: mean_over(ledgers) { l => l.total_drained_by_effects }
         recovery_procs: mean_over(ledgers) { l => l.recovery_procs.to_f64() }
         max_hp: mean_over(ledgers) { l => l.max_hp }
+        running_spent: mean_over(ledgers) { l => l.running_spent }
     })
 }
 
 @derive(Eq)
 pub struct SkillActivationSummary {
     pub rate: f64 = 0.0
-    pub median_start: f64 = 0.0
-    pub median_duration: f64 = 0.0
+    pub median_start: Option<f64> = .None
+    pub median_duration: Option<f64> = .None
     pub occupancy: Vec<f64> = []
 }
 
@@ -136,7 +140,6 @@ priv fn bin_of(distance: f64) -> u64 {
 
 priv fn Activations.add(mut a: Activations, entries: [EffectEntry]) {
     if entries.is_empty() { return }
-    a.rounds += 1
     a.starts.push(entries[0].start)
     a.durations.push(entries[0].end - entries[0].start)
     let covered: Vec<u64> = []
@@ -219,9 +222,13 @@ priv fn RunnerTally.observe(mut t: RunnerTally, round: RunnerRound) {
         t.lowest_hp.push(as_transported_f32(lowest))
     }
     if round.out_of_hp_position is .Some(at) { t.out_of_hp_position.push(at) }
-    round.skill_activations.for_each { id, entries =>
+    let fired: Set<str> = Set.new()
+    for id in round.used_skills { fired.insert(id.clone()) }
+    for id in round.skill_activations.keys_view() { fired.insert(id.clone()) }
+    for id in fired.items_view() {
         let tally = t.activations.remove(id) ?? Activations {}
-        tally.add(entries)
+        tally.rounds += 1
+        tally.add(round.skill_activations.lookup(id) ?? [])
         t.activations.insert(id.clone(), move tally)
     }
     let .Some(ledger) = round.stamina else {

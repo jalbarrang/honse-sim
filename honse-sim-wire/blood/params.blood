@@ -77,16 +77,16 @@ priv fn read_parameters(v: Value) -> honse.RaceParameters fails { CallError } {
         time_of_day: known(honse.TimeOfDay.from_code(time_of_day), "timeOfDay", time_of_day)?
         grade: known(honse.Grade.from_code(grade), "grade", grade)?
         num_umas: v.optional("numUmas") { x => x.as_u32()? }?
-        order_ranges: v.optional("orderRanges") { x => read_order_ranges(x)? }?
+        order_rate_ranges: v.optional("orderRateRanges") { x => read_order_rate_ranges(x)? }?
     }
 }
 
-priv fn read_order_ranges(v: Value) -> [(u32, u32); 4] fails { CallError } {
+priv fn read_order_rate_ranges(v: Value) -> [(u32, u32); 4] fails { CallError } {
     let rows = v.as_list() { x => x.as_list() { n => n.as_u32()? }? }?
     let out: [(u32, u32); 4] = [(0, 0), (0, 0), (0, 0), (0, 0)]
-    if rows.len() != 4 { fail CallError { message: "orderRanges must hold 4 ranges" } }
+    if rows.len() != 4 { fail CallError { message: "orderRateRanges must hold 4 ranges" } }
     for i in 0..4u64 {
-        if rows[i].len() != 2 { fail CallError { message: "each of the orderRanges must hold 2 places" } }
+        if rows[i].len() != 2 { fail CallError { message: "each of the orderRateRanges must hold 2 percentages" } }
         out[i] = (rows[i][0], rows[i][1])
     }
     out
@@ -138,6 +138,7 @@ priv fn read_effect(v: Value) -> SentEffect fails { CallError } {
             value_usage: v.optional("valueUsage") { x => x.as_i32()? }?
             value_level_usage: v.optional("valueLevelUsage") { x => x.as_i32()? }?
             pre_applied_multiplier: v.optional("preAppliedMultiplier") { x => x.as_f64()? }?
+            target_details: v.optional("targetDetails") { x => x.as_i32()? }?
         }
     }
 }
@@ -182,6 +183,7 @@ priv fn read_sent_skill(v: Value, strict: bool) -> SentSkill fails { CallError }
         }
         alternatives.push(honse.Alternative {
             base_duration: sent[a].field("baseDuration")?.as_f64()?
+            base_duration_usage: sent[a].optional("baseDurationUsage") { x => x.as_i32()? }?
             cooldown_time: sent[a].optional("cooldownTime") { x => x.as_f64()? }?
             condition: sent[a].field("condition")?.as_text()?
             precondition: sent[a].optional("precondition") { x => x.as_text()? }?
@@ -210,15 +212,15 @@ priv fn read_skill(v: Value) -> honse.Skill fails { CallError } {
 
 pub fn read_skill_pool(v: Value) -> Vec<SentSkill> fails { CallError } { v.as_list() { x => read_sent_skill(x, false)? }? }
 
-priv const PER_GREEN_USED: i32 = 14
-
 priv fn read_injected(v: Value) -> honse.InjectedDebuff fails { CallError } {
     let skill = read_skill(v.field("skill")?)?
     for a in 0..skill.alternatives.len() {
         for e in 0..skill.alternatives[a].effects.len() {
-            if skill.alternatives[a].effects[e].value_usage == .Some(PER_GREEN_USED) {
+            let usage = skill.alternatives[a].effects[e].value_usage
+            let .Some(scaling) = honse.ValueScaling.from_usage(usage) else { continue }
+            if scaling.needs_caster() {
                 fail CallError { message:
-                    "injected debuff ${skill.skill_id} alternative $a effect $e: value usage $PER_GREEN_USED requires caster context and cannot be injected",
+                    "injected debuff ${skill.skill_id} alternative $a effect $e: value usage ${usage ?? 1} requires caster context and cannot be injected",
                 }
             }
         }
@@ -240,6 +242,11 @@ priv fn read_stats(v: Value) -> honse.StatLine fails { CallError } {
     }
 }
 
+priv fn read_fans(v: Value) -> Option<u32> fails { CallError } {
+    let fans = v.as_i64()?
+    if fans < 0 || fans > std.u32.MAX.to_i64() { .None } else { .Some(fans.to_u32()) }
+}
+
 priv fn read_runner(v: Value) -> honse.CreateRunner fails { CallError } {
     let aptitudes = v.field("aptitudes")?
     honse.CreateRunner {
@@ -248,6 +255,7 @@ priv fn read_runner(v: Value) -> honse.CreateRunner fails { CallError } {
         mood: mood_of(v.field("mood")?.as_i32()?)?
         strategy: strategy_of(v.field("strategy")?.as_i32()?)?
         popularity: v.optional("popularity") { x => x.as_i64()? }? ?? 0
+        fans: v.optional("fans") { x => read_fans(x)? }? ?? .None
         team: v.optional("team") { x => x.as_i32()? }?
         aptitudes: honse.RunnerAptitudes {
             distance: aptitude_of(aptitudes.field("distance")?.as_i32()?)?

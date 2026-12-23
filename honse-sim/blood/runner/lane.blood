@@ -23,7 +23,8 @@ pub struct LaneCourse {
 }
 
 const CATCHABLE_WITHIN_SECONDS: f64 = 15.0
-const VISIBLE_DISTANCE: f64 = 20.0
+pub const VISIBLE_DISTANCE: f64 = 20.0
+const VISIBLE_LANE_REACH: f64 = 11.5
 const CROWD_DISTANCE: f64 = 3.0
 const CANDIDATE_HALF_WIDTH_LANES: f64 = 0.8
 const SIDE_SPACE_DISTANCE: f64 = 1.05
@@ -34,29 +35,52 @@ pub const INWARD_DRIFT_WIDTHS: f64 = 0.05
 pub const OVERTAKE_LINGER_SECONDS: f64 = 1.5
 
 priv fn is_visible(me: LaneSelf, other: Rival, course: LaneCourse) -> bool {
-    let gap = other.position - me.position
+    in_view(other.position - me.position, other.current_lane - me.current_lane, course.horse_lane)
+}
+
+priv fn in_view(gap: f64, lane_gap: f64, horse_lane: f64) -> bool {
     if !(gap >= 0.0 && gap <= VISIBLE_DISTANCE) { return false }
-    let half_width = ((gap / VISIBLE_DISTANCE) * 11.5 * course.horse_lane + 2.0 * course.horse_lane) / 2.0
-    (other.current_lane - me.current_lane).abs() <= half_width
+    let half_width = ((gap / VISIBLE_DISTANCE) * VISIBLE_LANE_REACH * horse_lane + 2.0 * horse_lane) / 2.0
+    lane_gap.abs() <= half_width
+}
+
+pub fn in_vision_cone(gap: f64, lane_gap: f64, horse_lane: f64, sight: f64) -> bool {
+    if sight <= 0.0 || !(gap >= 0.0 && gap <= sight) { return false }
+    lane_gap.abs() <= ((gap / sight) * VISIBLE_LANE_REACH + 2.0) / 2.0 * horse_lane
 }
 
 pub fn overtake_targets(me: LaneSelf, others: [Rival], course: LaneCourse) -> Vec<Rival> {
-    let out: Vec<Rival> = []
-    for other in others {
-        if other.id == me.id { continue }
-        if me.front_blocker == .Some(other.id) {
-            out.push(other)
-            continue
-        }
-        let gap = other.position - me.position
-        if !(gap >= 1.0 && gap <= VISIBLE_DISTANCE) || !is_visible(me, other, course) { continue }
-        let closing = me.current_speed - other.current_speed
-        let catchable = closing > 0.0 && gap / closing < CATCHABLE_WITHIN_SECONDS
-        let slower = other.target_speed < me.target_speed
-            || (other.is_front_blocked && other.current_speed < me.target_speed)
-        if catchable && slower { out.push(other) }
+    let chaser = Chaser {
+        id: me.id
+        position: me.position
+        current_lane: me.current_lane
+        current_speed: me.current_speed
+        target_speed: me.target_speed
+        front_blocker: me.front_blocker
     }
-    out
+    [other for other in others if chaser.is_overtaking(other, course.horse_lane)]
+}
+
+@derive(Copy, Eq)
+pub struct Chaser {
+    pub id: u32
+    pub position: f64
+    pub current_lane: f64
+    pub current_speed: f64
+    pub target_speed: f64
+    pub front_blocker: Option<u32>
+}
+
+pub fn Chaser.is_overtaking(me: Chaser, other: Rival, horse_lane: f64) -> bool {
+    if other.id == me.id { return false }
+    if me.front_blocker == .Some(other.id) { return true }
+    let gap = other.position - me.position
+    if !(gap >= 1.0) || !in_view(gap, other.current_lane - me.current_lane, horse_lane) { return false }
+    let closing = me.current_speed - other.current_speed
+    let catchable = closing > 0.0 && gap / closing < CATCHABLE_WITHIN_SECONDS
+    let slower = other.target_speed < me.target_speed
+        || (other.is_front_blocked && other.current_speed < me.target_speed)
+    catchable && slower
 }
 
 pub fn side_space_free(me: LaneSelf, others: [Rival], lane: f64, course: LaneCourse) -> bool {

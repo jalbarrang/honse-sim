@@ -51,7 +51,7 @@ test "gates are all different and a fixed gate is kept" (seed: u64) {
 }
 
 priv fn tick_with_debuff(mut race: Race, effect: ResolvedEffect, style: Strategy) {
-    race.runners[0].emitted_debuffs.push(EmittedDebuff { skill_id: "200851", effect, target_strategy: .Some(style) })
+    race.runners[0].emitted_debuffs.push(EmittedDebuff { skill_id: "200851", effect, target_strategy: .Some(style), target_details: .None })
     race.tick(TICK_SECONDS)
 }
 
@@ -72,6 +72,40 @@ test "a debuff hits the style it names, but no teammate" {
     assert race.runners[1].landed_debuffs.is_empty()
     assert race.runners[4].landed_debuffs.is_empty()
     assert race.runners[0].emitted_debuffs.is_empty()
+}
+
+test "teammates are spared harm and get the good" {
+    let runners = field_of([.LateSurger, .FrontRunner, .FrontRunner])
+    runners[0].team = .Some(1)
+    runners[1].team = .Some(1)
+    runners[2].team = .Some(2)
+    let race = setup_of(plain_course(2400.0), move runners).build(.Contested)
+    race.prepare_round(7, 0)
+    tick_with_debuff(mut race, ResolvedEffect { effect_type: .RushedDuration, modifier: 5.0, ..SLOW_DOWN }, .FrontRunner)
+    assert [h.target for h in race.routed] == [2]
+    tick_with_debuff(mut race, ResolvedEffect { target: .AllAllies, effect_type: .TargetSpeed, modifier: 0.35, ..SLOW_DOWN }, .FrontRunner)
+    assert [h.target for h in race.routed] == [1]
+}
+
+test "a named runner and the runners ahead of a place can be hit" {
+    let runners = field_of([.LateSurger, .FrontRunner, .PaceChaser])
+    runners[2].outfit_id = "104201"
+    let race = setup_of(plain_course(2400.0), move runners).build(.Contested)
+    race.prepare_round(7, 0)
+    race.field.observe(mut race.runners, race.finished)
+    assert race.field.targets_of(0, .UmaId, .None, .Some(1042), 1.5) == [2]
+    assert race.field.targets_of(0, .UmaId, .None, .None, 1.5).is_empty()
+    race.runners[1].position = 100.0
+    race.runners[2].position = 50.0
+    race.field.observe(mut race.runners, race.finished)
+    assert race.field.targets_of(0, .AheadOfPosition, .None, .Some(2), 1.5) == [1]
+}
+
+test "vision is a cone that widens with distance" {
+    assert in_vision_cone(20.0, 10.0, 1.5, 20.0)
+    assert !in_vision_cone(1.0, 10.0, 1.5, 20.0)
+    assert !in_vision_cone(21.0, 0.0, 1.5, 20.0)
+    assert !in_vision_cone(0.0, 0.0, 1.5, 0.0)
 }
 
 test "a race with a debuff skill repeats exactly" {

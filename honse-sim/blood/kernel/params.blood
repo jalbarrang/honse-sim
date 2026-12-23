@@ -17,9 +17,11 @@ pub struct RaceParameters {
     pub time_of_day: TimeOfDay
     pub grade: Grade
     pub num_umas: Option<u32> = .None
-    pub order_ranges: Option<[(u32, u32); 4]> = .None
+    pub order_rate_ranges: Option<[(u32, u32); 4]> = .None
+    pub order_trajectory: Option<OrderTrajectory> = .None
     pub skill_id: Option<str> = .None
     pub strategy_counts: Option<Vec<(Strategy, u32)>> = .None
+    pub favourite_strategy: Option<Strategy> = .None
     pub common_skills: Option<Vec<(str, u32)>> = .None
 }
 

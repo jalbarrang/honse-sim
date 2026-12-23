@@ -20,6 +20,7 @@ pub struct FieldInputs {
 pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, course: CourseData) {
     advance_timers(mut r, dt)
     r.observe_order(field.order_of(r.id))
+    r.observe_overtake(field, course)
     if r.condition_timer.t >= 0.0 {
         guess_neighbors(mut r)
         r.condition_timer.t = -1.0
@@ -79,7 +80,6 @@ pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, co
         r.start_dash = false
         r.modifiers.accel.add(-24.0)
     }
-    r.modifiers.one_frame_accel = 0.0
 
     if !r.finished && r.position >= course.distance {
         r.finished = true
@@ -111,6 +111,7 @@ priv fn advance_effects(mut effects: ActiveEffects, dt: f64) {
     for e in mut effects.accel { e.timer.t += dt }
     for e in mut effects.lane_speed { e.timer.t += dt }
     for e in mut effects.change_lane { e.timer.t += dt }
+    for e in mut effects.visible_distance { e.timer.t += dt }
 }
 
 priv fn guess_neighbors(mut r: Runner) {
@@ -254,8 +255,17 @@ priv fn drift_without_neighbors(mut r: Runner, inputs: FieldInputs, course: Cour
         step_lane(mut r, std.f64.min(r.lane_change_speed + lane_skill_bonus(r), 0.6), course, dt)
     }
     r.is_side_blocked = blocked
-    r.front_blocker = if inputs.front_block is .Some(block) { .Some(block.id) } else { .None }
+    note_front_block(mut r, inputs.front_block)
     r.is_overtaking = inputs.overtaking
+}
+
+priv fn note_front_block(mut r: Runner, found: Option<FrontBlock>) {
+    r.front_blocker = .None
+    r.front_block_gap = .None
+    if found is .Some(block) {
+        r.front_blocker = .Some(block.id)
+        r.front_block_gap = .Some(block.gap)
+    }
 }
 
 priv fn lane_self(r: Runner, blocker: Option<u32>, course: CourseData) -> LaneSelf {
@@ -323,7 +333,7 @@ priv fn move_among_neighbors(
         }
     }
     r.is_side_blocked = inputs.side_blocked
-    r.front_blocker = blocker
+    note_front_block(mut r, inputs.front_block)
     r.is_overtaking = r.lane_mode == .Overtake
 }
 

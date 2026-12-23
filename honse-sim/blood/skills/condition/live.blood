@@ -5,13 +5,14 @@ pub enum Metric {
     Time, SkillsUsed, SkillsUsedInPhase(u64), SkillsUsedInHalf(u64), HealsUsed,
     HpRatio, HasHp, StartDelay, RandomLot, GateBlock, Lane, MovingLane,
     LastSpurt, DelayedSpurt, FullSpurt,
-    Order, OrderRate, InTop(f64), OutOfTop(f64), OrderGained, OrderDelta,
+    Order, OrderRate, InTop(f64), OutOfTop(f64), OrderDelta,
+    OvertakesInMidRace, OvertakesFromLateRace, OvertakesFromFinalCorner,
     GapToLeader, GapToLeaderDecimeters, GapRate,
     NearCount, NearAheadCount, Surrounded, VisibleCount,
-    LengthsBehind, LengthsAhead, NearBehindTime, NearAheadTime,
-    BlockedFront, BlockedFrontTime, BlockedSideTime, BlockedAllTime, Overtaking, OvertakingTime,
-    Rushed, RushedCount, RushedBehind, RushedAhead, RushedOfStyle { style: Strategy, with_self: bool },
-    DuelingCount, SameStyleAsFavourite, OpponentUsedEffect,
+    LengthsBehind, LengthsAhead, NextBehindIsInside,
+    BlockedFront, Overtaking, SecondsHeld(TimedState),
+    Rushed, TimesRushed, RushedBehind, RushedAhead, RushedOfStyle { style: Strategy, with_self: bool },
+    DuelingCount, OpponentUsedEffect,
 }
 
 @derive(Eq)
@@ -28,12 +29,8 @@ pub const CONTINUE_GRACE_PERIOD_SECONDS: f64 = 5.0
 const NEAR_METERS: f64 = 3.0
 const LENGTH_METERS: f64 = 2.5
 const FRONT_BLOCK_METERS: f64 = 5.0
-const SIDE_BLOCK_METERS: f64 = 3.0
 const OVERTAKE_METERS: f64 = 5.0
-const VISIBLE_METERS: f64 = 20.0
-const VISIBLE_LANES: f64 = 11.5
 const MOVING_LANE_EPSILON: f64 = 0.00001
-const FAVOURITE_GATE: i64 = 0
 
 pub fn Live.holds(live: Live, r: Runner, field: Field) -> bool {
     match live {
@@ -97,13 +94,12 @@ priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
         }
         .OutOfTop(rate) => {
             let limit = (field.num_total.to_f64() * rate).round().to_i64()
-            let held = if r.order_min_since_grace is .Some(best) { best > limit } else { false }
+            let held = if r.order_min_since_grace is .Some(best) { best >= limit } else { false }
             .Some(flag(now > CONTINUE_GRACE_PERIOD_SECONDS && held))
         }
-        .OrderGained => {
-            let .Some(delta) = order_delta(r, field) else { return .None }
-            .Some(flag(delta < 0.0))
-        }
+        .OvertakesInMidRace => .Some(r.overtakes.by_phase[1].to_f64())
+        .OvertakesFromLateRace => .Some((r.overtakes.by_phase[2] + r.overtakes.by_phase[3]).to_f64())
+        .OvertakesFromFinalCorner => .Some(r.overtakes.from_final_corner.to_f64())
         .OrderDelta => order_delta(r, field)
         .GapToLeader => {
             let .Some(leader) = field.leader_position else { return .None }
@@ -133,43 +129,36 @@ priv fn measure(metric: Metric, r: Runner, field: Field) -> Option<f64> {
         .Surrounded => .Some(flag(has_near(r, field, true) && has_near(r, field, false)))
         .VisibleCount => {
             let count: f64 = 0.0
+            let sight = r.visible_distance()
             for o in field.runners {
-                if o.id == r.id { continue }
-                let ahead = o.position - r.position
-                if ahead >= 0.0 && ahead <= VISIBLE_METERS && lane_gap(r, o) <= r.horse_lane * VISIBLE_LANES { count += 1.0 }
+                if o.id != r.id && in_vision_cone(o.position - r.position, lane_gap(r, o), r.horse_lane, sight) { count += 1.0 }
             }
             .Some(count)
         }
         .LengthsBehind => nearest_lengths(r, field, false)
         .LengthsAhead => nearest_lengths(r, field, true)
-        .NearBehindTime => .Some(if has_near(r, field, false) { now } else { 0.0 })
-        .NearAheadTime => .Some(if has_near(r, field, true) { now } else { 0.0 })
+        .NextBehindIsInside => {
+            let lane: Option<f64> = .None
+            let nearest = std.f64.INFINITY
+            for o in field.runners {
+                let gap = r.position - o.position
+                if o.id == r.id || gap <= 0.0 || gap >= nearest { continue }
+                nearest = gap
+                lane = .Some(o.current_lane)
+            }
+            .Some(flag((lane ?? std.f64.INFINITY) < r.current_lane))
+        }
         .BlockedFront => .Some(flag(front_blocked(r, field)))
-        .BlockedFrontTime => .Some(if front_blocked(r, field) { now } else { 0.0 })
-        .BlockedSideTime => {
-            let sides = blocked_sides(r, field)
-            .Some(if sides.0 || sides.1 { now } else { 0.0 })
-        }
-        .BlockedAllTime => {
-            let sides = blocked_sides(r, field)
-            .Some(if front_blocked(r, field) && sides.0 && sides.1 { now } else { 0.0 })
-        }
         .Overtaking => .Some(flag(overtaking(r, field)))
-        .OvertakingTime => .Some(if overtaking(r, field) { now } else { 0.0 })
+        .SecondsHeld(state) => .Some(r.condition_timers.seconds_held(state))
         .Rushed => .Some(flag(r.is_rushed))
-        .RushedCount => .Some(count_active(field) { o => o.is_rushed })
+        .TimesRushed => .Some(r.rushed_spans.len().to_f64())
         .RushedBehind => .Some(count_active(field) { o => o.id != r.id && o.is_rushed && o.position < r.position })
         .RushedAhead => .Some(count_active(field) { o => o.id != r.id && o.is_rushed && o.position > r.position })
         .RushedOfStyle { style, with_self } => .Some(count_active(field) { o =>
             (with_self || o.id != r.id) && o.is_rushed && strategy_matches(o.strategy, style)
         })
         .DuelingCount => .Some(count_active(field) { o => o.is_dueling })
-        .SameStyleAsFavourite => {
-            for o in field.runners {
-                if o.gate == FAVOURITE_GATE { return .Some(flag(strategy_matches(r.strategy, o.strategy))) }
-            }
-            .Some(0.0)
-        }
         .OrderRate => .None
         .OpponentUsedEffect => .None
     }
@@ -221,19 +210,6 @@ priv fn front_blocked(r: Runner, field: Field) -> bool {
         if ahead > 0.0 && ahead <= FRONT_BLOCK_METERS && lane_gap(r, o) <= r.horse_lane { return true }
     }
     false
-}
-
-priv fn blocked_sides(r: Runner, field: Field) -> (bool, bool) {
-    let inner = false
-    let outer = false
-    for o in field.runners {
-        if o.id == r.id { continue }
-        let lane = o.current_lane - r.current_lane
-        if lane.abs() > r.horse_lane || lane.abs() < MOVING_LANE_EPSILON { continue }
-        if (o.position - r.position).abs() > SIDE_BLOCK_METERS { continue }
-        if lane < 0.0 { inner = true } else { outer = true }
-    }
-    (inner, outer)
 }
 
 priv fn overtaking(r: Runner, field: Field) -> bool {

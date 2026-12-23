@@ -1,7 +1,15 @@
 namespace honse
 
 @derive(Copy, Eq)
-pub struct TickSample { pub time: f64, pub position: f64, pub speed: f64, pub lane: f64, pub health: f64 }
+pub struct TickSample {
+    pub time: f64
+    pub position: f64
+    pub velocity: f64
+    pub lane: f64
+    pub health: f64
+    pub contributions: SpeedContributions
+    pub front_block_gap: f64
+}
 
 pub struct FocusTrace {
     pub runner_id: u32
@@ -20,9 +28,11 @@ pub fn FocusTrace.follow(mut t: FocusTrace, r: Runner, distance: f64) {
     t.samples.push(TickSample {
         time: r.accumulate_time.t
         position: r.position
-        speed: r.current_speed
+        velocity: r.current_speed + r.modifiers.current_speed.total()
         lane: r.current_lane
         health: r.stamina.current()
+        contributions: r.contributions
+        front_block_gap: r.front_block_gap ?? 0.0
     })
     let at = std.f64.min(r.position, distance)
     t.log.update(r.own_effects, at, true, mut t.source)

@@ -40,7 +40,7 @@ priv fn write_ledger(mut o: Out, ledger: Option<honse.StaminaLedger>) {
         o.undefined()
         return
     }
-    o.object(14)
+    o.object(15)
     o.f64_field("baselineSpent", l.baseline_spent)
     o.f64_field("totalSpent", l.total_spent)
     o.f64_field("downhill", l.downhill)
@@ -53,6 +53,7 @@ priv fn write_ledger(mut o: Out, ledger: Option<honse.StaminaLedger>) {
     o.f64_field("totalDrainedByEffects", l.total_drained_by_effects)
     o.int_field("recoveryProcs", l.recovery_procs.to_i64())
     o.f64_field("maxHp", l.max_hp)
+    o.f64_field("runningSpent", l.running_spent)
     o.optional_field("spurtMargin", l.spurt_margin)
     o.optional_field("spurtHpRequired", l.spurt_hp_required)
 }
@@ -191,19 +192,29 @@ priv fn write_event(mut o: Out, e: honse.RaceEvent) {
 }
 
 priv fn write_trace(mut o: Out, t: honse.FocusTrace) {
-    o.object(7)
+    o.object(12)
     o.int_field("runnerId", t.runner_id.to_i64())
     write_activations(mut o, "skillActivations", t.skill_activations)
     let time = [s.time for s in t.samples]
     o.f32_series("time", time)
     let position = [s.position for s in t.samples]
     o.f32_series("position", position)
-    let speed = [s.speed for s in t.samples]
-    o.f32_series("speed", speed)
+    let velocity = [s.velocity for s in t.samples]
+    o.f32_series("velocity", velocity)
     let lane = [s.lane for s in t.samples]
     o.f32_series("lane", lane)
     let health = [s.health for s in t.samples]
     o.f32_series("health", health)
+    let position_keep = [s.contributions.position_keep for s in t.samples]
+    o.f32_series("positionKeepSpeed", position_keep)
+    let downhill = [s.contributions.downhill for s in t.samples]
+    o.f32_series("downhillSpeed", downhill)
+    let dueling = [s.contributions.dueling for s in t.samples]
+    o.f32_series("duelingSpeed", dueling)
+    let spot_struggle = [s.contributions.spot_struggle for s in t.samples]
+    o.f32_series("spotStruggleSpeed", spot_struggle)
+    let front_block_gap = [s.front_block_gap for s in t.samples]
+    o.f32_series("frontBlockGap", front_block_gap)
 }
 
 pub fn write_race_sim(mut o: Out, result: honse.RaceSimResult) {
@@ -294,7 +305,7 @@ priv fn write_mean_ledger(mut o: Out, ledger: Option<honse.MeanLedger>) {
         o.null()
         return
     }
-    o.object(12)
+    o.object(13)
     o.f64_field("baselineSpent", l.baseline_spent)
     o.f64_field("totalSpent", l.total_spent)
     o.f64_field("downhill", l.downhill)
@@ -307,6 +318,7 @@ priv fn write_mean_ledger(mut o: Out, ledger: Option<honse.MeanLedger>) {
     o.f64_field("totalDrainedByEffects", l.total_drained_by_effects)
     o.f64_field("recoveryProcs", l.recovery_procs)
     o.f64_field("maxHp", l.max_hp)
+    o.f64_field("runningSpent", l.running_spent)
 }
 
 priv fn write_runner_summary(mut o: Out, name: str, s: honse.RunnerSummary) {
@@ -328,10 +340,13 @@ priv fn write_runner_summary(mut o: Out, name: str, s: honse.RunnerSummary) {
     o.object(s.activations.len())
     for a in s.activations {
         o.key(a.0)
-        o.object(4)
+        let optional_fields = [a.1.median_start, a.1.median_duration]
+        let present: u64 = 0
+        for f in optional_fields { if f.is_some() { present += 1 } }
+        o.object(2 + present)
         o.f64_field("rate", a.1.rate)
-        o.f64_field("medianStart", a.1.median_start)
-        o.f64_field("medianDuration", a.1.median_duration)
+        if a.1.median_start is .Some(start) { o.f64_field("medianStart", start) }
+        if a.1.median_duration is .Some(duration) { o.f64_field("medianDuration", duration) }
         o.key("occupancy")
         o.numbers(a.1.occupancy)
     }
@@ -400,9 +415,10 @@ pub fn write_ranking(mut o: Out, entries: [honse.SkillRankEntry]) {
     o.key("entries")
     o.list(entries.len())
     for e in entries {
-        o.object(6)
+        o.object(7)
         o.text_field("skillId", e.skill_id)
         write_gain(mut o, e.gain)
+        o.int_field("fires", e.fires.to_i64())
     }
 }
 

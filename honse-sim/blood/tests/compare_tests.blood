@@ -87,4 +87,27 @@ test "a stronger skill ranks with a gain" {
     let ranks = rank_skills(setup, Sampling { nsamples: 4, master_seed: 5 }, RATES, candidates, EvaluationWindow { start: 0.0, end: 2300.0 })?
     assert ranks[0].gain.mean > 0.0
     assert ranks[1].gain.mean == 0.0
+    assert ranks[0].fires == 4 && ranks[1].fires == 0
+}
+
+test "a rate counts rounds, and a skill cast on others has no window" {
+    let setup = pair()
+    let twice = simple_skill("201662", "all_corner_random==1", 27, 1500.0, .SelfOnly)
+    twice.alternatives[0].base_duration = 10000.0
+    twice.alternatives[0].cooldown_time = .Some(30000.0)
+    setup.runners[0].skills = [twice, simple_skill("200851", "phase_random==1", 21, -1500.0, .EnemyStrategy)]
+    setup.settings.wit_checks = false
+    let rounds = run_compare(move setup, Sampling { nsamples: 12, master_seed: 4 }, RATES, 2, .Full)?
+    let repeated: u64 = 0
+    for round in rounds { if round.runners[0].used_skills.len() > 2 { repeated += 1 } }
+    assert repeated > 0
+    let summary = CompareSummary.new()
+    summary.observe_field(rounds)?
+    let seen: u64 = 0
+    for a in summary.finish().uma1.activations {
+        assert a.1.rate <= 100.0
+        assert a.1.median_start.is_some() == (a.0 == "201662")
+        seen += 1
+    }
+    assert seen == 2
 }

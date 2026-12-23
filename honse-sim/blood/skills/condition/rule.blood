@@ -47,6 +47,7 @@ pub enum Fact {
     SameStyleCount, SameStyleRate,
     OthersOfStyle(Strategy),
     OwnersOfThisSkill,
+    SameStyleAsFavourite,
 }
 
 @derive(Copy, Eq)
@@ -63,7 +64,7 @@ pub enum Rule {
     OrderPlace, OrderRate, OrderInTop(f64), OrderOutOfTop(f64),
     RushSections,
     AllCorners, Corner, CornerRandom, FinalCorner, FinalCornerLaterHalf, FinalCornerRandom, AfterFinalCorner,
-    LastStraight, LastStraightEntry, LastStraightRandom, LastStraightBattle,
+    LastStraight, LastStraightOnce, LastStraightRandom, LastStraightBattle,
     StraightFront, StraightRandom,
     Slope, UpSlope, DownSlope, UpSlopeLaterHalf,
     DistanceRate, DistanceRateAfter, RemainDistance, Furlong,
@@ -138,6 +139,10 @@ priv fn fact_value(fact: Fact, course: CourseData, who: EvalRunner, race: RacePa
             if style == .FrontRunner { total += race.count_of(.Runaway) ?? 0 }
             let own: f64 = if strategy_matches(who.strategy, style) { 1.0 } else { 0.0 }
             .Some(total.to_f64() - own)
+        }
+        .SameStyleAsFavourite => {
+            let .Some(favourite) = race.favourite_strategy else { return .None }
+            .Some(if strategy_matches(who.strategy, favourite) { 1.0 } else { 0.0 })
         }
         .OwnersOfThisSkill => {
             if race.common_skills.is_none() { return .None }
@@ -235,56 +240,38 @@ priv fn after_seconds(windows: [Window], seconds: f64, course: CourseData) -> Ve
     out
 }
 
+const ORDER_SCAN_STEP_METERS: f64 = 5.0
+
 priv fn order_windows(
     rule: Rule, cmp: Cmp, arg: i64, windows: [Window], course: CourseData, race: RaceParameters,
-) -> Vec<Window> fails { ConditionError } {
-    let .Some(ranges) = race.order_ranges else { return copy_windows(windows) }
+) -> Vec<Window> {
+    let .Some(trajectory) = race.order_trajectory else { return copy_windows(windows) }
     let .Some(field) = race.num_umas else { return copy_windows(windows) }
+    let length = course.distance
     let place = match rule {
         .OrderRate => (field.to_f64() * (arg.to_f64() / 100.0)).round()
         .OrderInTop(rate) => (rate * field.to_f64()).round()
         .OrderOutOfTop(rate) => (rate * field.to_f64()).round()
         _ => arg.to_f64()
     }
-    let cumulative = rule is .OrderInTop(_) || rule is .OrderOutOfTop(_)
+    let must_hold_from_start = rule is .OrderInTop(_) || rule is .OrderOutOfTop(_)
     let asked = if rule is .OrderInTop(_) { Cmp.Lte } else if rule is .OrderOutOfTop(_) { Cmp.Gte } else { cmp }
-    for r in ranges {
-        let valid = match asked {
-            .Eq => true
-            .Neq => true
-            .Lt => 1 <= r.0 && r.0 <= r.1
-            .Lte => 1 <= r.0 && r.0 <= r.1
-            .Gt => r.0 <= r.1 && r.1 <= field
-            .Gte => r.0 <= r.1 && r.1 <= field
-        }
-        need(valid, "Invalid order range")?
-    }
     let kept: Vec<Window> = []
-    for phase in PHASES {
-        let lo = ranges[phase.index()].0.to_f64()
-        let hi = ranges[phase.index()].1.to_f64()
-        let possible = match asked {
-            .Eq => place >= lo && place <= hi
-            .Neq => lo != hi || lo != place
-            .Lt => lo < place
-            .Lte => lo <= place
-            .Gt => place < hi
-            .Gte => place <= hi
-        }
-        if !possible {
-            if cumulative { break }
-            continue
-        }
-        let w = Window { start: phase_start(course.distance, phase), end: phase_end(course.distance, phase) }
-        let joined = false
-        if !kept.is_empty() {
-            let last = kept.len() - 1
-            if kept[last].end >= w.start {
-                kept[last].end = w.end
-                joined = true
+    let from: f64 = 0.0
+    let step: u64 = 0
+    while from < length {
+        step += 1
+        let to = std.f64.min(step.to_f64() * ORDER_SCAN_STEP_METERS, length)
+        if asked.holds(trajectory.place_at(from, length).to_f64(), place) {
+            if !kept.is_empty() && kept[kept.len() - 1].end >= from {
+                kept[kept.len() - 1].end = to
+            } else {
+                kept.push(Window { start: from, end: to })
             }
+        } else if must_hold_from_start {
+            break
         }
-        if !joined { kept.push(w) }
+        from = to
     }
     clip_each(windows, kept)
 }
@@ -329,12 +316,12 @@ priv fn geometry(rule: Rule, arg: i64, course: CourseData) -> Vec<Window> fails 
             let s = course.straights[course.straights.len() - 1]
             [Window { start: s.start, end: s.end }]
         }
-        .LastStraightEntry => {
+        .LastStraightOnce => {
             need(arg == 1, "must be is_last_straight_onetime==1")?
             need_sorted_straights(course)?
             if course.straights.is_empty() { return [] }
             let s = course.straights[course.straights.len() - 1]
-            [Window { start: s.start, end: s.start + 10.0 }]
+            [Window { start: s.start, end: s.end }]
         }
         .LastStraightRandom => {
             need(arg == 1, "must be last_straight_random==1")?
@@ -552,17 +539,17 @@ pub fn Condition.narrow(
             let metric: Metric = if arg == 1 { .DelayedSpurt } else if arg == 2 { .FullSpurt } else { .LastSpurt }
             live_check(clip(windows, from_late_race(length)), metric, .Eq, if arg == 3 { 0.0 } else { 1.0 })
         }
-        .OrderPlace => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
-        .OrderRate => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+        .OrderPlace => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race) }
+        .OrderRate => Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race) }
         .OrderInTop(_) => {
             if !eq { fail ConditionError.Unsupported }
             need(arg == 1, "must be order_rate_inXX_continue==1")?
-            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race) }
         }
         .OrderOutOfTop(_) => {
             if !eq { fail ConditionError.Unsupported }
             need(arg == 1, "must be order_rate_outXX_continue==1")?
-            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race)? }
+            Narrowed { windows: order_windows(c.rule, cmp, arg, windows, course, race) }
         }
         .RushSections => {
             let section = length / 24.0

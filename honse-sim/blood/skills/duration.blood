@@ -1,0 +1,60 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub enum DurationScaling {
+    Direct,
+    GapToLeader,
+    RemainingHpShortRace,
+    RemainingHpLongRace,
+    PerOvertake,
+}
+
+pub const OVERTAKE_EXTENSION_SECONDS: f64 = 1.0
+pub const MAX_OVERTAKE_EXTENSIONS: u8 = 3
+
+pub fn DurationScaling.from_usage(usage: Option<i32>) -> DurationScaling {
+    match usage ?? 1 {
+        2 => .GapToLeader
+        3 => .RemainingHpShortRace
+        4 => .PerOvertake
+        7 => .RemainingHpLongRace
+        _ => .Direct
+    }
+}
+
+@derive(Copy)
+priv struct HpBand { below: f64, multiplier: f64 }
+
+const SHORT_RACE_BANDS: [HpBand; 7] = [
+    HpBand { below: 2000.0, multiplier: 1.0 },
+    HpBand { below: 2400.0, multiplier: 1.5 },
+    HpBand { below: 2600.0, multiplier: 2.0 },
+    HpBand { below: 2800.0, multiplier: 2.2 },
+    HpBand { below: 3000.0, multiplier: 2.5 },
+    HpBand { below: 3200.0, multiplier: 3.0 },
+    HpBand { below: 3500.0, multiplier: 3.5 },
+]
+const SHORT_RACE_TOP: f64 = 4.0
+
+const LONG_RACE_BANDS: [HpBand; 4] = [
+    HpBand { below: 1500.0, multiplier: 1.0 },
+    HpBand { below: 1800.0, multiplier: 1.5 },
+    HpBand { below: 2000.0, multiplier: 2.0 },
+    HpBand { below: 2100.0, multiplier: 2.5 },
+]
+const LONG_RACE_TOP: f64 = 3.0
+
+priv fn banded(bands: [HpBand], top: f64, hp: f64) -> f64 {
+    for band in bands { if hp < band.below { return band.multiplier } }
+    top
+}
+
+pub fn DurationScaling.multiplier(s: DurationScaling, hp: f64, gap_to_leader: Option<f64>) -> f64 {
+    match s {
+        .Direct => 1.0
+        .PerOvertake => 1.0
+        .RemainingHpShortRace => banded(SHORT_RACE_BANDS, SHORT_RACE_TOP, hp)
+        .RemainingHpLongRace => banded(LONG_RACE_BANDS, LONG_RACE_TOP, hp)
+        .GapToLeader => if gap_to_leader is .Some(gap) { std.f64.min(0.8 + gap / 62.5, 1.6) } else { 1.0 }
+    }
+}

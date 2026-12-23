@@ -21,6 +21,7 @@ pub struct CreateRunner {
     pub mood: Mood
     pub strategy: Strategy
     pub popularity: i64 = 0
+    pub fans: Option<u32> = .None
     pub team: Option<i32> = .None
     pub aptitudes: RunnerAptitudes
     pub stats: StatLine
@@ -42,7 +43,6 @@ pub struct SpeedModifiers {
     pub target_speed: CompensatedSum = CompensatedSum {}
     pub current_speed: CompensatedSum = CompensatedSum {}
     pub accel: CompensatedSum = CompensatedSum {}
-    pub one_frame_accel: f64 = 0.0
     pub evolved_duration_scale: f64 = 1.0
 }
 
@@ -70,6 +70,14 @@ pub struct ActiveEffects {
     pub accel: Vec<ActiveSkill> = []
     pub lane_speed: Vec<ActiveSkill> = []
     pub change_lane: Vec<ActiveSkill> = []
+    pub visible_distance: Vec<ActiveSkill> = []
+}
+
+@derive(Copy, Eq)
+pub struct Overtakes {
+    pub by_phase: [i64; 4] = [0, 0, 0, 0]
+    pub from_final_corner: i64 = 0
+    pub on_late_corners: i64 = 0
 }
 
 pub struct Runner {
@@ -78,6 +86,8 @@ pub struct Runner {
     pub strategy: Strategy
     pub mood: Mood
     pub popularity: i64
+    pub fans: Option<u32>
+    pub uma_id: i32
     pub team: Option<i32>
     pub aptitudes: RunnerAptitudes
     pub stats: StatLine
@@ -155,6 +165,7 @@ pub struct Runner {
     pub lane_change_speed: f64 = 0.0
     pub is_side_blocked: bool = false
     pub front_blocker: Option<u32> = .None
+    pub front_block_gap: Option<f64> = .None
     pub is_overtaking: bool = false
     pub lane_mode: LaneMode = .Normal
     pub overtake_linger_left: f64 = 0.0
@@ -162,6 +173,9 @@ pub struct Runner {
     pub first_position_in_late_race: bool = false
     pub order_min_since_grace: Option<i64> = .None
     pub order_max_since_grace: Option<i64> = .None
+    pub condition_timers: ConditionTimers = ConditionTimers {}
+    pub overtakes: Overtakes = Overtakes {}
+    pub resolution: Resolution = .Dynamic
 
     pub hills: Vec<Hill> = []
     pub current_hill: Option<u64> = .None
@@ -244,6 +258,7 @@ pub struct Runner {
     pub pending_removal: Set<str> = Set.new()
     pub triggers: Vec<SkillTrigger> = []
     pub triggers_built: bool = false
+    pub triggers_trajectory: Option<OrderTrajectory> = .None
 
     pub position_keep_strategy: Strategy
     pub position_keep_state: PositionKeepState = .Idle
@@ -267,6 +282,14 @@ priv fn sort_skills(mut skills: Vec<Skill>) {
     }
 }
 
+const UMA_ID_DIGITS: u64 = 4
+
+priv fn uma_id_of(outfit_id: str) -> i32 {
+    let digits = outfit_id[0..std.num.min(UMA_ID_DIGITS, outfit_id.len())].clone()
+    let id = std.num.parse_i64(digits) ?? 0
+    id.to_i32()
+}
+
 pub fn Runner.create(id: u32, course: CourseData, ground: GroundCondition, move props: CreateRunner) -> Runner {
     let base = build_base_stats(props.stats, props.mood)
     let adjusted = build_adjusted_stats(base, course.surface, ground, course.course_set_status, props.aptitudes.strategy)
@@ -279,6 +302,8 @@ pub fn Runner.create(id: u32, course: CourseData, ground: GroundCondition, move 
         strategy_before_rush: props.strategy
         mood: props.mood
         popularity: props.popularity
+        fans: props.fans
+        uma_id: uma_id_of(props.outfit_id)
         team: props.team
         aptitudes: props.aptitudes
         stats: props.stats
@@ -318,6 +343,9 @@ pub fn Runner.prepare(mut r: Runner, seed: u32, course: CourseData, race: RacePa
     r.first_position_in_late_race = false
     r.order_min_since_grace = .None
     r.order_max_since_grace = .None
+    r.condition_timers = ConditionTimers {}
+    r.overtakes = Overtakes {}
+    r.resolution = plan.resolution
     r.finish_time = 0.0
     r.accumulate_time = Timer {}
     r.condition_timer = Timer { t: -1.0 }
@@ -373,6 +401,7 @@ priv fn Runner.reset_motion(mut r: Runner, base_speed: f64) {
     r.extra_move_lane = -1.0
     r.is_side_blocked = false
     r.front_blocker = .None
+    r.front_block_gap = .None
     r.is_overtaking = false
     r.lane_mode = .Normal
     r.overtake_linger_left = 0.0

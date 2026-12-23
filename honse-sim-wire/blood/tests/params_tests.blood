@@ -63,8 +63,22 @@ test "an injected debuff cannot ask about its caster" {
     let entry = "\"injectedDebuffs\":[{\"position\":500,\"skill\":${SKILL.trim()[1..SKILL.trim().len() - 1]}}],\"mood\""
     let text = params_with("[]").replace("\"mood\"", entry)
     assert fault_of(text)? == ""
-    let asks = text.replace("\"type\":27", "\"type\":27,\"valueUsage\":14")
-    assert fault_of(asks)? == "injected debuff 201601 alternative 0 effect 0: value usage 14 requires caster context and cannot be injected"
+    for usage in [11i32, 14, 19] {
+        let asks = text.replace("\"type\":27", "\"type\":27,\"valueUsage\":$usage")
+        assert fault_of(asks)? == "injected debuff 201601 alternative 0 effect 0: value usage $usage requires caster context and cannot be injected"
+    }
+}
+
+test "the newer optional fields arrive" {
+    let skill = SKILL.replace("\"baseDuration\":30000", "\"baseDuration\":30000,\"baseDurationUsage\":3")
+        .replace("\"type\":27", "\"type\":27,\"targetDetails\":4")
+    let text = params_with(skill).replace("\"grade\":100", "\"grade\":100,\"orderRateRanges\":[[0,20],[10,30],[40,60],[1,1]]")
+    let setup = read_setup(from_json(text.replace("\"mood\"", "\"fans\":120000,\"mood\""))?)?
+    assert setup.parameters.order_rate_ranges == .Some([(0, 20), (10, 30), (40, 60), (1, 1)])
+    assert setup.runners[0].fans == .Some(120000)
+    assert setup.runners[0].skills[0].alternatives[0].base_duration_usage == .Some(3)
+    assert setup.runners[0].skills[0].alternatives[0].effects[0].target_details == .Some(4)
+    assert read_setup(from_json(text.replace("\"mood\"", "\"fans\":-1,\"mood\""))?)?.runners[0].fans.is_none()
 }
 
 test "fillTo wins over the older fillMobs" {

@@ -61,7 +61,7 @@ pub fn SamplePolicy.sample(p: SamplePolicy, windows: [Window], samples: u64, mut
     }
     if windows.len() == 0 { return out }
     match p {
-        .Immediate => { for _ in 0..samples { out.push([windows[0]]) } }
+        .Immediate => { for _ in 0..samples { out.push([w for w in windows]) } }
         .Random => sample_by_length(windows, samples, mut rng, mut out)
         .CornerRandom => sample_by_length(windows, samples, mut rng, mut out)
         .StraightRandom => {

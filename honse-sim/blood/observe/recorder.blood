@@ -103,11 +103,11 @@ priv fn clip_span_to_finish(start: f64, end: f64, distance: f64) -> (f64, f64) {
 }
 
 priv fn conclude(mut t: Track, r: Runner, distance: f64, detail: Detail) {
+    t.round.used_skills = r.used_skills.clone()
     if detail == .Positions { return }
     let at = std.f64.min(r.position, distance)
     t.own.close_all(at)
     t.received.close_all(at)
-    t.round.used_skills = r.used_skills.clone()
     t.round.finish_position = at
     if detail == .Skills { return }
     t.round.start_delay = r.start_delay

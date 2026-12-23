@@ -118,3 +118,91 @@ test "a skill with a cooldown is written down every time it fires" {
     }
     assert repeats > 0
 }
+
+priv fn strength_of(usage: i32, applied: Option<f64>, caster: CasterState) -> f64 {
+    let alt = Alternative {
+        base_duration: 30000.0
+        condition: ""
+        effects: [RawEffect { modifier: 3500.0, target: .SelfOnly, effect_type: 27, value_usage: .Some(usage), pre_applied_multiplier: applied }]
+    }
+    let rng = Rng.from_seed(1)
+    resolve_modifier(build_effects(alt, 1)[0], mut rng, caster)
+}
+
+test "a strength follows what its caster did" {
+    assert near(strength_of(12, .Some(1.2), CasterState { fans: .Some(10000) }), 0.35 / 1.2 * 0.8, 1e-12)
+    assert strength_of(12, .Some(1.2), CasterState {}) == 0.35
+    assert near(strength_of(13, .Some(1.0), CasterState { highest_raw_stat: 1100 }), 0.35 * 1.2, 1e-12)
+    assert near(strength_of(11, .None, CasterState { late_corner_overtakes: .Some(3) }), 0.35 * 1.2, 1e-12)
+    assert near(strength_of(11, .None, CasterState {}), 0.35 * 1.25, 1e-12)
+    assert near(strength_of(19, .None, CasterState { gap_to_leader: .Some(20.0) }), 0.45, 1e-12)
+    assert near(strength_of(19, .None, CasterState { gap_to_leader: .Some(19.9) }), 0.35, 1e-12)
+}
+
+test "a duration grows with HP or with the gap to the leader" {
+    assert DurationScaling.from_usage(.Some(3)).multiplier(1999.0, .None) == 1.0
+    assert DurationScaling.from_usage(.Some(3)).multiplier(3500.0, .None) == 4.0
+    assert DurationScaling.from_usage(.Some(7)).multiplier(2000.0, .None) == 2.5
+    assert DurationScaling.from_usage(.Some(2)).multiplier(0.0, .Some(1000.0)) == 1.6
+    assert DurationScaling.from_usage(.Some(2)).multiplier(0.0, .None) == 1.0
+    assert DurationScaling.from_usage(.Some(6)).multiplier(9999.0, .Some(1000.0)) == 1.0
+}
+
+priv fn contested_with(skills: [Skill]) -> Race {
+    let me = plain_runner("Subject", .FrontRunner)
+    me.skills = skills.to_vec()
+    let setup = setup_of(full_course(), [me, plain_runner("Other", .LateSurger)])
+    setup.settings.wit_checks = false
+    setup.build(.Contested)
+}
+
+test "the earliest ready branch fires and closes the others" {
+    let skill = simple_skill(MEASURED, "distance_rate>=50", 27, 3500.0, .SelfOnly)
+    let later = simple_skill(MEASURED, "distance_rate>=50", 31, 2000.0, .SelfOnly)
+    skill.alternatives.push(later.alternatives[0].clone())
+    let race = contested_with([skill])
+    run_round(mut race, 5)
+    assert race.runners[0].used_skills == [MEASURED.clone()]
+    assert race.runners[0].activated_advantage_effect_types == 1u64 << 27
+}
+
+test "a later branch fires when the first one never can" {
+    let skill = simple_skill(MEASURED, "distance_rate>=50&order>=9", 27, 3500.0, .SelfOnly)
+    let later = simple_skill(MEASURED, "distance_rate>=50", 31, 2000.0, .SelfOnly)
+    skill.alternatives.push(later.alternatives[0].clone())
+    let race = contested_with([skill])
+    run_round(mut race, 5)
+    assert race.runners[0].activated_advantage_effect_types == 1u64 << 31
+}
+
+test "a precondition has to happen before the skill can" {
+    let met = simple_skill(MEASURED, "phase>=2", 27, 3500.0, .SelfOnly)
+    met.alternatives[0].precondition = .Some("phase<=1&accumulatetime>=5")
+    let missed = simple_skill(ADDED, "phase>=2", 27, 3500.0, .SelfOnly)
+    missed.alternatives[0].precondition = .Some("phase<=1&order>=9")
+    let race = contested_with([met, missed])
+    run_round(mut race, 5)
+    assert race.runners[0].used_skills == [MEASURED.clone()]
+}
+
+test "golds that activate golds stop" {
+    let first = simple_skill(MEASURED, "phase>=1", 37, 10000.0, .SelfOnly)
+    let second = simple_skill(ADDED, "phase>=1", 37, 10000.0, .SelfOnly)
+    first.rarity = .Gold
+    second.rarity = .Gold
+    let race = contested_with([first, second])
+    run_round(mut race, 5)
+    assert race.runners[0].used_skills.len() == 2
+}
+
+test "a state counts its seconds from the tick it starts" {
+    let timers = ConditionTimers {}
+    timers.observe(.BlockedFront, true, 0.5)
+    assert timers.seconds_held(.BlockedFront) == 0.0
+    timers.observe(.BlockedFront, true, 0.5)
+    timers.observe(.BlockedFront, true, 0.5)
+    assert timers.seconds_held(.BlockedFront) == 1.0
+    assert timers.seconds_held(.BlockedSide) == 0.0
+    timers.observe(.BlockedFront, false, 0.5)
+    assert timers.seconds_held(.BlockedFront) == 0.0
+}

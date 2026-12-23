@@ -1,6 +1,6 @@
 namespace honse_accuracy
 
-const DEFAULT_SAMPLES: u64 = 8
+const DEFAULT_SAMPLES: u64 = 40
 const MAX_PINNED_SKILL_ERROR: f64 = 0.05
 
 priv fn env_text(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }

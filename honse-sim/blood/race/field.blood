@@ -9,7 +9,10 @@ pub struct Rival {
     pub target_speed: f64
     pub is_front_blocked: bool
     pub strategy: Strategy
-    pub gate: i64
+    pub team: Option<i32>
+    pub uma_id: i32
+    pub visible_distance: f64
+    pub has_healed: bool
     pub is_rushed: bool
     pub is_dueling: bool
     pub activated_advantage_effect_types: u64
@@ -86,7 +89,10 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
             target_speed: r.target_speed
             is_front_blocked: r.front_blocker.is_some()
             strategy: r.strategy
-            gate: r.gate
+            team: r.team
+            uma_id: r.uma_id
+            visible_distance: r.visible_distance()
+            has_healed: r.heals_activated_count > 0
             is_rushed: r.is_rushed
             is_dueling: r.is_dueling
             activated_advantage_effect_types: r.activated_advantage_effect_types
@@ -123,23 +129,39 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
     f.last_position = if count > 0 { .Some(entries[order[count - 1]].position) } else { .None }
 }
 
-pub fn Field.targets_of(f: Field, source: u32, target: SkillTarget, style: Option<Strategy>) -> Vec<u32> {
-    let from: Option<f64> = .None
-    for o in f.runners { if o.id == source { from = .Some(o.position) } }
+pub fn Field.targets_of(
+    f: Field, source: u32, target: SkillTarget, style: Option<Strategy>, details: Option<i32>, horse_lane: f64,
+) -> Vec<u32> {
+    let caster: Option<Rival> = .None
+    for o in f.runners { if o.id == source { caster = .Some(o) } }
     let out: Vec<u32> = []
+    let .Some(me) = caster else { return out }
     for o in f.runners {
         if o.id == source { continue }
         let hit = match target {
             .EnemyStrategy => is_style(o.strategy, style)
             .RushedStrategy => is_style(o.strategy, style)
             .All => true
-            .AheadOfSelf => if from is .Some(p) { o.position > p } else { false }
-            .BehindSelf => if from is .Some(p) { o.position < p } else { false }
-            _ => false
+            .AheadOfSelf => o.position > me.position
+            .BehindSelf => o.position < me.position
+            .RushedAhead => o.is_rushed && o.position > me.position
+            .RushedBehind => o.is_rushed && o.position < me.position
+            .InFov => in_vision_cone(o.position - me.position, o.current_lane - me.current_lane, horse_lane, me.visible_distance)
+            .AllAllies => me.team.is_some() && o.team == me.team
+            .UsedRecovery => o.has_healed
+            .UmaId => details == .Some(o.uma_id)
+            .AheadOfPosition => is_ahead_of_place(f.order_of(o.id), details)
+            .SelfOnly => false
         }
         if hit { out.push(o.id) }
     }
     out
+}
+
+priv fn is_ahead_of_place(order: Option<i64>, place: Option<i32>) -> bool {
+    let .Some(at) = order else { return false }
+    let .Some(limit) = place else { return false }
+    at < limit.to_i64()
 }
 
 priv fn is_style(strategy: Strategy, wanted: Option<Strategy>) -> bool {
@@ -150,14 +172,18 @@ const FRONT_BLOCK_DISTANCE: f64 = 2.0
 const SIDE_BLOCK_DISTANCE: f64 = 1.05
 
 pub fn Field.front_block(f: Field, r: Runner) -> Option<FrontBlock> {
+    f.block_ahead_of(r.id, r.position, r.current_lane, r.horse_lane)
+}
+
+priv fn Field.block_ahead_of(f: Field, id: u32, position: f64, lane: f64, horse_lane: f64) -> Option<FrontBlock> {
     let best: Option<FrontBlock> = .None
     let best_gap = FRONT_BLOCK_DISTANCE
     for o in f.runners {
-        if o.id == r.id { continue }
-        let gap = o.position - r.position
+        if o.id == id { continue }
+        let gap = o.position - position
         if gap <= 0.0 || gap >= best_gap { continue }
-        let reach = (1.0 - 0.6 * gap / FRONT_BLOCK_DISTANCE) * 0.75 * r.horse_lane
-        if (o.current_lane - r.current_lane).abs() > reach { continue }
+        let reach = (1.0 - 0.6 * gap / FRONT_BLOCK_DISTANCE) * 0.75 * horse_lane
+        if (o.current_lane - lane).abs() > reach { continue }
         best_gap = gap
         best = .Some(FrontBlock { id: o.id, gap, speed: o.current_speed })
     }
@@ -188,4 +214,73 @@ pub fn Field.is_outrun(f: Field, r: Runner) -> bool {
         if o.position > r.position && o.strategy.order_rank() > r.position_keep_strategy.order_rank() { return true }
     }
     false
+}
+
+@derive(Copy, Eq)
+pub struct OvertakeRoles { pub is_target: bool = false, pub has_target: bool = false }
+
+pub fn Field.overtake_roles(f: Field, field_size: u64, horse_lane: f64) -> Vec<OvertakeRoles> {
+    let roles = [OvertakeRoles {} for _ in 0..field_size]
+    for me in f.runners {
+        let block = f.block_ahead_of(me.id, me.position, me.current_lane, horse_lane)
+        let chaser = Chaser {
+            id: me.id
+            position: me.position
+            current_lane: me.current_lane
+            current_speed: me.current_speed
+            target_speed: me.target_speed
+            front_blocker: if block is .Some(b) { .Some(b.id) } else { .None }
+        }
+        for other in f.runners {
+            if !chaser.is_overtaking(other, horse_lane) { continue }
+            roles[me.id.to_u64()].has_target = true
+            roles[other.id.to_u64()].is_target = true
+        }
+    }
+    roles
+}
+
+@derive(Copy)
+priv struct NearWindow { meters: f64, lanes: f64 }
+
+const NEAR: NearWindow = NearWindow { meters: 2.5, lanes: 1.0 }
+const NEAR_WIDE: NearWindow = NearWindow { meters: 5.0, lanes: 2.7 }
+
+priv fn Field.is_near_place(f: Field, r: Runner, place: i64, window: NearWindow) -> bool {
+    for o in f.runners {
+        if o.id != r.id
+            && f.order_of(o.id) == .Some(place)
+            && (o.position - r.position).abs() < window.meters
+            && (o.current_lane - r.current_lane).abs() < window.lanes * r.horse_lane { return true }
+    }
+    false
+}
+
+pub fn Field.observe_timers(f: Field, mut r: Runner, roles: OvertakeRoles, inputs: FieldInputs, dt: f64) {
+    let blocked_front = inputs.front_block.is_some()
+    let blocked_side = inputs.side_blocked
+    let near_ahead = false
+    let near_behind = false
+    let near_behind_wide = false
+    if f.order_of(r.id) is .Some(order) {
+        near_ahead = f.is_near_place(r, order - 1, NEAR)
+        near_behind = f.is_near_place(r, order + 1, NEAR)
+        near_behind_wide = f.is_near_place(r, order + 1, NEAR_WIDE)
+        if f.previous_order_of(r.id) is .Some(before) {
+            if order != before {
+                r.condition_timers.restart(.NearAhead)
+                r.condition_timers.restart(.NearBehind)
+                r.condition_timers.restart(.NearBehindWide)
+            }
+            if order < before { r.condition_timers.restart(.HasOvertakeTarget) }
+        }
+    }
+    r.condition_timers.observe(.BlockedFront, blocked_front, dt)
+    r.condition_timers.observe(.BlockedSide, blocked_side, dt)
+    r.condition_timers.observe(.BlockedAll, blocked_front && blocked_side, dt)
+    r.condition_timers.observe(.IsOvertakeTarget, roles.is_target, dt)
+    r.condition_timers.observe(.HasOvertakeTarget, roles.has_target, dt)
+    r.condition_timers.observe(.NearAhead, near_ahead, dt)
+    r.condition_timers.observe(.NearBehind, near_behind, dt)
+    r.condition_timers.observe(.NearBehindWide, near_behind_wide, dt)
 }

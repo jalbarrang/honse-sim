@@ -81,7 +81,7 @@ priv fn gate_modifiers(r: Runner, kind: SkillType) -> f64 {
 
 pub fn Runner.roll_rushed(mut r: Runner) {
     if !r.rushed_enabled { return }
-    let wit = r.adjusted_stats.wit + gate_modifiers(r, .WisdomUp)
+    let wit = r.adjusted_stats.wit + gate_modifiers(r, .WisdomUp) + gate_modifiers(r, .AllStatsUp)
     let root = 6.5 / log10(0.1 * wit + 1.0)
     let base = (root * root / 100.0 * 100.0).ceil() / 100.0
     let chance = std.f64.max(base + gate_modifiers(r, .RushedChance) / 100.0, 0.0)

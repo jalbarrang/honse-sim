@@ -1,0 +1,40 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub enum TimedState {
+    BlockedFront,
+    BlockedSide,
+    BlockedAll,
+    IsOvertakeTarget,
+    HasOvertakeTarget,
+    NearAhead,
+    NearBehind,
+    NearBehindWide,
+}
+
+priv fn slot_of(s: TimedState) -> u64 {
+    match s {
+        .BlockedFront => 0
+        .BlockedSide => 1
+        .BlockedAll => 2
+        .IsOvertakeTarget => 3
+        .HasOvertakeTarget => 4
+        .NearAhead => 5
+        .NearBehind => 6
+        .NearBehindWide => 7
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ConditionTimers {
+    priv held: [Option<f64>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+}
+
+pub fn ConditionTimers.observe(mut t: ConditionTimers, state: TimedState, holds: bool, dt: f64) {
+    let slot = slot_of(state)
+    t.held[slot] = if !holds { .None } else if t.held[slot] is .Some(seconds) { .Some(seconds + dt) } else { .Some(0.0) }
+}
+
+pub fn ConditionTimers.restart(mut t: ConditionTimers, state: TimedState) { t.held[slot_of(state)] = .None }
+
+pub fn ConditionTimers.seconds_held(t: ConditionTimers, state: TimedState) -> f64 { t.held[slot_of(state)] ?? 0.0 }

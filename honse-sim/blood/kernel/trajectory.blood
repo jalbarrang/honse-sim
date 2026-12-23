@@ -1,0 +1,41 @@
+namespace honse
+
+const ANCHOR_COUNT: u64 = 5
+const ANCHOR_FRACTIONS: [f64; 5] = [0.0, 1.0 / 6.0, 2.0 / 3.0, 5.0 / 6.0, 1.0]
+const ANCHOR_BANDS: [u64; 5] = [0, 0, 1, 2, 3]
+const ROUND_SEED_STEP: u64 = 0x9E3779B97F4A7C15
+
+@derive(Copy, Eq)
+pub struct OrderTrajectory { pub places: [u32; 5] }
+
+pub fn OrderTrajectory.place_at(t: OrderTrajectory, distance: f64, course_distance: f64) -> u32 {
+    let fraction = std.f64.clamp(distance / std.f64.max(course_distance, 1.0), 0.0, 1.0)
+    let leg: u64 = 0
+    while leg + 2 < ANCHOR_COUNT && fraction > ANCHOR_FRACTIONS[leg + 1] { leg += 1 }
+    let from = ANCHOR_FRACTIONS[leg]
+    let progress = (fraction - from) / (ANCHOR_FRACTIONS[leg + 1] - from)
+    let start = t.places[leg].to_f64()
+    let end = t.places[leg + 1].to_f64()
+    std.f64.max((start + (end - start) * progress).round(), 1.0).to_u32()
+}
+
+priv fn place_of_rate(rate: u32, field: u32) -> u32 {
+    let place = (field.to_f64() * (rate.to_f64() / 100.0)).round().to_u32()
+    std.num.clamp(place, 1, field)
+}
+
+priv fn draw_place(band: (u32, u32), field: u32, mut rng: Rng) -> u32 {
+    let high = place_of_rate(band.1, field)
+    let low = std.num.min(place_of_rate(band.0, field), high)
+    if low == high { return low }
+    let span = (high - low + 1).to_u64()
+    let middle_heavy = (rng.random() + rng.random()) / 2.0
+    low + std.num.min((middle_heavy * span.to_f64()).to_u64(), span - 1).to_u32()
+}
+
+pub fn sample_order_trajectory(bands: [(u32, u32); 4], field: u32, seed: u64, round: u64) -> OrderTrajectory {
+    let rng = Rng.from_seed(seed ^ round.wrapping_mul(ROUND_SEED_STEP))
+    let out = OrderTrajectory { places: [0, 0, 0, 0, 0] }
+    for i in 0..ANCHOR_COUNT { out.places[i] = draw_place(bands[ANCHOR_BANDS[i]], std.num.max(field, 1), mut rng) }
+    out
+}
