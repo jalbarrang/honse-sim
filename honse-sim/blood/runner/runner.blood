@@ -71,6 +71,7 @@ pub struct ActiveEffects {
     pub lane_speed: Vec<ActiveSkill> = []
     pub change_lane: Vec<ActiveSkill> = []
     pub visible_distance: Vec<ActiveSkill> = []
+    pub version: u64 = 0
 }
 
 @derive(Copy, Eq)

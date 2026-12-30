@@ -98,6 +98,7 @@ priv fn clear_effects(mut e: ActiveEffects) {
     e.lane_speed.clear()
     e.change_lane.clear()
     e.visible_distance.clear()
+    e.version = 0
 }
 
 pub fn Runner.reset_skills(mut r: Runner, course: CourseData, race: RaceParameters, plan: RoundPlan) {
@@ -320,6 +321,19 @@ priv fn earlier_branch_is_ready(r: Runner, i: u64, field: Field) -> bool {
     false
 }
 
+priv fn remove_pending(mut r: Runner, skill_id: str) {
+    for p in mut r.pending_skills {
+        if p.skill_id == skill_id { p.removed = true }
+    }
+    let _ = r.pending_removal.insert(skill_id.clone())
+}
+
+priv fn start_cooldown(mut r: Runner, base: str, ready_at: f64) {
+    for p in mut r.pending_skills {
+        if base_skill_id(p.skill_id) == base { p.ready_at = ready_at }
+    }
+}
+
 pub fn Runner.process_skills(mut r: Runner, field: Field) {
     r.current_speed += expire_effects(mut r.own_effects, mut r.modifiers)
     extend_durations(mut r, field)
@@ -327,23 +341,23 @@ pub fn Runner.process_skills(mut r: Runner, field: Field) {
     let i = r.pending_skills.len()
     while i > 0 {
         i -= 1
-        if r.position >= r.pending_skills[i].trigger.end || r.pending_removal.contains(r.pending_skills[i].skill_id) {
+        if r.pending_skills[i].removed || r.position >= r.pending_skills[i].trigger.end {
             r.pending_skills.remove(i) ?? continue
             continue
         }
         if r.position < r.pending_skills[i].trigger.start { continue }
         let forced = r.pending_skills[i].forced
-        let base = base_skill_id(r.pending_skills[i].skill_id).clone()
         if !forced {
-            if (r.skill_cooldown_until.lookup(base) ?? std.f64.NEG_INFINITY) > r.accumulate_time.t { continue }
+            if r.pending_skills[i].ready_at > r.accumulate_time.t { continue }
             if !live_condition_holds(r, i, field) || earlier_branch_is_ready(r, i, field) { continue }
         }
         let skill = r.pending_skills[i].clone()
+        let base = base_skill_id(skill.skill_id).clone()
         if forced || passes_wit(mut r, skill, base) {
             activate_skill(mut r, skill, field.leader_position)
-            if skill.cooldown.is_none() { r.pending_removal.insert(skill.skill_id.clone()) }
+            if skill.cooldown.is_none() { remove_pending(mut r, skill.skill_id) }
         }
-        let stays = !forced && skill.cooldown.is_some() && !r.pending_removal.contains(skill.skill_id)
+        let stays = !forced && skill.cooldown.is_some() && !r.pending_skills[i].removed
         if !stays { r.pending_skills.remove(i) ?? continue }
     }
 }
@@ -374,16 +388,30 @@ priv fn skips_wit(r: Runner, skill: PendingSkill) -> bool {
 }
 
 priv fn expire_effects(mut effects: ActiveEffects, mut modifiers: SpeedModifiers) -> f64 {
-    for e in take_expired(mut effects.target_speed) { modifiers.target_speed.add(-e.modifier) }
-    let kept_speed: f64 = 0.0
-    for e in take_expired(mut effects.current_speed) {
-        modifiers.current_speed.add(-e.modifier)
-        if e.effect_type == .CurrentSpeedWithNaturalDeceleration { kept_speed += e.modifier }
+    let changed = false
+    let target_expired = take_expired(mut effects.target_speed)
+    if !target_expired.is_empty() {
+        changed = true
+        for e in target_expired { modifiers.target_speed.add(-e.modifier) }
     }
-    for e in take_expired(mut effects.accel) { modifiers.accel.add(-e.modifier) }
-    let _ = take_expired(mut effects.lane_speed)
-    let _ = take_expired(mut effects.change_lane)
-    let _ = take_expired(mut effects.visible_distance)
+    let kept_speed: f64 = 0.0
+    let current_expired = take_expired(mut effects.current_speed)
+    if !current_expired.is_empty() {
+        changed = true
+        for e in current_expired {
+            modifiers.current_speed.add(-e.modifier)
+            if e.effect_type == .CurrentSpeedWithNaturalDeceleration { kept_speed += e.modifier }
+        }
+    }
+    let accel_expired = take_expired(mut effects.accel)
+    if !accel_expired.is_empty() {
+        changed = true
+        for e in accel_expired { modifiers.accel.add(-e.modifier) }
+    }
+    if !take_expired(mut effects.lane_speed).is_empty() { changed = true }
+    if !take_expired(mut effects.change_lane).is_empty() { changed = true }
+    if !take_expired(mut effects.visible_distance).is_empty() { changed = true }
+    if changed { effects.version += 1 }
     kept_speed
 }
 
@@ -465,7 +493,9 @@ priv fn activate_skill(mut r: Runner, skill: PendingSkill, leader: Option<f64>) 
     r.skills_activated_count += 1
     r.used_skills.push(skill.skill_id.clone())
     if skill.cooldown is .Some(cooldown) {
-        r.skill_cooldown_until.insert(base.clone(), r.accumulate_time.t + cooldown * (distance / 1000.0))
+        let ready_at = r.accumulate_time.t + cooldown * (distance / 1000.0)
+        start_cooldown(mut r, base, ready_at)
+        r.skill_cooldown_until.insert(base.clone(), ready_at)
     }
     for tag in skill.tags {
         if tag >= 601 && tag <= 615 {
@@ -520,22 +550,35 @@ priv fn apply_shared_effect(
         .TargetSpeed => {
             r.modifiers.target_speed.add(effect.modifier)
             active.target_speed.push(move running)
+            active.version += 1
         }
         .Accel => {
             r.modifiers.accel.add(effect.modifier)
             active.accel.push(move running)
+            active.version += 1
         }
         .CurrentSpeed => {
             r.modifiers.current_speed.add(effect.modifier)
             active.current_speed.push(move running)
+            active.version += 1
         }
         .CurrentSpeedWithNaturalDeceleration => {
             r.modifiers.current_speed.add(effect.modifier)
             active.current_speed.push(move running)
+            active.version += 1
         }
-        .LaneMovementSpeed => active.lane_speed.push(move running)
-        .ChangeLane => active.change_lane.push(move running)
-        .VisibleDistance => active.visible_distance.push(move running)
+        .LaneMovementSpeed => {
+            active.lane_speed.push(move running)
+            active.version += 1
+        }
+        .ChangeLane => {
+            active.change_lane.push(move running)
+            active.version += 1
+        }
+        .VisibleDistance => {
+            active.visible_distance.push(move running)
+            active.version += 1
+        }
         .Recovery => {
             r.stamina.recover(effect.modifier)
             if r.phase.index() >= 2 && !r.is_last_spurt { r.update_last_spurt(true) }
@@ -560,7 +603,7 @@ priv fn apply_own_effect(mut r: Runner, skill: PendingSkill, effect: ResolvedEff
         .ChangeStrategy => { r.position_keep_strategy = .Runaway }
         .ExtendEvolvedDuration => { r.modifiers.evolved_duration_scale = effect.modifier }
         .ActivateRandomGold => {
-            if is_random_gold(skill.rarity) { r.pending_removal.insert(skill.skill_id.clone()) }
+            if is_random_gold(skill.rarity) { remove_pending(mut r, skill.skill_id) }
             activate_random_golds(mut r, effect.modifier.to_u64(), leader)
         }
         _ => {}
@@ -590,7 +633,7 @@ priv fn activate_random_golds(mut r: Runner, count: u64, leader: Option<f64>) {
         golds.swap(i, r.random_gold_rng.uniform(i.to_u32() + 1).to_u64())
     }
     golds.truncate(std.num.min(count, golds.len()))
-    for gold in golds { r.pending_removal.insert(gold.skill_id.clone()) }
+    for gold in golds { remove_pending(mut r, gold.skill_id) }
     for gold in golds { activate_skill(mut r, gold, leader) }
 }
 

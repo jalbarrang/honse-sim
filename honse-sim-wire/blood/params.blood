@@ -431,3 +431,42 @@ pub fn read_budget(v: Value) -> honse.StaminaBudgetInput fails { CallError } {
 priv fn at_least_one(name: str, value: i32) fails { CallError } {
     if value < 1 { fail CallError { message: "$name must be at least 1, got $value" } }
 }
+
+priv fn read_region_skill(v: Value) -> honse.SkillRegionInput fails { CallError } {
+    let skill_id = v.field("skillId")?.as_text()?
+    let parsed = try read_skill(v)
+    match move parsed {
+        .Err(e) => honse.SkillRegionInput { skill_id: move skill_id, error: .Some(e.message) }
+        .Ok(skill) => {
+            if honse.unreadable_condition(skill) is .Some(err) {
+                honse.SkillRegionInput { skill_id: move skill_id, error: .Some(move err) }
+            } else {
+                honse.SkillRegionInput { skill_id: move skill_id, skill: .Some(move skill) }
+            }
+        }
+    }
+}
+
+pub fn read_skill_region_evaluator(v: Value) -> honse.SkillRegionEvaluator fails { CallError } {
+    let course = read_course(v.field("course")?)?
+    let parameters = read_parameters(v.field("parameters")?)?
+    let r = v.field("runner")?
+    let runner = honse.EvalRunner {
+        base_stats: read_stats(r.field("stats")?)?
+        strategy: strategy_of(r.field("strategy")?.as_i32()?)?
+        mood: mood_of(r.field("mood")?.as_i32()?)?
+        popularity: r.optional("popularity") { x => x.as_i64()? }? ?? 0
+    }
+    let skills = v.field("skills")?.as_list() { x => read_region_skill(x)? }?
+    honse.SkillRegionEvaluator { course: move course, parameters: move parameters, runner, skills: move skills }
+}
+
+pub fn read_skill_region_query(v: Value) -> honse.SkillRegionQuery fails { CallError } {
+    honse.SkillRegionQuery {
+        strategy: v.optional("strategy") { x => strategy_of(x.as_i32()?)? }?
+        mood: v.optional("mood") { x => mood_of(x.as_i32()?)? }?
+        order_rate_ranges: v.optional("orderRateRanges") { x => read_order_rate_ranges(x)? }?
+        num_umas: v.optional("numUmas") { x => x.as_u32()? }?
+        skill_ids: v.optional("skillIds") { x => x.as_list() { s => s.as_text()? }? }?
+    }
+}

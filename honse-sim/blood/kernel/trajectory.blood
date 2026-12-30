@@ -39,3 +39,14 @@ pub fn sample_order_trajectory(bands: [(u32, u32); 4], field: u32, seed: u64, ro
     for i in 0..ANCHOR_COUNT { out.places[i] = draw_place(bands[ANCHOR_BANDS[i]], std.num.max(field, 1), mut rng) }
     out
 }
+
+pub fn median_order_trajectory(bands: [(u32, u32); 4], field: u32) -> OrderTrajectory {
+    let count = std.num.max(field, 1)
+    let out = OrderTrajectory { places: [0, 0, 0, 0, 0] }
+    for i in 0..ANCHOR_COUNT {
+        let band = bands[ANCHOR_BANDS[i]]
+        let middle = ((band.0.to_f64() + band.1.to_f64()) / 2.0).round().to_u32()
+        out.places[i] = place_of_rate(middle, count)
+    }
+    out
+}

@@ -195,26 +195,27 @@ priv fn write_trace(mut o: Out, t: honse.FocusTrace) {
     o.object(12)
     o.int_field("runnerId", t.runner_id.to_i64())
     write_activations(mut o, "skillActivations", t.skill_activations)
-    let time = [s.time for s in t.samples]
-    o.f32_series("time", time)
-    let position = [s.position for s in t.samples]
-    o.f32_series("position", position)
-    let velocity = [s.velocity for s in t.samples]
-    o.f32_series("velocity", velocity)
-    let lane = [s.lane for s in t.samples]
-    o.f32_series("lane", lane)
-    let health = [s.health for s in t.samples]
-    o.f32_series("health", health)
-    let position_keep = [s.contributions.position_keep for s in t.samples]
-    o.f32_series("positionKeepSpeed", position_keep)
-    let downhill = [s.contributions.downhill for s in t.samples]
-    o.f32_series("downhillSpeed", downhill)
-    let dueling = [s.contributions.dueling for s in t.samples]
-    o.f32_series("duelingSpeed", dueling)
-    let spot_struggle = [s.contributions.spot_struggle for s in t.samples]
-    o.f32_series("spotStruggleSpeed", spot_struggle)
-    let front_block_gap = [s.front_block_gap for s in t.samples]
-    o.f32_series("frontBlockGap", front_block_gap)
+    let count = t.samples.len()
+    o.f32_series_header("time", count)
+    for s in t.samples { o.push_f32(s.time) }
+    o.f32_series_header("position", count)
+    for s in t.samples { o.push_f32(s.position) }
+    o.f32_series_header("velocity", count)
+    for s in t.samples { o.push_f32(s.velocity) }
+    o.f32_series_header("lane", count)
+    for s in t.samples { o.push_f32(s.lane) }
+    o.f32_series_header("health", count)
+    for s in t.samples { o.push_f32(s.health) }
+    o.f32_series_header("positionKeepSpeed", count)
+    for s in t.samples { o.push_f32(s.contributions.position_keep) }
+    o.f32_series_header("downhillSpeed", count)
+    for s in t.samples { o.push_f32(s.contributions.downhill) }
+    o.f32_series_header("duelingSpeed", count)
+    for s in t.samples { o.push_f32(s.contributions.dueling) }
+    o.f32_series_header("spotStruggleSpeed", count)
+    for s in t.samples { o.push_f32(s.contributions.spot_struggle) }
+    o.f32_series_header("frontBlockGap", count)
+    for s in t.samples { o.push_f32(s.front_block_gap) }
 }
 
 pub fn write_race_sim(mut o: Out, result: honse.RaceSimResult) {
@@ -489,4 +490,28 @@ pub fn write_budget(mut o: Out, b: honse.StaminaBudget) {
     o.f64_field("adjustedSpeed", b.adjusted_speed)
     o.f64_field("staminaRequirement", b.stamina_requirement)
     o.bool_field("reachesFullSpurt", b.reaches_full_spurt)
+}
+
+pub fn write_skill_regions(mut o: Out, rows: [honse.SkillRegions]) {
+    o.list(rows.len())
+    for row in rows {
+        o.object(3)
+        o.text_field("skillId", row.skill_id)
+        o.key("error")
+        if row.error is .Some(err) { o.text(err) } else { o.undefined() }
+        o.key("triggers")
+        o.list(row.triggers.len())
+        for t in row.triggers {
+            o.object(3)
+            o.key("regions")
+            o.list(t.regions.len())
+            for r in t.regions {
+                o.object(2)
+                o.f64_field("start", r.start)
+                o.f64_field("end", r.end)
+            }
+            o.bool_field("isRandom", t.is_random)
+            o.bool_field("hasDynamicCondition", t.has_dynamic_condition)
+        }
+    }
 }

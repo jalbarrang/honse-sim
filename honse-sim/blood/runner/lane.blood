@@ -49,6 +49,21 @@ pub fn in_vision_cone(gap: f64, lane_gap: f64, horse_lane: f64, sight: f64) -> b
     lane_gap.abs() <= ((gap / sight) * VISIBLE_LANE_REACH + 2.0) / 2.0 * horse_lane
 }
 
+pub fn has_overtake_target(me: LaneSelf, others: [Rival], course: LaneCourse) -> bool {
+    let chaser = Chaser {
+        id: me.id
+        position: me.position
+        current_lane: me.current_lane
+        current_speed: me.current_speed
+        target_speed: me.target_speed
+        front_blocker: me.front_blocker
+    }
+    for other in others {
+        if chaser.is_overtaking(other, course.horse_lane) { return true }
+    }
+    false
+}
+
 pub fn overtake_targets(me: LaneSelf, others: [Rival], course: LaneCourse) -> Vec<Rival> {
     let chaser = Chaser {
         id: me.id
@@ -206,10 +221,21 @@ priv fn cruising_lane(me: LaneSelf, others: [Rival], course: LaneCourse) -> f64 
     me.current_lane
 }
 
+@derive(Copy, Eq)
+pub enum OvertakeState { Clear, Lingering, Active }
+
 pub fn choose_lane(me: LaneSelf, others: [Rival], course: LaneCourse, lingering: bool) -> (LaneMode, f64) {
     let targets = overtake_targets(me, others, course)
     if targets.is_empty() && !lingering { return (.Normal, cruising_lane(me, others, course)) }
     (.Overtake, overtake_lane(me, targets, others, course))
+}
+
+pub fn choose_lane_for(me: LaneSelf, others: [Rival], course: LaneCourse, state: OvertakeState) -> (LaneMode, f64) {
+    match state {
+        .Clear => (.Normal, cruising_lane(me, others, course))
+        .Lingering => (.Overtake, overtake_lane(me, [], others, course))
+        .Active => (.Overtake, overtake_lane(me, overtake_targets(me, others, course), others, course))
+    }
 }
 
 pub fn overlap_bump(me: LaneSelf, others: [Rival], course: LaneCourse) -> Option<f64> {

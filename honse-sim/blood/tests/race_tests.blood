@@ -191,3 +191,57 @@ test "a replay is the batch's own round" {
     }
     for f in replay.frames { assert f.horses.len() == 9 }
 }
+
+test "only a runner on the rail side blocks the inside" {
+    let race = setup_of(plain_course(2000.0), field_of([.PaceChaser, .PaceChaser, .PaceChaser])).build(.Contested)
+    race.prepare_round(7, 0)
+    race.runners[0].position = 100.0
+    race.runners[0].current_lane = 4.0
+    race.runners[1].position = 100.5
+    race.runners[1].current_lane = 5.0
+    race.runners[2].position = 200.0
+    race.runners[2].current_lane = 3.0
+    race.field.observe(mut race.runners, race.finished)
+    assert race.field.is_side_blocked(race.runners[0])
+    assert !race.field.is_inside_blocked(race.runners[0])
+    race.runners[1].current_lane = 3.0
+    race.field.observe(mut race.runners, race.finished)
+    assert race.field.is_inside_blocked(race.runners[0])
+}
+
+test "force-in adds speed only off the rail with the inside blocked" {
+    let race = setup_of(plain_course(2000.0), field_of([.PaceChaser, .PaceChaser])).build(.Contested)
+    race.prepare_round(7, 0)
+    race.runners[0].start_delay_left = 0.0
+    race.runners[0].position = 50.0
+    race.runners[0].current_lane = 0.2 * race.course.course_width
+    let inputs = FieldInputs {
+        side_blocked: false
+        inside_blocked: false
+        overtaking: false
+        dueling: .Coordinated
+        position_keep: PositionKeepInput {
+            mode: 2
+            active_runners: 2
+            field_size: 2
+            pacer_position: .None
+            pacer_strategy: .None
+            pacer_is_self: true
+            second_place_position: .None
+            outrun_by_later_style: false
+            only_front_runner: false
+        }
+        base_speed: base_speed_of(race.course.distance)
+        race_time: TICK_SECONDS
+    }
+    let open = race.runners[0].clone()
+    open.step(TICK_SECONDS, inputs, race.field, race.course)
+    let blocked = race.runners[0].clone()
+    inputs.inside_blocked = true
+    blocked.step(TICK_SECONDS, inputs, race.field, race.course)
+    assert near(blocked.target_speed - open.target_speed, race.runners[0].force_in_speed, 1e-12)
+    let on_rail = race.runners[0].clone()
+    on_rail.current_lane = 0.05 * race.course.course_width
+    on_rail.step(TICK_SECONDS, inputs, race.field, race.course)
+    assert near(on_rail.target_speed, open.target_speed, 1e-12)
+}

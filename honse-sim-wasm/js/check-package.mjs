@@ -32,4 +32,20 @@ assert.equal(rounds, 2, "the engine did not call the listener once per round");
 
 const totals = new sim.WasmCompareAccumulator();
 totals.free();
+
+assert.equal(sim.lastPanicMessage(), undefined, "no panic should be recorded initially");
+const evaluator = new sim.WasmSkillRegionEvaluator({
+    course: params.course,
+    parameters: params.parameters,
+    runner: {
+        stats: params.runners[0].stats,
+        strategy: params.runners[0].strategy,
+        mood: params.runners[0].mood,
+        popularity: params.runners[0].popularity,
+    },
+    skills: params.runners[0].skills,
+});
+const regions = evaluator.evaluate({});
+assert.equal(regions.length, params.runners[0].skills.length, "evaluator should return one entry per skill");
+evaluator.free();
 console.log(`package check passed: ${exported.length} exports, ${name}`);

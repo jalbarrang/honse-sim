@@ -14,8 +14,9 @@ pub struct SpotStruggles {
 }
 
 pub fn SpotStruggles.start(mut s: SpotStruggles, mut runners: Vec<Runner>, course_width: f64) {
+    if s.started.len() >= 2 { return }
     if !s.unlocked {
-        for r in runners { if r.finished || r.position >= UNLOCK_DISTANCE { s.unlocked = true } }
+        for r in runners { if r.finished || r.position >= UNLOCK_DISTANCE { s.unlocked = true; break } }
         if !s.unlocked { return }
     }
     for style in [Strategy.FrontRunner, Strategy.Runaway] {
@@ -56,6 +57,10 @@ priv fn struggle_group(runners: [Runner], style: Strategy, course_width: f64) ->
 }
 
 pub fn end_lost_struggles(mut runners: Vec<Runner>, course_width: f64) {
+    let any = for r in runners {
+        if r.in_spot_struggle && !r.is_in_forced_spot_struggle { break true }
+    } else { false }
+    if !any { return }
     let exits: Vec<u64> = []
     for i in 0..runners.len() {
         if runners[i].in_spot_struggle && !runners[i].is_in_forced_spot_struggle && has_lost_touch(runners, i, course_width) {

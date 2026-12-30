@@ -130,7 +130,7 @@ pub fn Race.prepare_round(mut race: Race, seed: u64, round: u64) {
     race.ticked.clear()
     race.just_finished.clear()
     race.routed.clear()
-    race.field = Field {}
+    race.field.reset()
     race.struggles = SpotStruggles {}
     count_field(mut race)
 
@@ -180,41 +180,49 @@ priv fn draw_seed(mut rng: Rng, synced: bool, mut shared: Option<u32>) -> u32 {
 
 pub fn Race.is_over(race: Race) -> bool { race.finished.len() >= race.runners.len() }
 
-priv fn surroundings(race: Race, r: Runner) -> FieldInputs {
-    let position_keep = PositionKeepInput {
-        mode: race.settings.position_keep_mode
-        active_runners: race.field.runners.len()
-        field_size: race.field.num_total.to_u64()
-        pacer_position: race.field.pacer_position
-        pacer_strategy: race.field.pacer_strategy
-        pacer_is_self: race.field.pacer == .Some(r.id)
-        second_place_position: race.field.second_place_position
-        outrun_by_later_style: race.field.is_outrun(r)
-        only_front_runner: race.field.only_front_runner
+priv fn live_inputs(race: Race, r: Runner, nh: Neighborhood, base_speed: f64) -> FieldInputs {
+    FieldInputs {
+        side_blocked: nh.side_blocked
+        inside_blocked: nh.inside_blocked
+        overtaking: nh.overtaking
+        front_block: nh.front_block
+        live_lanes: true
+        dueling: .Coordinated
+        position_keep: PositionKeepInput {
+            mode: race.settings.position_keep_mode
+            active_runners: race.field.runners.len()
+            field_size: race.field.num_total.to_u64()
+            pacer_position: race.field.pacer_position
+            pacer_strategy: race.field.pacer_strategy
+            pacer_is_self: race.field.pacer == .Some(r.id)
+            second_place_position: race.field.second_place_position
+            outrun_by_later_style: nh.outrun
+            only_front_runner: race.field.only_front_runner
+        }
+        base_speed
+        race_time: race.time
     }
-    let base_speed = base_speed_of(race.course.distance)
-    match race.engine {
-        .Contested => {
-            let block = race.field.front_block(r)
-            FieldInputs {
-                side_blocked: race.field.is_side_blocked(r)
-                overtaking: block.is_some() || race.field.is_overtaking(r)
-                front_block: block
-                live_lanes: true
-                dueling: .Coordinated
-                position_keep
-                base_speed
-                race_time: race.time
-            }
+}
+
+priv fn vacuum_inputs(race: Race, r: Runner, rates: Option<DuelingRates>, base_speed: f64) -> FieldInputs {
+    FieldInputs {
+        side_blocked: r.guessed_side_block
+        inside_blocked: r.guessed_side_block
+        overtaking: r.guessed_overtake
+        dueling: .Artificial(rates)
+        position_keep: PositionKeepInput {
+            mode: race.settings.position_keep_mode
+            active_runners: race.field.runners.len()
+            field_size: race.field.num_total.to_u64()
+            pacer_position: race.field.pacer_position
+            pacer_strategy: race.field.pacer_strategy
+            pacer_is_self: race.field.pacer == .Some(r.id)
+            second_place_position: race.field.second_place_position
+            outrun_by_later_style: race.field.is_outrun(r)
+            only_front_runner: race.field.only_front_runner
         }
-        .Vacuum { rates } => FieldInputs {
-            side_blocked: r.guessed_side_block
-            overtaking: r.guessed_overtake
-            dueling: .Artificial(rates)
-            position_keep
-            base_speed
-            race_time: race.time
-        }
+        base_speed
+        race_time: race.time
     }
 }
 
@@ -224,17 +232,29 @@ pub fn Race.tick(mut race: Race, dt: f64) {
     race.just_finished.clear()
     race.routed.clear()
     race.field.observe(mut race.runners, race.finished)
-    let live = race.engine is .Contested
-    let roles = if live { race.field.overtake_roles(race.runners.len(), race.course.horse_lane) } else { [] }
-    for i in 0..race.runners.len() {
-        if race.runners[i].finished { continue }
-        race.ticked.push(race.runners[i].id)
-        race.runners[i].update_position_keep_speed()
-        let inputs = surroundings(race, race.runners[i])
-        if live {
-            race.field.observe_timers(mut race.runners[i], roles[i], inputs, dt)
+    let base_speed = base_speed_of(race.course.distance)
+    match race.engine {
+        .Contested => {
+            race.field.scan_live(race.runners, race.course.horse_lane)
+            for i in 0..race.runners.len() {
+                if race.runners[i].finished { continue }
+                race.ticked.push(race.runners[i].id)
+                race.runners[i].update_position_keep_speed()
+                let nh = race.field.neighborhoods[i]
+                let inputs = live_inputs(race, race.runners[i], nh, base_speed)
+                race.field.observe_timers_from(mut race.runners[i], race.field.roles[i], nh, dt)
+                race.runners[i].step(dt, inputs, race.field, race.course)
+            }
         }
-        race.runners[i].step(dt, inputs, race.field, race.course)
+        .Vacuum { rates } => {
+            for i in 0..race.runners.len() {
+                if race.runners[i].finished { continue }
+                race.ticked.push(race.runners[i].id)
+                race.runners[i].update_position_keep_speed()
+                let inputs = vacuum_inputs(race, race.runners[i], rates, base_speed)
+                race.runners[i].step(dt, inputs, race.field, race.course)
+            }
+        }
     }
     route_debuffs(mut race)
     if race.engine is .Contested && race.settings.dueling { run_duels(mut race.runners, race.field, race.course) }
@@ -245,8 +265,10 @@ pub fn Race.tick(mut race: Race, dt: f64) {
     mark_late_race_leader(mut race.runners, race.course.distance)
 
     for id in race.ticked { if race.runners[id.to_u64()].finished { race.just_finished.push(id) } }
-    let times = [r.finish_time for r in race.runners]
-    race.just_finished.sort_by { a, b => cmp_f64(times[a.to_u64()], times[b.to_u64()]) }
+    if race.just_finished.len() > 1 {
+        let times = [r.finish_time for r in race.runners]
+        race.just_finished.sort_by { a, b => cmp_f64(times[a.to_u64()], times[b.to_u64()]) }
+    }
     for id in race.just_finished { race.finished.push(id) }
 }
 

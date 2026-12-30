@@ -108,7 +108,7 @@ pub fn build_package() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.P
     let env: Vec<str> = ["BLOOD_WASM_LD=$linker"]
     for pair in std.sys.Env.vars() { if pair.0 != "BLOOD_WASM_LD" { env.push("${pair.0}=${pair.1}") } }
     let args: Vec<str> = [
-        "build", "honse-sim-wasm", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"
+        "build", "honse-sim-wasm", "--release", "--opt", "3", "--target", "wasm32-unknown-unknown", "--emit", "cdylib"
         "-o", "$PACKAGE_DIR/uma_sim_wasm_bg.wasm"
     ]
     if !runs_successfully("blood", args, .Some(move env))? { fail TaskError { message: "the WebAssembly build failed" } }

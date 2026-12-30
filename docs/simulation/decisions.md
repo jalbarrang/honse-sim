@@ -84,6 +84,7 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 ## Runner
 
 - A blocked runner has its speed capped, not its target speed. Acceleration keeps building, so it springs clear.
+- Early-race force-in speed applies only when the runner is more than 0.12 course widths from the inner rail and the inside (rail side) is blocked. A runner on the outside does not trigger it. Without a real field, the vacuum engine reads its sampled `blocked_side`.
 - The tick a runner leaves the gate moves it only for the time left after its delay.
 - Finish time is interpolated inside the tick. Without that, everyone who crosses on the same tick would tie.
 - Finished runners keep the top places. Without that, the last runner on the course would count as first.
@@ -119,7 +120,8 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 - Objects and lists start with their count. A field added in `results.blood` must raise the count next to it.
 - An absent field and an `undefined` one are the same.
 - A seed is a JavaScript number while it is exact, then a bigint.
-- `honse_call` keeps nothing between calls. A JavaScript object with state holds it as bytes and sends it back.
+- `honse_call` keeps nothing between calls. A JavaScript object with state holds it as bytes and sends it back. `WasmSkillRegionEvaluator` follows the same rule: the constructor validates the params and holds them in JS, and `evaluate` sends them with the query.
+- `lastPanicMessage` returns and clears any recorded trap message (`undefined` when none was recorded). When a WASM trap fires inside `honse_call`, the loader skips `blood_free` in `finally` so a retired `wasm32` instance does not mask the original error.
 - An effect with an unknown target is dropped before anything else is checked, so it cannot refuse the whole skill. Target 0 means the caster.
 - A coverage report accepts unknown levels and rarities, because one skill must not stop a report on the whole pool.
 - An injected debuff has no caster, so its strength cannot depend on one. Usages 11, 14 and 19 are refused.
@@ -130,7 +132,7 @@ Paths are relative to `honse-sim/blood/` unless they name another package.
 
 - The default is 40 seeds. With 8, the noise between runs was as large as the changes to measure. Scores from different seed counts cannot be compared.
 - The baseline was saved again when skill timing, strength scaling, vision and the new targets were ported from torena-hub. Over the 62 races at 40 seeds, the mean skill activation error went from 0.258 to 0.251 and the mean finish time error from 0.320 s to 0.327 s (free runs). The new rules follow the mechanics reference, so the small loss in finish time was accepted.
-- Race-long vision for the Savvy skills moved 23 of the 1,612 scores, in two races. The means above did not change.
+- The baseline was re-synced with torena-hub (`a28c1156`): 77 captures (62 existing with 1-indexed popularity + 15 Pisces Cup `10504` captures) with the inside-blocked force-in rule. All 77 captures match the Rust baseline with zero regressions.
 - Each score may get worse by a small tolerance, which only absorbs rounding between machines.
 - A pinned run fails when it fires other skills than the game did, because its scores mean nothing then.
 - Lane error is not a number when a recording has no lanes, so a missing column never looks perfect.

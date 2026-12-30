@@ -18,10 +18,26 @@ pub struct Rival {
     pub activated_advantage_effect_types: u64
 }
 
+@derive(Copy, Eq)
+pub struct Neighborhood {
+    pub front_block: Option<FrontBlock> = .None
+    pub side_blocked: bool = false
+    pub inside_blocked: bool = false
+    pub overtaking: bool = false
+    pub outrun: bool = false
+    pub near_ahead: bool = false
+    pub near_behind: bool = false
+    pub near_behind_wide: bool = false
+}
+
 pub struct Field {
     pub runners: Vec<Rival> = []
     pub places: Vec<i64> = []
     pub previous_places: Vec<i64> = []
+    pub neighborhoods: Vec<Neighborhood> = []
+    pub roles: Vec<OvertakeRoles> = []
+    priv order_buf: Vec<u64> = []
+    priv positions_buf: Vec<f64> = []
     pub pacer: Option<u32> = .None
     pub pacer_position: Option<f64> = .None
     pub pacer_strategy: Option<Strategy> = .None
@@ -30,6 +46,24 @@ pub struct Field {
     pub last_position: Option<f64> = .None
     pub num_total: i64 = 0
     pub only_front_runner: bool = false
+}
+
+pub fn Field.reset(mut f: Field) {
+    f.runners.clear()
+    f.places.clear()
+    f.previous_places.clear()
+    f.neighborhoods.clear()
+    f.roles.clear()
+    f.order_buf.clear()
+    f.positions_buf.clear()
+    f.pacer = .None
+    f.pacer_position = .None
+    f.pacer_strategy = .None
+    f.leader_position = .None
+    f.second_place_position = .None
+    f.last_position = .None
+    f.num_total = 0
+    f.only_front_runner = false
 }
 
 priv fn lookup_place(places: [i64], id: u32) -> Option<i64> {
@@ -77,10 +111,12 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
         f.pacer_strategy = .Some(runners[id.to_u64()].position_keep_strategy)
     }
     f.runners.clear()
+    f.positions_buf.clear()
     let front_runners: u64 = 0
     for r in runners {
         if r.finished { continue }
         if strategy_matches(r.strategy, .FrontRunner) { front_runners += 1 }
+        f.positions_buf.push(r.position)
         f.runners.push(Rival {
             id: r.id
             position: r.position
@@ -101,19 +137,25 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
     f.only_front_runner = front_runners == 1
     f.num_total = (finished.len() + f.runners.len()).to_i64()
 
-    let order = [i for i in 0..f.runners.len()]
-    let entries = f.runners.clone()
-    order.sort_by { a, b => cmp_f64(entries[b].position, entries[a].position) }
+    f.order_buf.clear()
+    for i in 0..f.runners.len() { f.order_buf.push(i) }
+    let positions = std.mem.take(mut f.positions_buf)
+    f.order_buf.sort_by { a, b => cmp_f64(positions[b], positions[a]) }
+    f.positions_buf = move positions
+
+    let recycled = std.mem.take(mut f.previous_places)
     f.previous_places = std.mem.take(mut f.places)
-    f.places = [0 for _ in 0..runners.len()]
+    recycled.clear()
+    for _ in 0..runners.len() { recycled.push(0) }
+    f.places = move recycled
     let place: i64 = 0
     for id in finished {
         place += 1
         f.places[id.to_u64()] = place
     }
-    for i in order {
+    for i in f.order_buf {
         place += 1
-        f.places[entries[i].id.to_u64()] = place
+        f.places[f.runners[i].id.to_u64()] = place
     }
     for r in runners {
         for span in r.forced_rank {
@@ -123,10 +165,10 @@ pub fn Field.observe(mut f: Field, mut runners: Vec<Runner>, finished: [u32]) {
             }
         }
     }
-    let count = order.len()
-    f.leader_position = if count > 0 { .Some(entries[order[0]].position) } else { .None }
-    f.second_place_position = if count > 1 { .Some(entries[order[1]].position) } else { .None }
-    f.last_position = if count > 0 { .Some(entries[order[count - 1]].position) } else { .None }
+    let count = f.order_buf.len()
+    f.leader_position = if count > 0 { .Some(f.runners[f.order_buf[0]].position) } else { .None }
+    f.second_place_position = if count > 1 { .Some(f.runners[f.order_buf[1]].position) } else { .None }
+    f.last_position = if count > 0 { .Some(f.runners[f.order_buf[count - 1]].position) } else { .None }
 }
 
 pub fn Field.targets_of(
@@ -199,6 +241,17 @@ pub fn Field.is_side_blocked(f: Field, r: Runner) -> bool {
     false
 }
 
+pub fn Field.is_inside_blocked(f: Field, r: Runner) -> bool {
+    for o in f.runners {
+        let inward_gap = r.current_lane - o.current_lane
+        if o.id != r.id
+            && (o.position - r.position).abs() < SIDE_BLOCK_DISTANCE
+            && inward_gap > 0.0
+            && inward_gap < 2.0 * r.horse_lane { return true }
+    }
+    false
+}
+
 pub fn Field.is_overtaking(f: Field, r: Runner) -> bool {
     for o in f.runners {
         if o.id != r.id
@@ -254,6 +307,100 @@ priv fn Field.is_near_place(f: Field, r: Runner, place: i64, window: NearWindow)
             && (o.current_lane - r.current_lane).abs() < window.lanes * r.horse_lane { return true }
     }
     false
+}
+
+pub fn Field.scan_live(mut f: Field, runners: [Runner], horse_lane: f64) {
+    let total = runners.len()
+    f.neighborhoods.clear()
+    f.roles.clear()
+    for _ in 0..total {
+        f.neighborhoods.push(Neighborhood {})
+        f.roles.push(OvertakeRoles {})
+    }
+    let side_lane_limit = 2.0 * horse_lane
+    let near_lane_limit = NEAR.lanes * horse_lane
+    let near_wide_lane_limit = NEAR_WIDE.lanes * horse_lane
+    for me in f.runners {
+        let slot = me.id.to_u64()
+        let my_order = f.order_of(me.id)
+        let pk_rank = runners[slot].position_keep_strategy.order_rank()
+        let best_gap = FRONT_BLOCK_DISTANCE
+        let nh = Neighborhood {}
+        for o in f.runners {
+            if o.id == me.id { continue }
+            let gap = o.position - me.position
+            let abs_gap = gap.abs()
+            let lane_diff = o.current_lane - me.current_lane
+            let abs_lane = lane_diff.abs()
+            if gap > 0.0 && gap < best_gap {
+                let reach = (1.0 - 0.6 * gap / FRONT_BLOCK_DISTANCE) * 0.75 * horse_lane
+                if abs_lane <= reach {
+                    best_gap = gap
+                    nh.front_block = .Some(FrontBlock { id: o.id, gap, speed: o.current_speed })
+                }
+            }
+            if abs_gap < SIDE_BLOCK_DISTANCE && abs_lane < side_lane_limit {
+                nh.side_blocked = true
+                if lane_diff < 0.0 { nh.inside_blocked = true }
+            }
+            if !nh.overtaking && me.current_speed > o.current_speed && abs_gap <= 5.0 && abs_lane <= side_lane_limit {
+                nh.overtaking = true
+            }
+            if !nh.outrun && gap > 0.0 && o.strategy.order_rank() > pk_rank { nh.outrun = true }
+            if my_order is .Some(ord) {
+                if f.order_of(o.id) is .Some(o_ord) {
+                    if o_ord == ord - 1 && abs_gap < NEAR.meters && abs_lane < near_lane_limit {
+                        nh.near_ahead = true
+                    } else if o_ord == ord + 1 {
+                        if abs_gap < NEAR.meters && abs_lane < near_lane_limit { nh.near_behind = true }
+                        if abs_gap < NEAR_WIDE.meters && abs_lane < near_wide_lane_limit { nh.near_behind_wide = true }
+                    }
+                }
+            }
+        }
+        if nh.front_block.is_some() { nh.overtaking = true }
+        f.neighborhoods[slot] = nh
+    }
+    for me in f.runners {
+        let slot = me.id.to_u64()
+        let block = f.neighborhoods[slot].front_block
+        let chaser = Chaser {
+            id: me.id
+            position: me.position
+            current_lane: me.current_lane
+            current_speed: me.current_speed
+            target_speed: me.target_speed
+            front_blocker: if block is .Some(b) { .Some(b.id) } else { .None }
+        }
+        for other in f.runners {
+            if !chaser.is_overtaking(other, horse_lane) { continue }
+            f.roles[slot].has_target = true
+            f.roles[other.id.to_u64()].is_target = true
+        }
+    }
+}
+
+pub fn Field.observe_timers_from(f: Field, mut r: Runner, roles: OvertakeRoles, nh: Neighborhood, dt: f64) {
+    let blocked_front = nh.front_block.is_some()
+    let blocked_side = nh.side_blocked
+    if f.order_of(r.id) is .Some(order) {
+        if f.previous_order_of(r.id) is .Some(before) {
+            if order != before {
+                r.condition_timers.restart(.NearAhead)
+                r.condition_timers.restart(.NearBehind)
+                r.condition_timers.restart(.NearBehindWide)
+            }
+            if order < before { r.condition_timers.restart(.HasOvertakeTarget) }
+        }
+    }
+    r.condition_timers.observe(.BlockedFront, blocked_front, dt)
+    r.condition_timers.observe(.BlockedSide, blocked_side, dt)
+    r.condition_timers.observe(.BlockedAll, blocked_front && blocked_side, dt)
+    r.condition_timers.observe(.IsOvertakeTarget, roles.is_target, dt)
+    r.condition_timers.observe(.HasOvertakeTarget, roles.has_target, dt)
+    r.condition_timers.observe(.NearAhead, nh.near_ahead, dt)
+    r.condition_timers.observe(.NearBehind, nh.near_behind, dt)
+    r.condition_timers.observe(.NearBehindWide, nh.near_behind_wide, dt)
 }
 
 pub fn Field.observe_timers(f: Field, mut r: Runner, roles: OvertakeRoles, inputs: FieldInputs, dt: f64) {

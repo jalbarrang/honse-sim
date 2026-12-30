@@ -95,6 +95,7 @@ priv fn note_changes(mut log: EventLog, r: Runner, distance: f64, tick: i64) {
         used: r.used_skills.len()
         landed: r.landed_debuffs.len()
     }
+    if before == now { return }
     log.seen[slot] = now
     let here = RaceEvent { kind: .Rushed, runner_id: r.id, position: std.f64.min(r.position, distance), tick }
 

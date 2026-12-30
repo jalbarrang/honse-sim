@@ -160,6 +160,8 @@ pub struct PendingSkill {
     pub precondition: Option<Precondition>
     pub target_strategy: Option<Strategy>
     pub forced: bool
+    pub ready_at: f64 = std.f64.NEG_INFINITY
+    pub removed: bool = false
     pub cooldown: Option<f64>
     pub duration_scaling: DurationScaling
 }

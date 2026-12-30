@@ -8,6 +8,7 @@ pub fn FrontBlock.speed_cap(b: FrontBlock) -> f64 { (0.988 + 0.012 * (b.gap / 2.
 @derive(Copy, Eq)
 pub struct FieldInputs {
     pub side_blocked: bool
+    pub inside_blocked: bool
     pub overtaking: bool
     pub front_block: Option<FrontBlock> = .None
     pub live_lanes: bool = false
@@ -45,7 +46,7 @@ pub fn Runner.step(mut r: Runner, dt: f64, inputs: FieldInputs, field: Field, co
     r.update_spot_struggle()
     r.update_conserved_power(dt)
     r.update_last_spurt(false)
-    update_target_speed(mut r, inputs.side_blocked, course.course_width)
+    update_target_speed(mut r, inputs.inside_blocked, course.course_width)
     update_acceleration(mut r)
     if inputs.live_lanes {
         move_among_neighbors(mut r, field.runners, inputs, field.order_of(r.id), course, dt)
@@ -150,7 +151,7 @@ priv fn update_hills(mut r: Runner) {
     }
 }
 
-priv fn update_target_speed(mut r: Runner, side_blocked: bool, course_width: f64) {
+priv fn update_target_speed(mut r: Runner, inside_blocked: bool, course_width: f64) {
     r.contributions = SpeedContributions {}
     if !r.stamina.has_hp() {
         r.target_speed = r.min_speed
@@ -183,7 +184,7 @@ priv fn update_target_speed(mut r: Runner, side_blocked: bool, course_width: f64
     if r.lane_change_speed > 0.0 && !r.own_effects.lane_speed.is_empty() {
         r.target_speed += (0.0002 * r.adjusted_stats.power).sqrt()
     }
-    if r.phase == .EarlyRace && !side_blocked && r.current_lane > FORCE_IN_LANE_THRESHOLD_FRACTION * course_width {
+    if r.phase == .EarlyRace && inside_blocked && r.current_lane > FORCE_IN_LANE_THRESHOLD_FRACTION * course_width {
         r.target_speed += r.force_in_speed
     }
     r.target_speed = std.f64.min(r.target_speed, TARGET_SPEED_CAP)
@@ -300,7 +301,7 @@ priv fn move_among_neighbors(
         bumped = true
     }
     let me = lane_self(r, blocker, course)
-    let has_targets = !overtake_targets(me, others, lanes).is_empty()
+    let has_targets = has_overtake_target(me, others, lanes)
     if has_targets {
         r.overtake_linger_left = OVERTAKE_LINGER_SECONDS
     } else {
@@ -312,7 +313,14 @@ priv fn move_among_neighbors(
         if !r.own_effects.change_lane.is_empty() {
             r.target_lane = 9.5 * course.horse_lane
         } else {
-            let choice = choose_lane(me, others, lanes, !has_targets && r.overtake_linger_left > 0.0)
+            let state: OvertakeState = if has_targets {
+                .Active
+            } else if r.overtake_linger_left > 0.0 {
+                .Lingering
+            } else {
+                .Clear
+            }
+            let choice = choose_lane_for(me, others, lanes, state)
             r.lane_mode = choice.0
             r.target_lane = choice.1
         }

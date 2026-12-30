@@ -1,0 +1,131 @@
+namespace honse
+
+@derive(Copy, Eq)
+pub struct SkillRegion { pub start: f64, pub end: f64 }
+
+@derive(Eq)
+pub struct SkillTriggerRegions {
+    pub regions: Vec<SkillRegion>
+    pub is_random: bool
+    pub has_dynamic_condition: bool
+}
+
+@derive(Eq)
+pub struct SkillRegions {
+    pub skill_id: str
+    pub error: Option<str> = .None
+    pub triggers: Vec<SkillTriggerRegions> = []
+}
+
+pub struct SkillRegionInput {
+    pub skill_id: str
+    pub skill: Option<Skill> = .None
+    pub error: Option<str> = .None
+}
+
+pub struct SkillRegionQuery {
+    pub strategy: Option<Strategy> = .None
+    pub mood: Option<Mood> = .None
+    pub order_rate_ranges: Option<[(u32, u32); 4]> = .None
+    pub num_umas: Option<u32> = .None
+    pub skill_ids: Option<Vec<str>> = .None
+}
+
+pub struct SkillRegionEvaluator {
+    pub course: CourseData
+    pub parameters: RaceParameters
+    pub runner: EvalRunner
+    pub skills: Vec<SkillRegionInput>
+}
+
+pub fn unreadable_condition(skill: Skill) -> Option<str> {
+    for alt in skill.alternatives {
+        if alt.precondition is .Some(pre) {
+            if !pre.is_empty() {
+                let parsed = try parse_condition(pre)
+                if parsed is .Err(e) { return .Some(e.message()) }
+            }
+        }
+        let parsed = try parse_condition(alt.condition)
+        if parsed is .Err(e) { return .Some(e.message()) }
+    }
+    .None
+}
+
+priv struct StaticPlaced { windows: Vec<Window>, live: Option<Live>, policy: SamplePolicy }
+
+priv fn narrow_static(
+    text: str, windows: [Window], course: CourseData, who: EvalRunner, race: RaceParameters,
+) -> Result<StaticPlaced, ()> {
+    let .Ok(op) = try parse_condition(text) else { return .Err(()) }
+    let .Ok(narrowed) = try op.narrow(windows, course, who, race, .Static) else { return .Err(()) }
+    .Ok(StaticPlaced { windows: move narrowed.windows, live: move narrowed.live, policy: op.policy() })
+}
+
+priv fn evaluate_skill(
+    skill: Skill, who: EvalRunner, course: CourseData, race: RaceParameters,
+) -> Vec<SkillTriggerRegions> {
+    let own = race.clone()
+    own.skill_id = .Some(skill.skill_id.clone())
+    let out: Vec<SkillTriggerRegions> = []
+    for alt in skill.alternatives {
+        if alt.condition.is_empty() { continue }
+        let whole: Vec<Window> = [Window { start: 0.0, end: course.distance }]
+        let has_pre = false
+        if alt.precondition is .Some(text) {
+            if !text.is_empty() {
+                let .Ok(before) = narrow_static(text, whole, course, who, own) else { return [] }
+                if before.windows.is_empty() { continue }
+                whole = clip(whole, Window { start: before.windows[0].start, end: course.distance })
+                if before.live.is_some() { has_pre = true }
+            }
+        }
+        let .Ok(placed) = narrow_static(alt.condition, whole, course, who, own) else { return [] }
+        if placed.windows.is_empty() { continue }
+        let regions: Vec<SkillRegion> = []
+        for w in placed.windows {
+            if w.start < course.distance {
+                regions.push(SkillRegion { start: w.start, end: std.f64.min(w.end, course.distance) })
+            }
+        }
+        if !regions.is_empty() {
+            out.push(SkillTriggerRegions {
+                regions: move regions
+                is_random: placed.policy != .Immediate
+                has_dynamic_condition: placed.live.is_some() || has_pre
+            })
+        }
+    }
+    out
+}
+
+pub fn SkillRegionEvaluator.evaluate(e: SkillRegionEvaluator, query: SkillRegionQuery) -> Vec<SkillRegions> {
+    let who = EvalRunner {
+        base_stats: e.runner.base_stats
+        strategy: query.strategy ?? e.runner.strategy
+        mood: query.mood ?? e.runner.mood
+        popularity: e.runner.popularity
+    }
+    let parameters = e.parameters.clone()
+    if query.num_umas is .Some(n) { parameters.num_umas = .Some(n) }
+    if query.order_rate_ranges is .Some(bands) {
+        let field = parameters.num_umas ?? 9
+        parameters.order_rate_ranges = .Some(bands)
+        parameters.order_trajectory = .Some(median_order_trajectory(bands, field))
+    }
+    let out: Vec<SkillRegions> = []
+    for entry in e.skills {
+        if query.skill_ids is .Some(only) {
+            if !only.contains(entry.skill_id) { continue }
+        }
+        let .Some(skill) = entry.skill else {
+            out.push(SkillRegions { skill_id: entry.skill_id.clone(), error: entry.error.clone() })
+            continue
+        }
+        out.push(SkillRegions {
+            skill_id: entry.skill_id.clone()
+            triggers: evaluate_skill(skill, who, e.course, parameters)
+        })
+    }
+    out
+}

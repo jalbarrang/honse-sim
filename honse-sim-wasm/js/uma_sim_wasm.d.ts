@@ -137,6 +137,22 @@ export class WasmSkillBaseline {
 }
 
 /**
+ * Activation-region evaluator for a course, race, runner, and skill pool.
+ */
+export class WasmSkillRegionEvaluator {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Validate and store the course, race, runner, and skills.
+     */
+    constructor(params: any);
+    /**
+     * Evaluate static trigger regions for a query override.
+     */
+    evaluate(query: any): any;
+}
+
+/**
  * The ground a finish-time gap is worth, in meters (`delta * 15 m/s`).
  */
 export function finishGapMeters(delta_seconds: number): number;
@@ -166,6 +182,11 @@ export function hpStrategyCoefficient(strategy: number): number;
  * Returned as a sorted JS string array.
  */
 export function knownConditionTokens(): string[];
+
+/**
+ * Takes and returns the last engine trap message, or `undefined` if none occurred.
+ */
+export function lastPanicMessage(): string | undefined;
 
 /**
  * The HP a runner starts a race with, from stamina, strategy id, and course

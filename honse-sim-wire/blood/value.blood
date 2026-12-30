@@ -250,6 +250,14 @@ pub fn Out.f32_series(mut o: Out, name: str, values: [f64]) {
     for v in values { o.bytes.push_u32_le(v.to_f32().to_bits()) }
 }
 
+pub fn Out.f32_series_header(mut o: Out, name: str, count: u64) {
+    o.key(name)
+    o.bytes.push_byte(TAG_F32_SERIES)
+    o.bytes.push_u32_le(count.to_u32())
+}
+
+pub fn Out.push_f32(mut o: Out, v: f64) { o.bytes.push_u32_le(v.to_f32().to_bits()) }
+
 pub fn Out.i32_series(mut o: Out, name: str, values: [i64]) {
     o.key(name)
     o.bytes.push_byte(TAG_I32_SERIES)

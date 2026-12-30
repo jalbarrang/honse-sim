@@ -18,6 +18,7 @@ pub struct EffectLog {
     pub entries: Map<str, Vec<EffectEntry>> = Map.new()
     priv running: Vec<Running> = []
     priv open: Map<str, Vec<u64>> = Map.new()
+    priv last_version: u64 = 0
 }
 
 pub struct EntrySource { pub seed: u64, pub runner_id: u32, pub next: u64 = 0 }
@@ -84,6 +85,8 @@ priv fn six_decimals(value: f64) -> str {
 }
 
 pub fn EffectLog.update(mut log: EffectLog, effects: ActiveEffects, position: f64, self_cast: bool, mut source: EntrySource) {
+    if effects.version == log.last_version { return }
+    log.last_version = effects.version
     if unchanged(effects, log.running) { return }
     log.running.clear()
     add_running(effects.target_speed, mut log.running)

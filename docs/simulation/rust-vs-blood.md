@@ -78,6 +78,29 @@ Lines without blanks and comments.
 - The port also changed the design: one race loop instead of two, and other data layouts. These numbers do not show how much of the gain is the language. A Rust rewrite with the new design might win some of it too.
 - Builds and tests were timed once.
 
+## Update (2026-12-30, after Rust #92-#94 and Blood parity port)
+
+Both engines now match at torena-hub `a28c1156` (inside-blocked force-in rule, 77 captures including 15 Pisces Cup `10504` races with 1-indexed popularity, `WasmSkillRegionEvaluator`, `lastPanicMessage`, plus the per-tick bookkeeping and single-pass neighbor-scan optimizations from #93 and #94).
+
+Measured in 3 fresh Node processes (median of 5 runs over 15 captures, 4 samples each):
+
+| Job | Rust (`a28c1156`) | Blood (`--release --opt 3`) | Difference |
+|---|---:|---:|---|
+| Race simulation, 9 runners | 4.08 ms | 4.75 ms | Rust 1.16x faster |
+| Site race (all 9 focused) | 5.04 ms | 5.50 ms | Rust 1.09x faster |
+| Contested compare, 9 runners | 4.63 ms | 5.07 ms | Rust 1.10x faster |
+| Single runner (solo compare) | 0.39 ms | 0.41 ms | ~same (Rust 1.05x) |
+| Skill ranking, 6 candidates | 1.54 ms | 1.59 ms | ~same (Rust 1.03x) |
+| One full replay | 4.93 ms | 5.19 ms | ~same (Rust 1.05x) |
+
+| | Rust | Blood | Change |
+|---|---:|---:|---|
+| Download, Brotli (`.wasm` + `.js`) | 230 KB | 210 KB | 9% less |
+| `.wasm` + `.js` on disk | 891 KB | 856 KB | 4% less |
+| WASM linear memory after test | 6.6 MB | 12.1 MB | 82% more |
+
+Once Rust stopped allocating and hashing on unchanged ticks (#93/#94), the earlier 1.5-2.9x Blood speed lead flipped to a small Rust edge (~3-16%, helped by Full LTO + `wasm-opt` vs Blood's ThinLTO). Blood still wins on rebuild speed, bundle size, code size (~half), and zero external dependencies, and now has full export parity and bit-identical output across all 77 captures.
+
 ## What to do next
 
 1. Run the accuracy tool with `blood run --release honse-sim-accuracy`. The default build is not optimized: the full check took 174 s, and 20 s with `--release`, with the same result.

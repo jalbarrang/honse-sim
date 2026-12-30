@@ -135,3 +135,27 @@ test "no region gives no window" {
         assert p.sample([], 4, mut rng).is_empty()
     }
 }
+
+test "region evaluator answers static triggers and reports bad conditions" {
+    let good = simple_skill("1001", "phase_random==1&order<=3", 27, 3500.0, .SelfOnly)
+    let broken = simple_skill("1002", "not_a_real_token==1", 27, 3500.0, .SelfOnly)
+    let evaluator = SkillRegionEvaluator {
+        course: full_course()
+        parameters: fair_weather(.Firm, .Some(9))
+        runner: EvalRunner { base_stats: StatLine { speed: 1200, stamina: 900, power: 1000, guts: 500, wit: 900 }, strategy: .FrontRunner, mood: .Great, popularity: 0 }
+        skills: [
+            SkillRegionInput { skill_id: "1001", skill: .Some(move good) },
+            SkillRegionInput { skill_id: "1002", error: unreadable_condition(broken) },
+        ]
+    }
+    let rows = evaluator.evaluate(SkillRegionQuery {
+        order_rate_ranges: .Some([(10, 20), (10, 30), (20, 40), (20, 50)])
+    })
+    assert rows.len() == 2
+    assert rows[0].error.is_none()
+    assert rows[0].triggers.len() == 1
+    assert rows[0].triggers[0].is_random
+    assert !rows[0].triggers[0].regions.is_empty()
+    assert rows[1].error.is_some()
+    assert rows[1].triggers.is_empty()
+}

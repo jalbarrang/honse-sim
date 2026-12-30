@@ -120,6 +120,15 @@ priv fn answer(name: str, input: [u8], mut out: honse_wire.Out) needs { Host } f
             let candidate = compare(p, whole_batch(p)?, .Positions)?
             honse_wire.write_bashin(mut out, or_call_error(try honse.bashin_between(honse_wire.read_baseline(argument(args, 0)?)?, candidate))?)
         }
+        "checkSkillRegionParams" => {
+            let evaluator = honse_wire.read_skill_region_evaluator(argument(args, 0)?)?
+            out.int(evaluator.skills.len().to_i64())
+        }
+        "evaluateSkillRegions" => {
+            let evaluator = honse_wire.read_skill_region_evaluator(argument(args, 0)?)?
+            let query = honse_wire.read_skill_region_query(argument(args, 1)?)?
+            honse_wire.write_skill_regions(mut out, evaluator.evaluate(query))
+        }
         "watchRace" => watch_race(argument(args, 0)?, argument(args, 1)?.as_u32()?, mut out)?
         "knownConditionTokens" => {
             let tokens = honse.known_condition_tokens()

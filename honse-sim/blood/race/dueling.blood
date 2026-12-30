@@ -34,6 +34,15 @@ pub fn run_duels(mut runners: Vec<Runner>, field: Field, course: CourseData) {
     let placed: u64 = 0
     for p in field.places { if p != 0 { placed += 1 } }
     if placed == 0 { return }
+    let possible = for r in runners {
+        if !r.finished && (r.is_dueling || r.is_on_final_straight(course)) { break true }
+    } else { false }
+    if !possible {
+        for r in mut runners {
+            if !r.finished && r.dueling_enabled && !r.is_in_forced_dueling && !r.has_dueled { r.can_duel = .None }
+        }
+        return
+    }
     let cutoff = (placed.to_f64() / 2.0).ceil().to_i64()
     let max_lane_gap = MAX_LANE_GAP_WIDTHS * course.course_width
     let rows: Vec<Duelist> = []

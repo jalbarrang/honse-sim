@@ -20,7 +20,7 @@ Anything that feeds the random stream or an ordered output must have an explicit
 
 ## Speed
 
-The tick is the hot path. A 100-sample run is about 100 x 1200 ticks x field size runner steps, so an allocation per runner per tick happens hundreds of thousands of times. Keep per-tick state in the race and reuse it.
+The tick is the hot path. A 100-sample run is about 100 x 1200 ticks x field size runner steps, so an allocation per runner per tick happens hundreds of thousands of times. Keep per-tick state in the race and reuse it: `Field` reuses its snapshot, order, place, neighborhood, and overtake-role buffers across ticks and rounds, and scans each runner's neighbors in one pass per tick. `ActiveEffects.version` lets `EffectLog` skip unchanged ticks in one comparison, `EventLog` skips runners whose `Seen` snapshot did not change, `PendingSkill` carries its own `removed` and `ready_at` fields, and `run_duels` / `SpotStruggles` return early when no runner is eligible.
 
 Measure with the captured races in `honse-sim-wasm/tests/fixtures/captures/`, not with a flat mob field. Mobs carry no skills, and skills are most of the work. Telemetry costs more than the race itself when every runner is watched.
 

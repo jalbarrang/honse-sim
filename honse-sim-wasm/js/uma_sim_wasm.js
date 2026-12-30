@@ -157,6 +157,7 @@ class Reader {
 let engine;
 let reply;
 let onEvent;
+let lastPanic;
 
 const copyOut = (pointer, length) => new Uint8Array(engine.memory.buffer, pointer >>> 0, length >>> 0).slice();
 
@@ -180,11 +181,17 @@ function call(name, ...args) {
     const input = new Writer().value(args).finish();
     const labelPointer = lend(label);
     const inputPointer = lend(input);
+    let trapped = false;
     try {
         engine.honse_call(labelPointer, label.length, inputPointer, input.length);
+    } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) trapped = true;
+        throw error;
     } finally {
-        engine.blood_free(inputPointer, Math.max(input.length, 1));
-        engine.blood_free(labelPointer, Math.max(label.length, 1));
+        if (!trapped) {
+            engine.blood_free(inputPointer, Math.max(input.length, 1));
+            engine.blood_free(labelPointer, Math.max(label.length, 1));
+        }
     }
     const answer = reply;
     reply = undefined;
@@ -209,6 +216,11 @@ export const gutsHpBurnMultiplier = (guts) => call("gutsHpBurnMultiplier", guts)
 export const skillActivationPercent = (baseWit) => call("skillActivationPercent", baseWit);
 export const finishGapMeters = (seconds) => call("finishGapMeters", seconds);
 export const finishMargin = (seconds) => call("finishMargin", seconds);
+export function lastPanicMessage() {
+    const message = lastPanic;
+    lastPanic = undefined;
+    return message;
+}
 
 /** State that lives on this side. `free` drops it, and using it afterwards throws. */
 class Held {
@@ -281,6 +293,17 @@ export class WasmPositionBaseline extends Held {
 
     summarize(params) {
         return call("summarizePositions", this.held, params);
+    }
+}
+
+export class WasmSkillRegionEvaluator extends Held {
+    constructor(params) {
+        call("checkSkillRegionParams", params);
+        super(params);
+    }
+
+    evaluate(query) {
+        return call("evaluateSkillRegions", this.held, query);
     }
 }
 
